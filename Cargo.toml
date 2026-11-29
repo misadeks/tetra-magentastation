@@ -20,7 +20,7 @@ members = [
 [workspace.package]
 version = "0.5.9"
 edition = "2024"
-authors = ["Wouter Bokslag / Midnight Blue"]
+authors = ["misadeks", "Wouter Bokslag / Midnight Blue"]
 license = "Apache-2.0"
 
 [workspace.dependencies]
