@@ -92,6 +92,19 @@ impl<T, const N: usize> Default for BoundedQueue<T, N> {
 }
 
 impl<T, const N: usize> BoundedQueue<T, N> {
+    pub fn is_full(&self) -> bool {
+        self.0.free() == 0
+    }
+
+    /// Refuse without displacing any live item; the input remains caller-owned.
+    pub fn try_push(&mut self, value: T) -> Result<(), T> {
+        if self.is_full() {
+            return Err(value);
+        }
+        self.0.push(value);
+        Ok(())
+    }
+
     pub fn len(&self) -> usize {
         usize::from(self.0.len())
     }
@@ -117,21 +130,24 @@ impl<T, const N: usize> BoundedQueue<T, N> {
 }
 
 #[derive(Debug, Clone)]
-pub struct IdentitySet {
-    values: [u32; MAX_ATTACHED_GROUPS],
+pub struct GroupFilter<const GROUPS: usize> {
+    values: [u32; GROUPS],
     len: u16,
 }
 
-impl Default for IdentitySet {
+pub type IdentitySet = GroupFilter<MAX_ATTACHED_GROUPS>;
+
+impl<const GROUPS: usize> Default for GroupFilter<GROUPS> {
     fn default() -> Self {
+        assert!(GROUPS > 0 && GROUPS <= u16::MAX as usize);
         Self {
-            values: [0; MAX_ATTACHED_GROUPS],
+            values: [0; GROUPS],
             len: 0,
         }
     }
 }
 
-impl IdentitySet {
+impl<const GROUPS: usize> GroupFilter<GROUPS> {
     pub fn as_slice(&self) -> &[u32] {
         &self.values[..usize::from(self.len)]
     }
@@ -140,7 +156,7 @@ impl IdentitySet {
     /// identity array on the stack. Larger raw lists use `replace`, which also
     /// accepts duplicate-heavy lists whose unique set still fits.
     pub fn replace_bounded(&mut self, values: &[u32]) -> Result<(), BitError> {
-        if values.len() > MAX_ATTACHED_GROUPS {
+        if values.len() > GROUPS {
             return Err(BitError::Capacity);
         }
         self.len = 0;
@@ -159,7 +175,7 @@ impl IdentitySet {
             if next.contains(&value) {
                 continue;
             }
-            if usize::from(next.len) == MAX_ATTACHED_GROUPS {
+            if usize::from(next.len) == GROUPS {
                 return Err(BitError::Capacity);
             }
             next.values[usize::from(next.len)] = value;
@@ -437,7 +453,10 @@ pub struct ResourceEvent<R: Copy> {
 /// impl Drop for ApplicationReceipt { fn drop(&mut self) {} }
 /// let _ = Mac::<ApplicationReceipt>::default();
 /// ```
-pub struct Mac<R: Copy> {
+/// Default transfer, stolen signalling, speech and address-filter capacities.
+pub type Mac<R> = MacEngine<R, MAX_UPLINK_QUEUE, MAX_STOLEN_SIGNALLING, UPLINK_AUDIO_MAX_FRAMES, MAX_ATTACHED_GROUPS>;
+
+pub struct MacEngine<R: Copy, const TRANSFERS: usize, const STOLEN: usize, const AUDIO: usize, const GROUPS: usize> {
     physical_epoch: u32,
     physical_sequence: u32,
     physical_active: Option<AttemptId>,
@@ -451,22 +470,25 @@ pub struct Mac<R: Copy> {
     pub scrambling_code: Option<u32>,
     pub pending_uplink: Option<PendingUplink<R>>,
     pub pending_fragment: Option<UplinkFragment<R>>,
-    pub uplink_queue: BoundedQueue<QueuedUplink<R>, MAX_UPLINK_QUEUE>,
+    pub uplink_queue: BoundedQueue<QueuedUplink<R>, TRANSFERS>,
     pub reserved_tx: Option<ReservedTxPlan<R>>,
     pub valid_individual_ssi: Option<u32>,
-    pub valid_group_ssis: IdentitySet,
+    pub valid_group_ssis: GroupFilter<GROUPS>,
     pub serving_carrier_num: Option<u16>,
     pub assigned_traffic_slots: [bool; 4],
     pub traffic_channel_owner: Option<u32>,
     pub active_traffic_usage_markers: UsageMarkers,
     pub current_traffic_usage_marker: Option<u8>,
     pub uplink_tx_granted: bool,
-    pub uplink_audio: BoundedQueue<SpeechFrame, UPLINK_AUDIO_MAX_FRAMES>,
-    pub pending_stolen_signalling: BoundedQueue<StolenSignalling<R>, MAX_STOLEN_SIGNALLING>,
+    pub uplink_audio: BoundedQueue<SpeechFrame, AUDIO>,
+    pub pending_stolen_signalling: BoundedQueue<StolenSignalling<R>, STOLEN>,
 }
 
-impl<R: Copy> Default for Mac<R> {
+impl<R: Copy, const TRANSFERS: usize, const STOLEN: usize, const AUDIO: usize, const GROUPS: usize> Default
+    for MacEngine<R, TRANSFERS, STOLEN, AUDIO, GROUPS>
+{
     fn default() -> Self {
+        const { Self::VALID_CAPACITIES };
         Self {
             physical_epoch: 0,
             physical_sequence: 0,
@@ -484,7 +506,7 @@ impl<R: Copy> Default for Mac<R> {
             uplink_queue: BoundedQueue::default(),
             reserved_tx: None,
             valid_individual_ssi: None,
-            valid_group_ssis: IdentitySet::default(),
+            valid_group_ssis: GroupFilter::default(),
             serving_carrier_num: None,
             assigned_traffic_slots: [false; 4],
             traffic_channel_owner: None,
@@ -497,7 +519,21 @@ impl<R: Copy> Default for Mac<R> {
     }
 }
 
-impl<R: Copy> Mac<R> {
+impl<R: Copy, const TRANSFERS: usize, const STOLEN: usize, const AUDIO: usize, const GROUPS: usize>
+    MacEngine<R, TRANSFERS, STOLEN, AUDIO, GROUPS>
+{
+    const VALID_CAPACITIES: () = {
+        assert!(TRANSFERS > 0 && TRANSFERS <= u8::MAX as usize);
+        assert!(STOLEN > 0 && STOLEN <= u8::MAX as usize);
+        assert!(AUDIO > 0 && AUDIO <= u8::MAX as usize);
+        assert!(GROUPS > 0 && GROUPS <= u16::MAX as usize);
+    };
+
+    pub const TRANSFER_QUEUE_BYTES: usize = core::mem::size_of::<BoundedQueue<QueuedUplink<R>, TRANSFERS>>();
+    pub const STOLEN_QUEUE_BYTES: usize = core::mem::size_of::<BoundedQueue<StolenSignalling<R>, STOLEN>>();
+    pub const AUDIO_QUEUE_BYTES: usize = core::mem::size_of::<BoundedQueue<SpeechFrame, AUDIO>>();
+    pub const GROUP_FILTER_BYTES: usize = core::mem::size_of::<GroupFilter<GROUPS>>();
+
     pub fn admission_mode(&self) -> AdmissionMode {
         self.admission
     }
@@ -749,6 +785,21 @@ impl<R: Copy> Mac<R> {
     }
 
     pub fn submit_sdu(&mut self, request: SubmitRequest<'_, R>, random_access_active: bool) -> Result<SubmitResult<R>, SubmitError<R>> {
+        self.submit_sdu_with_overflow(request, random_access_active, true)
+    }
+
+    /// Strict admission: a full backlog returns the input receipt without
+    /// evicting queued work or changing active/retained payloads.
+    pub fn try_submit_sdu(&mut self, request: SubmitRequest<'_, R>, random_access_active: bool) -> Result<SubmitResult<R>, SubmitError<R>> {
+        self.submit_sdu_with_overflow(request, random_access_active, false)
+    }
+
+    fn submit_sdu_with_overflow(
+        &mut self,
+        request: SubmitRequest<'_, R>,
+        random_access_active: bool,
+        replace_oldest: bool,
+    ) -> Result<SubmitResult<R>, SubmitError<R>> {
         if self.admission == AdmissionMode::ReceiveOnly {
             return Err(SubmitError {
                 reason: BitError::InvalidValue,
@@ -765,6 +816,12 @@ impl<R: Copy> Mac<R> {
             && self.has_assigned_traffic_slot()
             && let Ok(mac_block) = wire::stolen_data(request.issi, request.sdu)
         {
+            if !replace_oldest && self.pending_stolen_signalling.is_full() {
+                return Err(SubmitError {
+                    reason: BitError::Capacity,
+                    receipt: request.receipt,
+                });
+            }
             let discarded_stolen = self.pending_stolen_signalling.push_drop_oldest(StolenSignalling {
                 mac_block,
                 scrambling_code,
@@ -788,6 +845,12 @@ impl<R: Copy> Mac<R> {
                 }
             },
         };
+        if !replace_oldest && self.uplink_in_flight(random_access_active) && self.uplink_queue.is_full() {
+            return Err(SubmitError {
+                reason: BitError::Capacity,
+                receipt: request.receipt,
+            });
+        }
         let (tx_reporter, fragment) = match fragment {
             None => (request.receipt, None),
             Some((remainder, end_kind)) => (
@@ -1073,7 +1136,9 @@ impl<R: Copy> Mac<R> {
     }
 }
 
-impl Mac<u32> {
+impl<const TRANSFERS: usize, const STOLEN: usize, const AUDIO: usize, const GROUPS: usize>
+    MacEngine<u32, TRANSFERS, STOLEN, AUDIO, GROUPS>
+{
     /// Initialize directly in caller-owned storage without a full MAC temporary.
     /// Integer receipts own no resources; reset has the same in-place property.
     pub fn init_in_place(out: &mut core::mem::MaybeUninit<Self>) -> &mut Self {
@@ -1095,8 +1160,31 @@ impl Mac<u32> {
         self.admission = admission;
     }
 
+    /// Reset only after the caller has recovered every queued/active transfer.
+    /// An external retained handoff may remain alive: reset invalidates its
+    /// authorization, but terminal feedback must still return its old payload.
+    pub fn try_reset(&mut self) -> Result<(), AdmissionError> {
+        if self.pending_uplink.is_some()
+            || self.pending_fragment.is_some()
+            || self.reserved_tx.as_ref().is_some_and(|plan| plan.tx_reporter.is_some())
+            || !self.uplink_queue.is_empty()
+            || !self.pending_stolen_signalling.is_empty()
+        {
+            return Err(AdmissionError::Busy);
+        }
+        self.reset();
+        Ok(())
+    }
+
+    /// Revoke the unselected reserved tail and return its receipt. If a block
+    /// is retained, its receipt instead stays in the handoff until completion.
+    pub fn cancel_reserved(&mut self) -> Option<u32> {
+        self.reserved_tx.take().and_then(|plan| plan.tx_reporter)
+    }
+
     #[inline(never)]
     unsafe fn initialize(out: *mut Self) {
+        const { Self::VALID_CAPACITIES };
         // SAFETY: The caller guarantees aligned writable storage for all fields.
         // No reference to the outer MAC is formed until initialization completes.
         unsafe {
@@ -1117,7 +1205,7 @@ impl Mac<u32> {
             core::ptr::addr_of_mut!((*out).reserved_tx).write(None);
             core::ptr::addr_of_mut!((*out).valid_individual_ssi).write(None);
             let groups = core::ptr::addr_of_mut!((*out).valid_group_ssis.values).cast::<u32>();
-            for i in 0..MAX_ATTACHED_GROUPS {
+            for i in 0..GROUPS {
                 groups.add(i).write(0);
             }
             core::ptr::addr_of_mut!((*out).valid_group_ssis.len).write(0);

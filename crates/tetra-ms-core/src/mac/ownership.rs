@@ -7,7 +7,9 @@
 //! must be closed as `PartialUnknown`. Returned payloads permit caller-driven
 //! recovery, not automatic retransmission in an ungranted slot.
 
-use super::{Burst, Channel, FragmentAction, Grant, GrantError, Mac, TrafficBurst};
+#[cfg(test)]
+use super::Mac;
+use super::{Burst, Channel, FragmentAction, Grant, GrantError, MacEngine, TrafficBurst};
 use crate::admission::AdmissionMode;
 use crate::physical::{AttemptId, Disposition, FeedbackError};
 
@@ -74,23 +76,29 @@ struct Closed<R: Copy> {
 
 /// One bounded outstanding payload (speech, stolen block, or signalling).
 /// There is no hidden queue and no receipt-only retention substitute.
-pub struct Handoff<R: Copy> {
+pub struct Handoff<R: Copy, const TRANSFERS: usize = 16, const STOLEN: usize = 16, const AUDIO: usize = 4, const GROUPS: usize = 256> {
     retained: Option<Retained<R>>,
 }
 
-impl<R: Copy> Default for Handoff<R> {
+impl<R: Copy, const TRANSFERS: usize, const STOLEN: usize, const AUDIO: usize, const GROUPS: usize> Default
+    for Handoff<R, TRANSFERS, STOLEN, AUDIO, GROUPS>
+{
     fn default() -> Self {
         Self { retained: None }
     }
 }
 
-impl<R: Copy> Handoff<R> {
+impl<R: Copy, const TRANSFERS: usize, const STOLEN: usize, const AUDIO: usize, const GROUPS: usize>
+    Handoff<R, TRANSFERS, STOLEN, AUDIO, GROUPS>
+{
     pub fn attempt(&self) -> Option<AttemptId> {
         self.retained.as_ref().map(|retained| retained.attempt)
     }
 }
 
-impl<R: Copy> Handoff<R> {
+impl<R: Copy, const TRANSFERS: usize, const STOLEN: usize, const AUDIO: usize, const GROUPS: usize>
+    Handoff<R, TRANSFERS, STOLEN, AUDIO, GROUPS>
+{
     pub fn payload(&self) -> Option<&Payload<R>> {
         self.retained.as_ref().map(|retained| &retained.payload)
     }
@@ -100,13 +108,13 @@ impl<R: Copy> Handoff<R> {
     }
 
     /// Must be checked again at the transport boundary before future work.
-    pub fn is_authorized(&self, mac: &Mac<R>, attempt: AttemptId) -> bool {
+    pub fn is_authorized(&self, mac: &MacEngine<R, TRANSFERS, STOLEN, AUDIO, GROUPS>, attempt: AttemptId) -> bool {
         self.retained
             .as_ref()
             .is_some_and(|retained| retained.attempt == attempt && !retained.cancelled && mac.physical_active == Some(attempt))
     }
 
-    fn available(&self, mac: &Mac<R>) -> Result<(), FeedbackError> {
+    fn available(&self, mac: &MacEngine<R, TRANSFERS, STOLEN, AUDIO, GROUPS>) -> Result<(), FeedbackError> {
         if self.retained.is_some() || mac.physical_active.is_some() {
             return Err(FeedbackError::Busy);
         }
@@ -119,7 +127,13 @@ impl<R: Copy> Handoff<R> {
         Ok(())
     }
 
-    fn retain(&mut self, mac: &mut Mac<R>, payload: Payload<R>, source: Source, receipt: Option<R>) -> AttemptId {
+    fn retain(
+        &mut self,
+        mac: &mut MacEngine<R, TRANSFERS, STOLEN, AUDIO, GROUPS>,
+        payload: Payload<R>,
+        source: Source,
+        receipt: Option<R>,
+    ) -> AttemptId {
         mac.physical_sequence += 1;
         let attempt = AttemptId {
             epoch: mac.physical_epoch,
@@ -136,7 +150,7 @@ impl<R: Copy> Handoff<R> {
         attempt
     }
 
-    pub fn select_reserved(&mut self, mac: &mut Mac<R>) -> Result<Selection<R>, FeedbackError> {
+    pub fn select_reserved(&mut self, mac: &mut MacEngine<R, TRANSFERS, STOLEN, AUDIO, GROUPS>) -> Result<Selection<R>, FeedbackError> {
         self.available(mac)?;
         if mac.admission == AdmissionMode::ReceiveOnly {
             return Ok(Selection::Refused {
@@ -176,7 +190,11 @@ impl<R: Copy> Handoff<R> {
     }
 
     /// Installs/selects a fragment grant without consuming anything while busy.
-    pub fn select_fragment(&mut self, mac: &mut Mac<R>, grant: Option<Grant>) -> Result<Selection<R>, FeedbackError> {
+    pub fn select_fragment(
+        &mut self,
+        mac: &mut MacEngine<R, TRANSFERS, STOLEN, AUDIO, GROUPS>,
+        grant: Option<Grant>,
+    ) -> Result<Selection<R>, FeedbackError> {
         self.available(mac)?;
         if mac.admission == AdmissionMode::ReceiveOnly {
             return Ok(Selection::Refused {
@@ -196,7 +214,7 @@ impl<R: Copy> Handoff<R> {
         }
     }
 
-    pub fn select_traffic(&mut self, mac: &mut Mac<R>) -> Result<Selection<R>, FeedbackError> {
+    pub fn select_traffic(&mut self, mac: &mut MacEngine<R, TRANSFERS, STOLEN, AUDIO, GROUPS>) -> Result<Selection<R>, FeedbackError> {
         self.available(mac)?;
         if mac.admission == AdmissionMode::ReceiveOnly {
             return Ok(Selection::Refused {
@@ -214,7 +232,11 @@ impl<R: Copy> Handoff<R> {
 
     /// Adapter bridge for an already selected legacy direct fragment. Failure
     /// returns the entire burst to its caller, rather than losing its payload.
-    pub fn retain_direct(&mut self, mac: &mut Mac<R>, burst: Burst<R>) -> Result<AttemptId, (FeedbackError, Burst<R>)> {
+    pub fn retain_direct(
+        &mut self,
+        mac: &mut MacEngine<R, TRANSFERS, STOLEN, AUDIO, GROUPS>,
+        burst: Burst<R>,
+    ) -> Result<AttemptId, (FeedbackError, Burst<R>)> {
         if let Err(error) = self.available(mac) {
             return Err((error, burst));
         }
@@ -230,7 +252,7 @@ impl<R: Copy> Handoff<R> {
 
     /// Revokes further transport/protocol work, but does not free the retained
     /// payload. A later terminal outcome must still close this exact attempt.
-    pub fn cancel(&mut self, mac: &mut Mac<R>, attempt: AttemptId) -> Result<(), FeedbackError> {
+    pub fn cancel(&mut self, mac: &mut MacEngine<R, TRANSFERS, STOLEN, AUDIO, GROUPS>, attempt: AttemptId) -> Result<(), FeedbackError> {
         let retained = self
             .retained
             .as_mut()
@@ -250,7 +272,7 @@ impl<R: Copy> Handoff<R> {
     /// the payload. A stale/cancelled old outcome never mutates a newer MAC.
     pub fn physical_feedback(
         &mut self,
-        mac: &mut Mac<R>,
+        mac: &mut MacEngine<R, TRANSFERS, STOLEN, AUDIO, GROUPS>,
         attempt: AttemptId,
         disposition: Disposition,
     ) -> Result<Option<Completion<R>>, FeedbackError> {
@@ -278,7 +300,11 @@ impl<R: Copy> Handoff<R> {
     /// Explicit eager desktop-generation bridge. This advances legacy protocol
     /// state after generation, never supplies physical `Complete`, and must not
     /// be used as evidence for the strict physical contract.
-    pub fn legacy_generation_complete(&mut self, mac: &mut Mac<R>, attempt: AttemptId) -> Result<LegacyCompletion<R>, FeedbackError> {
+    pub fn legacy_generation_complete(
+        &mut self,
+        mac: &mut MacEngine<R, TRANSFERS, STOLEN, AUDIO, GROUPS>,
+        attempt: AttemptId,
+    ) -> Result<LegacyCompletion<R>, FeedbackError> {
         let closed = self.close(mac, attempt, true, true)?;
         Ok(LegacyCompletion {
             attempt,
@@ -297,7 +323,13 @@ impl<R: Copy> Handoff<R> {
             .ok_or(FeedbackError::StaleAttempt)
     }
 
-    fn close(&mut self, mac: &mut Mac<R>, attempt: AttemptId, advance: bool, receipt_completed: bool) -> Result<Closed<R>, FeedbackError> {
+    fn close(
+        &mut self,
+        mac: &mut MacEngine<R, TRANSFERS, STOLEN, AUDIO, GROUPS>,
+        attempt: AttemptId,
+        advance: bool,
+        receipt_completed: bool,
+    ) -> Result<Closed<R>, FeedbackError> {
         let retained = self.retained_for(attempt)?;
         let state_applied = !retained.cancelled && mac.physical_active == Some(attempt) && mac.physical_epoch == attempt.epoch;
         let receipt_complete = receipt_completed && !matches!(retained.source, Source::Reserved { final_block: false, .. });

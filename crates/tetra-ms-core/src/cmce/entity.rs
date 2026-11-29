@@ -207,24 +207,62 @@ pub struct CmceStatus {
     pub queued_actions: u16,
 }
 
-pub struct CmceCore {
+/// Inline CMCE storage. Drain actions before retrying an `OutputFull` event.
+///
+/// Capacities must be nonzero and fit `u16`; the action queue must hold a
+/// complete downlink burst (four actions) and a two-action burst for every call.
+///
+/// Invalid capacities are rejected when constructing or initializing storage:
+/// ```compile_fail
+/// use tetra_ms_core::cmce::CmceEngine;
+/// let _ = CmceEngine::<0, 2, 4>::new();
+/// ```
+/// ```compile_fail
+/// use tetra_ms_core::cmce::CmceEngine;
+/// let _ = CmceEngine::<2, 0, 4>::new();
+/// ```
+/// ```compile_fail
+/// use tetra_ms_core::cmce::CmceEngine;
+/// let _ = CmceEngine::<3, 2, 4>::new();
+/// ```
+/// ```compile_fail
+/// use tetra_ms_core::cmce::CmceEngine;
+/// let mut storage = core::mem::MaybeUninit::<CmceEngine<1, 1, 3>>::uninit();
+/// CmceEngine::init_in_place(&mut storage);
+/// ```
+pub struct CmceEngine<const CALLS: usize, const ORIGINATIONS: usize, const ACTIONS: usize> {
     admission: AdmissionMode,
     pub own_issi: Option<u32>,
     pub dltime: TdmaTime,
-    pub calls: CallTable<CmceCall, MAX_CALLS>,
-    pub pending_originations: PendingStack<PendingOrigination<BasicService>, MAX_ORIGINATIONS>,
-    actions: Queue<CmceAction, MAX_ACTIONS>,
+    pub calls: CallTable<CmceCall, CALLS>,
+    pub pending_originations: PendingStack<PendingOrigination<BasicService>, ORIGINATIONS>,
+    actions: Queue<CmceAction, ACTIONS>,
 }
+/// Hosted/default CMCE storage, retaining the original capacities.
+pub type CmceCore = CmceEngine<16, 16, 40>;
+
 const _: () = {
     assert!(!core::mem::needs_drop::<CmceCore>());
     assert!(!core::mem::needs_drop::<CmceCall>());
 };
-impl Default for CmceCore {
+impl<const CALLS: usize, const ORIGINATIONS: usize, const ACTIONS: usize> Default for CmceEngine<CALLS, ORIGINATIONS, ACTIONS> {
     fn default() -> Self {
         Self::new()
     }
 }
-impl CmceCore {
+impl<const CALLS: usize, const ORIGINATIONS: usize, const ACTIONS: usize> CmceEngine<CALLS, ORIGINATIONS, ACTIONS> {
+    const VALID_CAPACITIES: () = {
+        assert!(CALLS > 0 && CALLS <= u16::MAX as usize);
+        assert!(ORIGINATIONS > 0 && ORIGINATIONS <= u16::MAX as usize);
+        assert!(ACTIONS >= 4 && ACTIONS <= u16::MAX as usize);
+        assert!(ACTIONS >= 2 * CALLS);
+    };
+
+    pub const STORAGE_BYTES: usize = core::mem::size_of::<Self>();
+    pub const CALL_STORAGE_BYTES: usize = core::mem::size_of::<CallTable<CmceCall, CALLS>>();
+    pub const ORIGINATION_STORAGE_BYTES: usize = core::mem::size_of::<PendingStack<PendingOrigination<BasicService>, ORIGINATIONS>>();
+    pub const ACTION_STORAGE_BYTES: usize = core::mem::size_of::<Queue<CmceAction, ACTIONS>>();
+
     /// Initialize caller-owned storage without a complete temporary call entity.
     pub fn init_in_place(storage: &mut core::mem::MaybeUninit<Self>) -> &mut Self {
         // SAFETY: MaybeUninit grants exclusive, aligned, sufficiently sized
@@ -241,6 +279,7 @@ impl CmceCore {
     /// `out` must be aligned, writable, exclusively owned storage for `Self`.
     /// This initializes uninitialized storage; no previous value is dropped.
     pub unsafe fn init_at(out: *mut Self) {
+        let () = Self::VALID_CAPACITIES;
         // SAFETY: the caller supplies the complete entity; all fields are written.
         unsafe {
             core::ptr::addr_of_mut!((*out).own_issi).write(None);
@@ -252,6 +291,7 @@ impl CmceCore {
         }
     }
     pub fn new() -> Self {
+        let () = Self::VALID_CAPACITIES;
         Self {
             own_issi: None,
             admission: AdmissionMode::Active,
@@ -310,22 +350,43 @@ impl CmceCore {
             repeats: stealing,
         });
     }
+    /// Commit this call's requested state and emit the shared U-plane state.
+    /// A degrant/teardown may emit another still-active call's configuration.
     pub fn configure(&mut self, id: u16, mut state: MsUPlaneState) -> Result<(), CmceError> {
         if self.admission == AdmissionMode::ReceiveOnly {
             state.tx_grant = false;
         }
         let call = self.calls.get(&id).ok_or(CmceError::UnknownCall)?;
-        if self.calls.values().any(|other| other.blocks_uplane_of(id, call.kind)) {
+        // Listening priority must not discard a valid local floor grant.
+        if state.switch_u_plane
+            && !state.tx_grant
+            && call.last_uplane.is_none_or(|previous| !previous.switch_u_plane)
+            && self.calls.values().any(|other| other.blocks_uplane_of(id, call.kind))
+        {
             return Ok(());
         }
         self.reserve(1)?;
         let call = self.calls.get_mut(&id).ok_or(CmceError::UnknownCall)?;
         call.configure(state);
+        let own = (id, call.route, call.basic_service, state);
+        // MLE/MAC share one U-plane configuration. Clearing/degranting one call
+        // must retain another live floor, or its listening state, rather than
+        // switching that unrelated call off.
+        let effective = self
+            .calls
+            .values()
+            .filter_map(|other| {
+                let active = other.last_uplane.filter(|u| u.switch_u_plane)?;
+                (other.call_identifier != id && !state.tx_grant && (active.tx_grant || !state.switch_u_plane)).then_some((other, active))
+            })
+            .max_by_key(|(other, active)| (active.tx_grant, other.kind == MsCallKind::Individual))
+            .map(|(other, active)| (other.call_identifier, other.route, other.basic_service, active))
+            .unwrap_or(own);
         self.actions.push(CmceAction::Configure {
-            id,
-            route: call.route,
-            basic: call.basic_service,
-            state,
+            id: effective.0,
+            route: effective.1,
+            basic: effective.2,
+            state: effective.3,
         });
         Ok(())
     }
@@ -532,7 +593,7 @@ impl CmceCore {
                 self.transmitted(id)?;
             }
             CmceEvent::Tick => {
-                let mut ids = [None; MAX_CALLS];
+                let mut ids = [None; CALLS];
                 for (slot, (id, call)) in ids.iter_mut().zip(self.calls.iter()) {
                     *slot = call.timer_expiry_cause(self.dltime).map(|cause| (*id, cause));
                 }
@@ -542,7 +603,7 @@ impl CmceCore {
             }
             CmceEvent::Break | CmceEvent::Reopen => {
                 let reopen = matches!(event, CmceEvent::Reopen);
-                let mut ids = [None; MAX_CALLS];
+                let mut ids = [None; CALLS];
                 for (slot, id) in ids.iter_mut().zip(self.calls.keys()) {
                     *slot = Some(*id);
                 }
@@ -608,6 +669,18 @@ impl CmceCore {
     }
     fn downlink(&mut self, p: Downlink, sdu: &PackedBits, route: CallRoute) -> Result<(), CmceError> {
         let id = p.id;
+        if matches!(p.kind, 2 | 3 | 7 | 11 | 13 | 14) {
+            resolve_floor_grant(self.own_issi, p.grant, p.speaker)?;
+        }
+        if let Some(new_id) = p.new_id
+            && new_id != id
+            && self.calls.contains_key(&id)
+            && self.calls.contains_key(&new_id)
+        {
+            // The public table's remap helper permits replacement; a network
+            // reassignment must not silently evict a concurrently tracked call.
+            return Err(CmceError::Capacity);
+        }
         match p.kind {
             7 => {
                 let basic = p.basic.ok_or(CmceError::InvalidValue)?;
@@ -650,7 +723,7 @@ impl CmceCore {
                 if kind != MsCallKind::Individual {
                     let grant = resolve_floor_grant(self.own_issi, p.grant, p.speaker)?;
                     self.apply_grant(id, p.grant, p.speaker)?;
-                    if grant == 3 {
+                    if grant == 0 || grant == 3 {
                         self.notify(NoticeKind::TxGranted, id, p, sdu, grant, p.speaker, route);
                     }
                 }

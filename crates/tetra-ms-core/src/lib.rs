@@ -17,6 +17,7 @@ pub mod mac;
 pub mod mle;
 pub mod mm;
 pub mod physical;
+pub mod profile;
 mod queue;
 pub mod random_access;
 pub mod reassembly;

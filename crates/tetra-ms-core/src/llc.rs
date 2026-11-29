@@ -176,18 +176,40 @@ struct Ack {
     ts: u8,
 }
 
-pub struct LlcCore {
+/// Allocation-free basic-link storage with compile-time queue capacities.
+///
+/// Every capacity must fit a `u16` queue length. `ACTIONS` must be at least
+/// `PENDING + UDATA + ACKS` for an atomic tick, and at least two for a downlink
+/// that both completes an outbound command and delivers data. Constructors and
+/// [`Self::MEMORY_FOOTPRINT`] check these constraints at compile time.
+///
+/// For example, `LlcEngine<2, 2, 2, 2, 6>` retains full-size wire PDUs while
+/// reducing the number of simultaneously stored commands and actions.
+///
+/// ```compile_fail
+/// use tetra_ms_core::llc::{LlcConfig, LlcEngine};
+/// let _ = LlcEngine::<2, 2, 2, 2, 5>::new(LlcConfig { own_issi: 1 });
+/// ```
+///
+/// ```compile_fail
+/// use tetra_ms_core::llc::{LlcConfig, LlcEngine};
+/// let _ = LlcEngine::<1, 1, 1, 1, 65536>::new(LlcConfig { own_issi: 1 });
+/// ```
+pub struct LlcEngine<const PENDING: usize, const UDATA: usize, const ACKS: usize, const LINKS: usize, const ACTIONS: usize> {
     config: LlcConfig,
     admission: AdmissionMode,
     epoch: u32,
     next_receipt: u32,
     ignored_acks: u32,
-    links: Queue<Link, { LINK_CAPACITY as usize }>,
-    pending: Queue<Pending, { PENDING_CAPACITY as usize }>,
-    udata: Queue<Udata, { UDATA_CAPACITY as usize }>,
-    acks: Queue<Ack, { ACK_CAPACITY as usize }>,
-    actions: Queue<LlcAction, { ACTION_CAPACITY as usize }>,
+    links: Queue<Link, LINKS>,
+    pending: Queue<Pending, PENDING>,
+    udata: Queue<Udata, UDATA>,
+    acks: Queue<Ack, ACKS>,
+    actions: Queue<LlcAction, ACTIONS>,
 }
+
+/// Hosted/default storage, retaining the original capacities and API.
+pub type LlcCore = LlcEngine<8, 8, 8, 8, 24>;
 
 /// Byte sizes for this compilation target, available without std or an allocator.
 #[derive(Debug, Clone, Copy)]
@@ -203,23 +225,49 @@ pub struct MemoryFootprint {
     pub links: u32,
 }
 
-pub const MEMORY_FOOTPRINT: MemoryFootprint = MemoryFootprint {
-    core: core::mem::size_of::<LlcCore>() as u32,
-    event: core::mem::size_of::<LlcEvent<'_>>() as u32,
-    action: core::mem::size_of::<LlcAction>() as u32,
-    status: core::mem::size_of::<LlcStatus>() as u32,
-    pending_queue: core::mem::size_of::<Queue<Pending, { PENDING_CAPACITY as usize }>>() as u32,
-    action_queue: core::mem::size_of::<Queue<LlcAction, { ACTION_CAPACITY as usize }>>() as u32,
-    ack_queue: core::mem::size_of::<Queue<Ack, { ACK_CAPACITY as usize }>>() as u32,
-    udata_queue: core::mem::size_of::<Queue<Udata, { UDATA_CAPACITY as usize }>>() as u32,
-    links: core::mem::size_of::<Queue<Link, { LINK_CAPACITY as usize }>>() as u32,
-};
+pub const MEMORY_FOOTPRINT: MemoryFootprint = LlcCore::MEMORY_FOOTPRINT;
 
-impl LlcCore {
+impl<const PENDING: usize, const UDATA: usize, const ACKS: usize, const LINKS: usize, const ACTIONS: usize>
+    LlcEngine<PENDING, UDATA, ACKS, LINKS, ACTIONS>
+{
+    const CAPACITY_CHECK: () = {
+        assert!(PENDING <= u16::MAX as usize);
+        assert!(UDATA <= u16::MAX as usize);
+        assert!(ACKS <= u16::MAX as usize);
+        assert!(LINKS <= u16::MAX as usize);
+        assert!(ACTIONS <= u16::MAX as usize);
+        let pending_and_udata = match PENDING.checked_add(UDATA) {
+            Some(total) => total,
+            None => panic!("LLC capacity sum overflow"),
+        };
+        let total = match pending_and_udata.checked_add(ACKS) {
+            Some(total) => total,
+            None => panic!("LLC capacity sum overflow"),
+        };
+        assert!(ACTIONS >= total);
+        assert!(ACTIONS >= 2);
+    };
+
+    pub const MEMORY_FOOTPRINT: MemoryFootprint = {
+        let () = Self::CAPACITY_CHECK;
+        MemoryFootprint {
+            core: core::mem::size_of::<Self>() as u32,
+            event: core::mem::size_of::<LlcEvent<'_>>() as u32,
+            action: core::mem::size_of::<LlcAction>() as u32,
+            status: core::mem::size_of::<LlcStatus>() as u32,
+            pending_queue: core::mem::size_of::<Queue<Pending, PENDING>>() as u32,
+            action_queue: core::mem::size_of::<Queue<LlcAction, ACTIONS>>() as u32,
+            ack_queue: core::mem::size_of::<Queue<Ack, ACKS>>() as u32,
+            udata_queue: core::mem::size_of::<Queue<Udata, UDATA>>() as u32,
+            links: core::mem::size_of::<Queue<Link, LINKS>>() as u32,
+        }
+    };
+
     /// Initialize caller-owned storage without a complete temporary core on the
     /// stack. This is the preferred constructor for static embedded/FFI storage.
     /// Invalid configuration leaves the storage untouched.
     pub fn init_in_place(storage: &mut core::mem::MaybeUninit<Self>, config: LlcConfig) -> Result<&mut Self, LlcError> {
+        let () = Self::CAPACITY_CHECK;
         config.validate()?;
         let out = storage.as_mut_ptr();
         // SAFETY: MaybeUninit grants exclusive, aligned storage for Self.
@@ -242,6 +290,7 @@ impl LlcCore {
     }
 
     pub fn new(config: LlcConfig) -> Result<Self, LlcError> {
+        let () = Self::CAPACITY_CHECK;
         config.validate()?;
         Ok(Self {
             config,
@@ -259,6 +308,7 @@ impl LlcCore {
 
     /// In-place reset. No second core is constructed. Old receipts become stale.
     /// Reset deliberately cancels queued commands; the caller owns cancellation notification.
+    /// Use [`Self::cancel_pending`] and [`Self::try_reset`] for explicit ownership accounting.
     pub fn reset(&mut self, config: LlcConfig) -> Result<(), LlcError> {
         config.validate()?;
         let epoch = self.epoch.checked_add(1).ok_or(LlcError::GenerationExhausted)?;
@@ -272,6 +322,52 @@ impl LlcCore {
         self.acks.clear();
         self.actions.clear();
         Ok(())
+    }
+
+    /// Cancel one caller-owned command, returning its key and current receipt
+    /// (if still held). Pending commands, queued unitdata and unpolled command
+    /// actions are included. Its queued Transmit/Completed actions are removed.
+    ///
+    /// The caller must also discard any previously polled transmission for this
+    /// command. Late feedback becomes stale; receipt counters are never rewound.
+    /// Automatic ACKs and Deliver actions are not commands and remain queued.
+    pub fn cancel_pending(&mut self) -> Option<(u32, Option<Receipt>)> {
+        let cancelled = self
+            .pending
+            .pop()
+            .map(|entry| (entry.command, entry.receipt))
+            .or_else(|| self.udata.pop().map(|entry| (entry.command, None)))
+            .or_else(|| {
+                self.actions.iter().find_map(|action| match action {
+                    LlcAction::Transmit {
+                        command,
+                        receipt,
+                        ack_slot: None,
+                        ..
+                    } => Some((*command, *receipt)),
+                    LlcAction::Completed { command, .. } => Some((*command, None)),
+                    _ => None,
+                })
+            })?;
+        self.actions.retain(|action| match action {
+            LlcAction::Transmit {
+                command, ack_slot: None, ..
+            }
+            | LlcAction::Completed { command, .. } => *command != cancelled.0,
+            _ => true,
+        });
+        Some(cancelled)
+    }
+
+    /// Reset only after every command has completed or been accounted for with
+    /// [`Self::cancel_pending`], and all ACKs and actions have been drained.
+    /// Busy storage returns `ReceiptBusy` without changing state.
+    pub fn try_reset(&mut self, config: LlcConfig) -> Result<(), LlcError> {
+        config.validate()?;
+        if self.pending.len() != 0 || self.udata.len() != 0 || self.acks.len() != 0 || self.actions.len() != 0 {
+            return Err(LlcError::ReceiptBusy);
+        }
+        self.reset(config)
     }
 
     /// Errors never consume a command or partially modify protocol state.
@@ -370,23 +466,14 @@ impl LlcCore {
         if !self.links.iter().any(|link| link.ssi == request.address.ssi) && self.links.free() == 0 {
             return Err(LlcError::CapacityExceeded);
         }
-        if !self.links.iter().any(|link| link.ssi == request.address.ssi) {
-            self.links.push(Link {
-                ssi: request.address.ssi,
-                next_ns: 0,
-            });
-        }
-        let mut ns = 0;
-        for link in self.links.iter_mut() {
-            if link.ssi == request.address.ssi {
-                ns = link.next_ns;
-                link.next_ns ^= 1;
-                break;
-            }
-        }
+        let ns = self
+            .links
+            .iter()
+            .find(|link| link.ssi == request.address.ssi)
+            .map_or(0, |link| link.next_ns);
         let mut pdu = PackedBits::new();
         let fcs = u32::from(request.fcs) << 2;
-        if let Some(ack) = ack_index.and_then(|index| self.acks.remove(index as u16)) {
+        if let Some(ack) = ack_index.and_then(|index| self.acks.iter().nth(index)) {
             pdu.push(4, fcs)?;
             pdu.push(1, u32::from(ack.nr))?;
         } else {
@@ -394,6 +481,21 @@ impl LlcCore {
         }
         pdu.push(1, u32::from(ns))?;
         pdu.append(request.sdu)?;
+        if !self.links.iter().any(|link| link.ssi == request.address.ssi) {
+            self.links.push(Link {
+                ssi: request.address.ssi,
+                next_ns: 0,
+            });
+        }
+        for link in self.links.iter_mut() {
+            if link.ssi == request.address.ssi {
+                link.next_ns ^= 1;
+                break;
+            }
+        }
+        if let Some(index) = ack_index {
+            self.acks.remove(index as u16);
+        }
         self.pending.push(Pending {
             command: request.command,
             address: request.address,
@@ -452,6 +554,7 @@ impl LlcCore {
                 .filter(|&index| self.pending.iter().nth(index).is_some_and(|entry| entry.ns == nr))
         });
         self.reserve_actions(u16::from(matched.is_some()) + u16::from(deliver))?;
+        let sdu = if deliver { Some(PackedBits::from_view(payload)?) } else { None };
         if let Some(ns) = ns.filter(|_| owe_ack) {
             self.acks.push(Ack {
                 address,
@@ -467,7 +570,7 @@ impl LlcCore {
         } else if nr.is_some() {
             self.ignored_acks = self.ignored_acks.saturating_add(1);
         }
-        if deliver {
+        if let Some(sdu) = sdu {
             self.actions.push(LlcAction::Deliver {
                 tag,
                 service: if kind == 2 {
@@ -476,7 +579,7 @@ impl LlcCore {
                     Service::Acknowledged
                 },
                 fcs: fcs_present,
-                sdu: PackedBits::from_view(payload)?,
+                sdu,
             });
         }
         Ok(())
@@ -530,7 +633,7 @@ impl LlcCore {
             }
         }
         self.pending.retain(|entry| !entry.expired);
-        let mut blocked = [0; PENDING_CAPACITY as usize];
+        let mut blocked = [0; PENDING];
         let mut blocked_len = 0;
         for entry in self.pending.iter_mut() {
             if entry.receipt.is_some() {

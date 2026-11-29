@@ -351,6 +351,149 @@ Cross-layer examples:
 [fragmented receive and ACK](../crates/tetra-ms-core/tests/portable_receive.rs),
 and [MLE details](PORTABLE_MLE.md).
 
+### Native handset storage profile
+
+`tetra_ms_core::profile` provides compile-time aliases, not a runtime mode or
+an ABI-v1 replacement. All components remain independently caller-owned.
+The default aliases and public constants retain their capacities and method
+signatures. No heap, payload pool, parser copy or platform dependency is added:
+smaller inline queues already meet the measured component budget.
+
+| Alias | Concrete public type | Bounds |
+| --- | --- | --- |
+| `HandsetLlc` | `llc::LlcEngine<2, 2, 2, 2, 6>` | 2 pending acknowledged commands, 2 unitdata commands, 2 automatic ACKs, 2 peer sequence records, 6 actions |
+| `HandsetMac` | `mac::MacEngine<u32, 4, 4, 4, 64>` | 1 active transfer plus 4 queued transfers, 4 stolen blocks, 4 speech blocks, 64 unique group filters |
+| `HandsetHandoff` | `mac::ownership::Handoff<u32, 4, 4, 4, 64>` | 1 externally retained physical attempt; excluded from the component sum |
+| `HandsetMle` | `mle::MleEngine<16, 4>` | Separate 16-carrier scan/survey snapshots, full 64-entry identity output, 4 actions |
+| `HandsetMm` | `mm::MmEngine<5>` | 5 actions; group sets and wire-order lists still hold 63 elements |
+| `HandsetCmce` | `cmce::CmceEngine<2, 2, 4>` | 2 calls, 2 pending originations, 4 actions |
+| `HandsetSds` | `sds::SdsEngine<8, 2>` | 8 concurrent report references, 2 actions; all 256 reference values remain usable |
+| `HandsetReassembly`, `HandsetRandomAccess`, `HandsetAccessParams` | Existing reassembly, RA and parameter types | Unchanged four 4096-bit chains, one strict RA procedure, all four access codes |
+
+The default types remain LLC `8/8/8/8/24`, MAC `16/16/4/256`,
+MLE `256/64/8`, MM 8 actions, CMCE `16/16/40`, SDS `256/4`.
+`Mac<R>` and `IdentitySet` remain default aliases; custom storage uses
+`MacEngine<R, TRANSFERS, STOLEN, AUDIO, GROUPS>` and `GroupFilter<GROUPS>`.
+MLE keeps the concrete `MleAction` enum and its full 64-group output, including
+compatibility with `use MleAction::*` and individual variant imports.
+Generic constructors check capacity invariants at compile time, including
+fixed-width queue counters and the minimum complete-event output reservation.
+
+These limits reduce concurrency/backlog, not the protocol vocabulary. Group
+and individual simplex calls, floor demand/cease, release/restoration,
+registration/affiliation/detach, speech and implemented SDS/status/reporting
+use the same engines. Calls beyond the two live slots return capacity errors;
+pending originations do not evict calls. LLC's two peer sequence records persist
+until reset, so changing among more than two peers requires draining/cancelling
+and resetting LLC, or choosing a larger `LINKS` bound. Carrier lists are owned
+snapshots; replacing them with more than 16 entries is rejected atomically.
+SDS keeps the legacy reference-only correlation rule: reuse replaces its
+destination, any report clears that key, and there is no new timeout. A full
+eight-reference table returns `SdsError::Bits(BitError::Capacity)` before
+emitting or changing any tracking; updating an existing reference still fits.
+CMCE commits each call's requested state but arbitrates the shared U-plane
+output: clearing/degranting one call retains another live floor or listening
+state. Its `Configure` action can therefore identify that other call, rather
+than disabling the common MAC U-plane. A valid new local floor is not suppressed
+by private-call listening priority.
+
+Atomic output limits are exercised by actual events, not inferred from queue
+sizes: LLC can emit 2 transmissions + 2 unitdata + 2 ACKs in one tick; CMCE
+group SETUP/self-grant emits Created + Setup + Configure + TxGranted, and
+two-call Tick/Reopen reserve four outputs. MLE heartbeat can emit RSSI + two
+BREAKs + cleared RSSI. MM reserves five for ordinary events; a tested elapsed
+tick emits two registration retry pairs plus one group timeout. Larger elapsed
+batches explicitly return `ActionCapacity` unchanged and must be split after
+draining outputs. SDS delivery/report acknowledgement needs both action slots.
+Drain outputs before the next event: these are whole-event reservations, not
+promises to accept arbitrarily accumulated work.
+
+The packed PDU limit remains 2688 bits, fragment limit 4096 bits, SDS type-4
+limit 2047 bits (2023 user bits after SDS-TL's 24-bit header), and a MAC speech
+block still contains **both 137-bit frames**, 274 bits total. The existing
+uplink MAC limit is also unchanged: one 56-bit access prefix plus at most six
+reserved full slots supports at most 1630 SDU bits. Consequently a full
+63-element affiliation or maximum SDS wire payload is independently
+encodable/receivable but cannot be sent as one such MAC transfer, on either
+profile. Callers must partition supported group operations or refuse an
+oversized transfer; the profile does not silently shorten PDUs or invent a
+long-transfer procedure. A 24-group affiliation is tested through MM/MLE/LLC,
+MAC fragmentation/Null fill and retained physical completion.
+
+Use the native strict admission and ownership paths:
+
+* `HandsetMac::try_submit_sdu` returns the incoming receipt with
+  `BitError::Capacity` on a full backlog, without evicting pending work.
+  `submit_sdu` retains the default compatibility displacement contract.
+  `BoundedQueue::try_push` similarly returns the entire rejected value.
+* `HandsetLlc::cancel_pending() -> Option<(u32, Option<Receipt>)>` cancels one
+  queued/pending command and removes its transmit/completion actions. Account
+  its key and current receipt; drain remaining Deliver/automatic ACK actions.
+  `try_reset(config)` refuses occupied storage with `ReceiptBusy`. Receipt
+  counters never rewind on cancellation; old feedback cannot close new work.
+* For MAC, collect both receipts from `abandon_access`, drain public transfer
+  and stolen queues, and use `cancel_reserved` to return an unselected tail's
+  receipt. `try_reset` refuses remaining transfer ownership with `Busy`.
+  A selected receipt/payload stays in `HandsetHandoff` through cancellation or
+  reset until its exact terminal feedback. An old completion returns only the
+  old payload and cannot progress a newer epoch.
+
+Existing `reset` methods keep their compatibility contracts. Before using
+those destructive resets, account queued actions, calls, SDS references and
+external receipt owners; do not initialize live storage to recycle identifiers.
+Selection is not emission: use strict RA `select_downlink_slot_for` and
+`physical_feedback`, MAC handoffs and LLC `Transmitted`/`Rejected`/`Deferred`,
+not eager legacy generation as an embedded completion policy. Reserve downstream
+capacity before committing a received block or releasing a completed fragment;
+on backpressure retry the same completed view, never append it again.
+Set ReceiveOnly on every participating component, including this profile.
+
+Prefer the existing in-place constructors with independently borrowed static
+storage. A profile import does not create or copy a second grouped core:
+
+```rust
+use core::mem::MaybeUninit;
+use tetra_ms_core::{
+    llc::{LlcConfig, LlcError},
+    mac::downlink,
+    mle::{MleConfig, MleEvent, Network},
+    profile::{HandsetLlc, HandsetMac, HandsetMle},
+    types::BitView,
+};
+
+fn initialize_llc(storage: &mut MaybeUninit<HandsetLlc>)
+    -> Result<&mut HandsetLlc, LlcError>
+{
+    HandsetLlc::init_in_place(storage, LlcConfig { own_issi: 1 })
+}
+
+// Illustrative host-owned storage; production supplies static storage and
+// handles each error rather than expecting success.
+let mut mac_storage = MaybeUninit::uninit();
+let mac = HandsetMac::init_in_place(&mut mac_storage);
+let mut mle_storage = MaybeUninit::uninit();
+let mle = HandsetMle::init_in_place(&mut mle_storage);
+let config = MleConfig {
+    home_network: Network { mcc: 238, mnc: 6 },
+    allowed_networks: &[],
+    subscriber_class: None,
+};
+let bytes = [0xa9, 0x79, 0x79, 0xda, 0x77, 0x00, 0x0d, 0x30];
+let bits = BitView::new(&bytes, 60).unwrap(); // Already FEC/CRC-qualified input.
+let candidate = downlink::sync_metadata(bits).unwrap(); // Pure inspection.
+if candidate.mle.mcc == 238 && candidate.mle.mnc == 6 {
+    mle.handle(config, MleEvent::Sync(bits.window(31, 29).unwrap())).unwrap();
+    mac.adopt_sync(downlink::sync(bits).unwrap()); // Explicit adoption after MLE.
+}
+```
+
+`examples/memory_layout.rs` supplies cross-target literal size/alignment and
+queue constants plus separately borrowed in-place initialization wrappers.
+`profile::HANDSET_COMPONENT_STATE_BYTES` enforces a separate 24576-byte
+aggregate ceiling; component ceilings are LLC 4096, MAC 6144, MLE 2560,
+MM 3072, CMCE 2048 and SDS 1024 bytes. Default aggregate/buffer/ABI ceilings
+remain independent and unchanged.
+
 ## Versioned C ABI
 
 Every component uses ABI version 1. Headers document event/action integers,
@@ -440,19 +583,52 @@ The following compiler-IR measurements use `nightly-2026-11-22`
 (`bdf712ee8`, LLVM 23.1.6), release opt-level 2, codegen-units 1 and panic abort.
 CK803S uses abiv2/little-endian/soft-float/no-high-registers and the target JSON
 SHA-256 `48cbb294b0721185f30569846a8b3027e8a81597bc64267a380e4e35578fc814`.
-M33 uses `thumbv8m.main-none-eabihf`. Other compiler/target layouts are unknown
-until measured. Rust private padding is not stable ABI.
+M33 uses `thumbv8m.main-none-eabihf`; i686 uses `i686-unknown-linux-gnu`.
+The defaults were rebuilt from `7610b0d3f88aef9528fbb77bf884ba084ca45463`
+before storage changes and are unchanged in the new build. Rust private padding
+is not stable ABI; other compiler/target layouts require measurement.
+
+| Component | CK803S / i686 default | CK803S / i686 handset | M33 default | M33 handset |
+| --- | ---: | ---: | ---: | ---: |
+| LLC | 14920 / 4 | 3760 / 4 | 14920 / 4 | 3760 / 4 |
+| MAC | 14316 / 4 | 5964 / 4 | 14316 / 4 | 5964 / 4 |
+| Random access | 24 / 4 | 24 / 4 | 24 / 4 | 24 / 4 |
+| Access parameters | 104 / 4 | 104 / 4 | 104 / 4 | 104 / 4 |
+| Four fragment chains | 2208 / 4 | 2208 / 4 | 2208 / 4 | 2208 / 4 |
+| MLE | 6416 / 4 | 2352 / 4 | 6416 / 4 | 2352 / 4 |
+| MM | 4524 / 4 | 2952 / 4 | 4524 / 4 | 2952 / 4 |
+| CMCE | 19548 / 4 | 2020 / 4 | 19548 / 4 | 2020 / 4 |
+| SDS | 3464 / 4 | 776 / 4 | 3472 / 8 | 784 / 8 |
+| **Component sum** | **65524** | **20160** | **65532** | **20168** |
+| Grouped `repr(C)` storage / alignment | 65524 / 4 | 20160 / 4 | 65536 / 8 | 20168 / 8 |
+| Grouped padding beyond sum | 0 | 0 | 4 | 0 |
+
+Sizes are bytes / alignment. The grouped probe uses LLC, MAC, RA, access
+parameters, reassembly, MLE, MM, CMCE, SDS in that order. The handset saves
+**45364 component bytes** on all three targets (about 69.2%), with 4416 bytes
+remaining below the exact CK803S component ceiling. No pool storage is hidden
+or excluded to achieve this number.
+
+Queue/filter storage includes its counters and padding, not just payload arrays:
+
+| Storage | CK803S / i686 default -> handset | M33 default -> handset |
+| --- | ---: | ---: |
+| LLC pending / unitdata | 3012 / 2852 -> 756 / 716 | same |
+| LLC ACKs / links / actions | 100 / 100 / 8836 -> 28 / 28 / 2212 | same |
+| MAC transfers / stolen / speech | 9348 / 772 / 180 -> 2340 / 196 / 180 | same |
+| MAC group filter | 1028 -> 260 | same |
+| MLE actions / scan / survey | 4292 / 1024 / 1024 -> 2148 / 64 / 64 | same |
+| MM actions | 4196 -> 2624 | same |
+| CMCE calls / originations / actions | 1348 / 260 / 17924 -> 172 / 36 / 1796 | same |
+| SDS references / actions | 2048 / 1412 -> 64 / 708 | 2048 / 1416 -> 64 / 712 |
+
+These queues/filters align to 4 except M33 SDS actions, which align to 8.
+MAC's complete 256-entry usage-marker map remains 2048 bytes in both profiles.
+Payload buffers are still inline, immutable in a retained handoff, and unchanged
+in size; report references use a checked bounded sparse table, not payload handles.
 
 | Object | CK803S bytes / alignment | M33 bytes / alignment |
 | --- | ---: | ---: |
-| LLC core | 14920 / 4 | 14920 / 4 |
-| MAC core | 14316 / 4 | 14316 / 4 |
-| Random access / access parameters | 24 / 4; 104 / 4 | 24 / 4; 104 / 4 |
-| Four fragment chains | 2208 / 4 | 2208 / 4 |
-| MLE core | 6416 / 4 | 6416 / 4 |
-| MM core | 4524 / 4 | 4524 / 4 |
-| CMCE core | 19548 / 4 | 19548 / 4 |
-| SDS core | 3464 / 4 | 3472 / 8 |
 | LLC event / action | 28 / 4; 368 / 4 | 28 / 4; 368 / 4 |
 | Packed bits / fragment bits | 340 / 4; 516 / 4 | 340 / 4; 516 / 4 |
 | Coding workspace / SB1 workspace | 2880 / 4; 1728 / 4 | 2880 / 4; 1728 / 4 |
@@ -462,10 +638,8 @@ CK803S and **65532 bytes** on M33. The 64 KiB aggregate ceiling, LLC ceilings,
 fixed buffer checks and fixed-width pointer-free C layout/storage budgets
 remain enforced on every target. Private reference equalities are not
 pointer-width portability requirements. Before these API changes the same
-compiler measured M33's component sum as 65476; the untouched CK803S and Linux
-i686 builds failed solely because their sum was 65472, not that M33 reference.
-Windows i686's different alignment passed that old reference, illustrating why
-pointer width alone is insufficient. This excludes
+compiler measured M33's component sum as 65476. The old architecture-specific
+reference checks have already been replaced with ceilings. Both sums exclude
 inter-object alignment, caller config/events/actions, coding workspace,
 physical handoffs/block tracking, audio/DMA buffers and task stacks.
 On both measured targets, a caller-owned `Handoff<u32>` is 120 bytes and a
@@ -477,13 +651,26 @@ in-place `initialize` functions. Host adapters own boxed workspaces outside
 the portable crate. Viterbi converts hard bits during metric accumulation
 without a separate soft-bit array.
 
+Fresh `.stack_sizes` records for the handset probe's initializer wrappers
+are below. They show individual static frames, **not** transitive call-chain,
+ISR or task-watermark bounds; runtime helpers and platform callers are additional.
+No wrapper constructs a complete second component:
+
+| Function | CK803S | M33 | i686 |
+| --- | ---: | ---: | ---: |
+| `initialize_llc`, `initialize_cmce`, `initialize_sds` | 0 | 0 | 0 |
+| `initialize_mac` | 8 | 16 | 12 |
+| MAC's out-of-line `initialize` helper | 16 | 24 | 12 |
+| `initialize_mle` | 12 | 16 | 12 |
+| `initialize_mm` | 288 | 296 | 284 |
+
 A **16 KiB stack** is a working full-protocol/C-boundary estimate, not a proven
 worst case or hardware watermark. Include runtime helpers, callers and nested
 interrupts, and remeasure for your compiler/settings. Large C storage/status
 objects should not be automatic variables on a small task stack.
 
 The all-component freestanding M33 smoke link with Clang/LLD has measured
-141505 bytes text, zero data and 48540 bytes BSS with no undefined symbols.
+144677 bytes text, zero data and 48540 bytes BSS with no undefined symbols.
 It is a link fixture, not bootable firmware; some caller objects are automatic,
 so BSS is not its whole RAM budget. This is not a CK803S C/codec/runtime link
 or a current firmware flash/RAM/stack fit proof.
@@ -510,6 +697,30 @@ cargo clippy -p tetra-ms-types -p tetra-ms-core -p tetra-ms-ffi -p tetra-phy-cor
 cargo build -p tetra-ms-core -p tetra-ms-ffi -p tetra-phy-core --no-default-features --target thumbv8m.main-none-eabihf
 cargo fmt --all -- --check
 ```
+
+Focused profile and layout compilation:
+
+```sh
+cargo test -p tetra-ms-core --test handset --test llc --test cmce_entity --locked
+cargo rustc -p tetra-ms-core --example memory_layout --release --target thumbv8m.main-none-eabihf -- --emit=llvm-ir
+cargo rustc -p tetra-ms-core --example memory_layout --release --target i686-unknown-linux-gnu -- --emit=llvm-ir
+```
+
+Read the `DEFAULT_LAYOUT`, `HANDSET_LAYOUT`, `DEFAULT_QUEUES` and
+`HANDSET_QUEUES` constants from the emitted IR. No target executable is run.
+For the exact supplied CK803S JSON, use the pinned compiler, its matching
+`rust-src`, opt-level 2, codegen-units 1, panic abort and:
+
+```sh
+RUSTFLAGS="-C force-unwind-tables=no -Z emit-stack-sizes" cargo +nightly-2026-11-22 rustc --locked --release -Zjson-target-spec -Zbuild-std=core,compiler_builtins --target ck803s.json -p tetra-ms-core --example memory_layout -- --emit=llvm-ir
+```
+
+Use a separate target/build directory for each measurement. On Windows set
+the flags with PowerShell environment assignments and pass the JSON's actual
+absolute path. Do not infer stack high-water marks from static frame records:
+call-chain/ISR/runtime/codec/platform costs and real firmware integration remain
+unmeasured by this probe. The smaller component sum alone is not a firmware-fit
+claim, and no consumer memory regions, HAL, RF or flashing are involved.
 
 The inspect-then-apply Rust example above is checked as a Markdown doctest:
 

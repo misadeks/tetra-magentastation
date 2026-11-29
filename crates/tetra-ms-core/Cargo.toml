@@ -18,3 +18,7 @@ required-features = ["std"]
 [[example]]
 name = "embedded"
 crate-type = ["rlib"]
+
+[[example]]
+name = "memory_layout"
+crate-type = ["rlib"]

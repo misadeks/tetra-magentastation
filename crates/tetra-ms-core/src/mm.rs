@@ -444,16 +444,25 @@ pub enum Action {
     DetachComplete,
 }
 
-pub struct MmCore {
+/// Default mobility-management storage, including the full wire group lists.
+pub type MmCore = MmEngine<ACTION_CAPACITY>;
+
+/// Configurable action backlog; group and registration wire capacities are fixed.
+pub struct MmEngine<const ACTIONS: usize> {
     config: Config,
     admission: AdmissionMode,
     state: MmState,
-    actions: Queue<Action, ACTION_CAPACITY>,
+    actions: Queue<Action, ACTIONS>,
 }
 
 const _: () = assert!(!core::mem::needs_drop::<MmCore>());
 
-impl MmCore {
+impl<const ACTIONS: usize> MmEngine<ACTIONS> {
+    const VALID_CAPACITIES: () = assert!(ACTIONS >= 5 && ACTIONS <= u16::MAX as usize);
+
+    /// Target-specific action storage, including the queue length and padding.
+    pub const ACTION_QUEUE_BYTES: usize = core::mem::size_of::<Queue<Action, ACTIONS>>();
+
     fn initial_state(config: Config, groups: &[u32]) -> Result<MmState, Error> {
         config.validate()?;
         Ok(MmState {
@@ -476,6 +485,7 @@ impl MmCore {
     }
 
     pub fn new(config: Config, groups: &[u32]) -> Result<Self, Error> {
+        const { Self::VALID_CAPACITIES };
         Ok(Self {
             config,
             admission: AdmissionMode::Active,
@@ -487,6 +497,7 @@ impl MmCore {
     /// Initialize static/caller-owned storage without a complete core temporary.
     /// Invalid configuration leaves every byte of the destination untouched.
     pub fn init_in_place<'s>(storage: &'s mut core::mem::MaybeUninit<Self>, config: Config, groups: &[u32]) -> Result<&'s mut Self, Error> {
+        const { Self::VALID_CAPACITIES };
         config.validate()?;
         let mut attached = GroupSet::new();
         for &gssi in groups {

@@ -106,21 +106,33 @@ pub enum SdsAction {
     },
 }
 
-/// All 256 on-air references are representable; reuse replaces the previous
-/// destination, matching the MS application's reference-keyed map.
-pub struct SdsCore {
+/// Default direct-index storage for all 256 outstanding on-air references.
+pub type SdsCore = SdsEngine<256, ACTION_CAPACITY>;
+
+/// All 256 reference values remain representable. Smaller tables bound only
+/// concurrent reports, storing the reference in the destination's unused byte.
+/// Reuse replaces the previous destination, retaining reference-keyed behavior.
+pub struct SdsEngine<const REFERENCES: usize, const ACTIONS: usize> {
     admission: AdmissionMode,
-    outstanding: [Option<u32>; 256],
-    actions: Queue<SdsAction, ACTION_CAPACITY>,
+    outstanding: [Option<u32>; REFERENCES],
+    actions: Queue<SdsAction, ACTIONS>,
 }
 const _: () = assert!(!core::mem::needs_drop::<SdsCore>());
-impl Default for SdsCore {
+impl<const REFERENCES: usize, const ACTIONS: usize> Default for SdsEngine<REFERENCES, ACTIONS> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl SdsCore {
+impl<const REFERENCES: usize, const ACTIONS: usize> SdsEngine<REFERENCES, ACTIONS> {
+    const VALID_CAPACITIES: () = {
+        assert!(REFERENCES > 0 && REFERENCES <= 256);
+        assert!(ACTIONS >= 2 && ACTIONS <= u16::MAX as usize);
+    };
+
+    pub const ACTION_QUEUE_BYTES: usize = core::mem::size_of::<Queue<SdsAction, ACTIONS>>();
+    pub const REFERENCE_BYTES: usize = core::mem::size_of::<[Option<u32>; REFERENCES]>();
+
     /// Initialize caller-owned storage without a complete temporary SDS entity.
     pub fn init_in_place(storage: &mut core::mem::MaybeUninit<Self>) -> &mut Self {
         // SAFETY: MaybeUninit grants exclusive, aligned, sufficiently sized
@@ -135,10 +147,11 @@ impl SdsCore {
     /// `out` must be aligned, writable, exclusively owned storage for `Self`.
     /// No previous value is dropped.
     pub unsafe fn init_at(out: *mut Self) {
+        const { Self::VALID_CAPACITIES };
         // SAFETY: the caller provides the complete core; initialize every field.
         unsafe {
             let entries = core::ptr::addr_of_mut!((*out).outstanding).cast::<Option<u32>>();
-            for index in 0..256 {
+            for index in 0..REFERENCES {
                 entries.add(index).write(None);
             }
             Queue::init_at(core::ptr::addr_of_mut!((*out).actions));
@@ -146,14 +159,25 @@ impl SdsCore {
         }
     }
     pub const fn new() -> Self {
+        const { Self::VALID_CAPACITIES };
         Self {
-            outstanding: [None; 256],
+            outstanding: [None; REFERENCES],
             admission: AdmissionMode::Active,
             actions: Queue::new(),
         }
     }
     pub fn outstanding(&self, reference: u8) -> Option<u32> {
-        self.outstanding[usize::from(reference)]
+        let index = self.reference_index(reference)?;
+        self.outstanding[index].map(|value| if REFERENCES == 256 { value } else { value & 0xff_ffff })
+    }
+    fn reference_index(&self, reference: u8) -> Option<usize> {
+        if REFERENCES == 256 {
+            Some(usize::from(reference))
+        } else {
+            self.outstanding
+                .iter()
+                .position(|entry| entry.is_some_and(|value| (value >> 24) as u8 == reference))
+        }
     }
     pub fn status(&self) -> SdsStatus {
         SdsStatus {
@@ -166,7 +190,8 @@ impl SdsCore {
         self.actions.clear();
     }
     pub fn cancel(&mut self, reference: u8) -> bool {
-        self.outstanding[usize::from(reference)].take().is_some()
+        self.reference_index(reference)
+            .is_some_and(|index| self.outstanding[index].take().is_some())
     }
     pub fn pop_action(&mut self) -> Option<SdsAction> {
         self.actions.pop()
@@ -199,6 +224,15 @@ impl SdsCore {
         if self.actions.free() < count {
             return Err(SdsError::OutputFull);
         }
+        let tracking_index = match plan.tracking {
+            Tracking::Set(reference, _) => Some(
+                self.reference_index(reference)
+                    .or_else(|| self.outstanding.iter().position(Option::is_none))
+                    .ok_or(SdsError::Bits(BitError::Capacity))?,
+            ),
+            Tracking::Clear(reference) => self.reference_index(reference),
+            Tracking::None => None,
+        };
         let initial = self.actions.len();
         self.emit(plan.first)?;
         if let Some(second) = plan.second
@@ -209,8 +243,19 @@ impl SdsCore {
         }
         match plan.tracking {
             Tracking::None => {}
-            Tracking::Set(reference, destination) => self.outstanding[usize::from(reference)] = Some(destination),
-            Tracking::Clear(reference) => self.outstanding[usize::from(reference)] = None,
+            Tracking::Set(reference, destination) => {
+                let value = if REFERENCES == 256 {
+                    destination
+                } else {
+                    destination | (u32::from(reference) << 24)
+                };
+                self.outstanding[tracking_index.expect("preflighted reference slot")] = Some(value);
+            }
+            Tracking::Clear(_) => {
+                if let Some(index) = tracking_index {
+                    self.outstanding[index] = None;
+                }
+            }
         }
         Ok(())
     }

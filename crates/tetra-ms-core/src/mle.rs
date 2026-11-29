@@ -263,14 +263,18 @@ pub struct MleState {
     pub survey_monitor_ticks: u16,
 }
 
-pub struct MleCore {
+pub type MleCore = MleEngine<CANDIDATE_CAPACITY, ACTION_CAPACITY>;
+
+/// Bounded carrier snapshots and event backlog. Identity output retains its
+/// full default shape, including enum-variant imports.
+pub struct MleEngine<const CANDIDATES: usize, const ACTIONS: usize> {
     admission: AdmissionMode,
     state: MleState,
-    scan_candidates: [u32; CANDIDATE_CAPACITY],
+    scan_candidates: [u32; CANDIDATES],
     scan_count: u16,
-    survey_candidates: [u32; CANDIDATE_CAPACITY],
+    survey_candidates: [u32; CANDIDATES],
     survey_count: u16,
-    actions: Queue<MleAction, ACTION_CAPACITY>,
+    actions: Queue<MleAction, ACTIONS>,
 }
 
 /// Target-specific static storage sizes, without constructing the component.
@@ -295,33 +299,41 @@ pub const MEMORY_FOOTPRINT: MemoryFootprint = MemoryFootprint {
     survey_candidates: core::mem::size_of::<[u32; CANDIDATE_CAPACITY]>() as u32,
 };
 
-impl Default for MleCore {
+impl<const CANDIDATES: usize, const ACTIONS: usize> Default for MleEngine<CANDIDATES, ACTIONS> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl MleCore {
+impl<const CANDIDATES: usize, const ACTIONS: usize> MleEngine<CANDIDATES, ACTIONS> {
+    const VALID_CAPACITIES: () = {
+        assert!(CANDIDATES > 0 && CANDIDATES <= u16::MAX as usize);
+        assert!(ACTIONS >= 4 && ACTIONS <= u16::MAX as usize);
+    };
+
+    pub const MEMORY_FOOTPRINT: MemoryFootprint = MemoryFootprint {
+        core: core::mem::size_of::<Self>() as u32,
+        event: core::mem::size_of::<MleEvent<'static>>() as u32,
+        action: core::mem::size_of::<MleAction>() as u32,
+        state: core::mem::size_of::<MleState>() as u32,
+        action_queue: core::mem::size_of::<Queue<MleAction, ACTIONS>>() as u32,
+        scan_candidates: core::mem::size_of::<[u32; CANDIDATES]>() as u32,
+        survey_candidates: core::mem::size_of::<[u32; CANDIDATES]>() as u32,
+    };
+
     /// Initialize caller-owned storage without constructing a core-sized
     /// temporary. Reinitialization discards queued actions.
     pub fn init_in_place(out: &mut core::mem::MaybeUninit<Self>) -> &mut Self {
+        const { Self::VALID_CAPACITIES };
         let pointer = out.as_mut_ptr();
         // SAFETY: MaybeUninit supplies exclusively borrowed, aligned writable
         // storage. Every field is initialized before assuming the value valid.
         unsafe {
             core::ptr::addr_of_mut!((*pointer).state).write(MleState::default());
             core::ptr::addr_of_mut!((*pointer).admission).write(AdmissionMode::Active);
-            core::ptr::write_bytes(
-                core::ptr::addr_of_mut!((*pointer).scan_candidates).cast::<u32>(),
-                0,
-                CANDIDATE_CAPACITY,
-            );
+            core::ptr::write_bytes(core::ptr::addr_of_mut!((*pointer).scan_candidates).cast::<u32>(), 0, CANDIDATES);
             core::ptr::addr_of_mut!((*pointer).scan_count).write(0);
-            core::ptr::write_bytes(
-                core::ptr::addr_of_mut!((*pointer).survey_candidates).cast::<u32>(),
-                0,
-                CANDIDATE_CAPACITY,
-            );
+            core::ptr::write_bytes(core::ptr::addr_of_mut!((*pointer).survey_candidates).cast::<u32>(), 0, CANDIDATES);
             core::ptr::addr_of_mut!((*pointer).survey_count).write(0);
             Queue::init_at(core::ptr::addr_of_mut!((*pointer).actions));
             out.assume_init_mut()
@@ -329,12 +341,13 @@ impl MleCore {
     }
 
     pub fn new() -> Self {
+        const { Self::VALID_CAPACITIES };
         Self {
             state: MleState::default(),
             admission: AdmissionMode::Active,
-            scan_candidates: [0; CANDIDATE_CAPACITY],
+            scan_candidates: [0; CANDIDATES],
             scan_count: 0,
-            survey_candidates: [0; CANDIDATE_CAPACITY],
+            survey_candidates: [0; CANDIDATES],
             survey_count: 0,
             actions: Queue::new(),
         }
@@ -503,8 +516,8 @@ impl MleCore {
         Ok(())
     }
 
-    fn copy_candidates(out: &mut [u32; CANDIDATE_CAPACITY], candidates: &[u32]) -> Result<(), MleError> {
-        if candidates.len() > CANDIDATE_CAPACITY {
+    fn copy_candidates(out: &mut [u32; CANDIDATES], candidates: &[u32]) -> Result<(), MleError> {
+        if candidates.len() > CANDIDATES {
             return Err(MleError::CapacityExceeded);
         }
         out[..candidates.len()].copy_from_slice(candidates);
