@@ -422,7 +422,7 @@ impl MleCore {
                 });
             }
             MleEvent::Sync(sdu) => {
-                let sync = Sync::parse(sdu)?;
+                let sync = SyncMetadata::parse(sdu)?;
                 self.sync(config, sync);
             }
             MleEvent::Sysinfo(sdu) => {
@@ -623,7 +623,7 @@ impl MleCore {
         }
     }
 
-    fn sync(&mut self, config: MleConfig<'_>, sync: Sync) {
+    fn sync(&mut self, config: MleConfig<'_>, sync: SyncMetadata) {
         let network = Network {
             mcc: sync.mcc,
             mnc: sync.mnc,
@@ -730,16 +730,28 @@ impl MleCore {
     }
 }
 
-struct Sync {
-    mcc: u16,
-    mnc: u16,
-    neighbor_cell_broadcast: u8,
-    cell_load_ca: u8,
-    late_entry_supported: bool,
+/// D-MLE-SYNC wire fields, independent of configured or serving networks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncMetadata {
+    /// Raw ten-bit country code.
+    pub mcc: u16,
+    /// Raw fourteen-bit network code.
+    pub mnc: u16,
+    /// Raw two-bit neighbor-cell broadcast encoding.
+    pub neighbor_cell_broadcast: u8,
+    /// Raw two-bit cell-load encoding.
+    pub cell_load_ca: u8,
+    pub late_entry_supported: bool,
 }
 
-impl Sync {
-    fn parse(bits: BitView<'_>) -> Result<Self, MleError> {
+impl SyncMetadata {
+    /// Pure parse of at least 29 MSB-first D-MLE-SYNC payload bits.
+    ///
+    /// Input starts at MCC, not the MAC header; trailing bits are ignored.
+    /// The caller owns FEC/CRC validation. Truncation is a `BitError::Truncated`;
+    /// all raw field encodings are retained without applying network policy.
+    /// `MleEvent::Sync` uses this same parser before its stateful processing.
+    pub fn parse(bits: BitView<'_>) -> Result<Self, BitError> {
         Ok(Self {
             mcc: bits.read(0, 10)? as u16,
             mnc: bits.read(10, 14)? as u16,

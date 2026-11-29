@@ -21,6 +21,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends clang llvm lld
       - run: cargo fmt --all -- --check
       - run: cargo test -p tetra-ms-types -p tetra-ms-core --features std
+      - name: Check portable guide Rust example
+        run: |
+          cargo build -p tetra-ms-core --locked
+          rustdoc --test docs/PORTABLE_MS.md --edition 2024 --extern tetra_ms_core=target/debug/libtetra_ms_core.rlib -L dependency=target/debug/deps
       - run: cargo test -p tetra-phy-core
       - run: cargo test -p tetra-ms-ffi --features c-smoke
       - run: cargo test -p tetra-ms-ffi --features std,c-smoke

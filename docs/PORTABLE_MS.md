@@ -183,6 +183,80 @@ TX-max, access thresholds/parameter, downlink timeout and optional CCK ID.
 Reserved codes are retained; these fields imply neither a qualified power
 mapping nor permission to transmit.
 
+##### Pure BSCH/SYNC candidate inspection
+
+`mac::downlink::sync_metadata(BitView<'_>) -> Result<SyncMetadata, DecodeError>`
+reads a complete synchronization candidate without consulting configuration,
+home-network values or cached serving-cell data. The owned, `Copy` result contains
+`header: SyncHeader` and `mle: mle::SyncMetadata`; it retains no borrowed input.
+It does not modify MAC, MLE, MM, clock, scrambler or queued actions.
+
+Input is at least **60 MSB-first information bits**, starting at the MAC system
+code: 31 MAC-SYNC bits followed immediately by 29 D-MLE-SYNC bits. The caller
+must already have performed **FEC decoding and RF CRC validation**; this parser
+does neither. Do not pass coding, CRC or burst framing bits. Trailing bits are
+ignored, and checked `BitView::window` offsets are relative to the supplied view.
+
+| Record | Fields, in wire order (bit widths) |
+| --- | --- |
+| `header` | `system_code` (4), `colour_code` (6), `time.t` (2, wire value + 1), `time.f` (5), `time.m` (6), `sharing_mode` (2), `ts_reserved_frames` (3), `u_plane_dtx` (1), `frame_18_ext` (1), `reserved` (1) |
+| `mle` | `mcc` (10), `mnc` (14), `neighbor_cell_broadcast` (2), `cell_load_ca` (2), `late_entry_supported` (1) |
+
+`header.sdu_offset` is 31; `header.time.h` is zero because SYNC carries no
+hyperframe number. Frame 1..=18 and multiframe 1..=60 are validated.
+Every two-bit timeslot encoding maps to 1..=4; an out-of-width value is not
+representable in the wire input. Short headers or payloads return
+`DecodeError::Bits(BitError::Truncated)`, and invalid TDMA values return
+`DecodeError::Bits(BitError::InvalidValue)`. Fixed-width reads bound the other
+fields; raw codes (including reserved system/sharing/frame encodings, country
+and network codes, and a nonzero reserved bit) are exposed rather than assigned
+consumer policy.
+
+`mle::SyncMetadata::parse(BitView<'_>) -> Result<Self, BitError>` also exposes
+the pure 29-bit payload parser, starting at MCC. Normal `MleEvent::Sync` uses
+that same parser before applying policy/state changes. The original
+`downlink::Sync` shape, `downlink::sync` signature and intentional **31-bit
+header-only** behavior remain unchanged.
+
+Inspect first, then explicitly apply using existing APIs. This example's
+network/colour comparison is caller policy, not automatic selection:
+
+```rust
+use tetra_ms_core::{
+    mac::{downlink, MsMac},
+    mle::{MleConfig, MleCore, MleEvent, Network},
+    types::BitView,
+};
+
+// Information bits only; the caller has already checked FEC/RF CRC.
+let bytes = [0xa9, 0x79, 0x79, 0xda, 0x77, 0x00, 0x0d, 0x30];
+let bits = BitView::new(&bytes, 60).expect("complete input");
+let serving_network = Network { mcc: 238, mnc: 6 };
+let serving_colour = 37;
+let config = MleConfig {
+    home_network: serving_network,
+    allowed_networks: &[],
+    subscriber_class: None,
+};
+let mut mac = MsMac::default();
+let mut mle = MleCore::new();
+
+let candidate = downlink::sync_metadata(bits).expect("valid SYNC fields");
+let network = Network { mcc: candidate.mle.mcc, mnc: candidate.mle.mnc };
+if network == serving_network && candidate.header.colour_code == serving_colour {
+    let offset = candidate.header.sdu_offset;
+    let payload = bits.window(offset, bits.len() - offset).expect("checked boundary");
+    mle.handle(config, MleEvent::Sync(payload)).expect("MLE application accepted");
+    mac.adopt_sync(downlink::sync(bits).expect("already validated header"));
+}
+```
+
+Production callers must handle application errors/backpressure and drain/route
+MLE actions through their existing adapters. Probe success is not a state
+commit, an RF-integrity result or registration authorization; clock/scrambler
+and cross-component application ordering remain caller-owned. Rust metadata
+records are not a new C ABI; ABI-v1 layouts and buffer ceilings are unchanged.
+
 `mac::receive::BlockTracker` correlates receive epoch, cell epoch, recovered
 slot, logical channel and full/first/second block. Advance the stack only on
 an advanced/gap slot; a gap is not an access opportunity. Check eligibility
@@ -435,6 +509,13 @@ cargo test -p tetra-ms-ffi --features std,c-smoke
 cargo clippy -p tetra-ms-types -p tetra-ms-core -p tetra-ms-ffi -p tetra-phy-core --all-targets --all-features -- -D warnings
 cargo build -p tetra-ms-core -p tetra-ms-ffi -p tetra-phy-core --no-default-features --target thumbv8m.main-none-eabihf
 cargo fmt --all -- --check
+```
+
+The inspect-then-apply Rust example above is checked as a Markdown doctest:
+
+```sh
+cargo build -p tetra-ms-core --locked
+rustdoc --test docs/PORTABLE_MS.md --edition 2024 --extern tetra_ms_core=target/debug/libtetra_ms_core.rlib -L dependency=target/debug/deps
 ```
 
 Application tests require native SoapySDR linkage, but the offline fixtures use no

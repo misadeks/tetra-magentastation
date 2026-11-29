@@ -271,9 +271,63 @@ pub struct Sync {
     pub sdu_offset: u16,
 }
 
+/// MAC-SYNC wire fields (31 bits), without cell-selection policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncHeader {
+    /// Raw four-bit system code, including reserved encodings.
+    pub system_code: u8,
+    pub colour_code: u8,
+    /// The wire carries no hyperframe number; `h` is zero.
+    pub time: TdmaTime,
+    /// Raw two-bit sharing mode.
+    pub sharing_mode: u8,
+    /// Raw three-bit reserved-frame encoding, not a decoded frame count.
+    pub ts_reserved_frames: u8,
+    pub u_plane_dtx: bool,
+    pub frame_18_ext: bool,
+    /// Retained even when nonzero; no reserved-bit policy is imposed.
+    pub reserved: bool,
+    /// D-MLE-SYNC start, relative to the supplied view.
+    pub sdu_offset: u16,
+}
+
+/// Owned, fixed-width metadata from MAC-SYNC and its D-MLE-SYNC payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncMetadata {
+    pub header: SyncHeader,
+    pub mle: crate::mle::SyncMetadata,
+}
+
+/// Parse only the 31-bit MAC header; a complete MLE payload is not required.
 pub fn sync(bits: BitView<'_>) -> Result<Sync, DecodeError> {
+    let header = sync_header(bits)?;
+    Ok(Sync {
+        colour_code: header.colour_code,
+        time: header.time,
+        sdu_offset: header.sdu_offset,
+    })
+}
+
+/// Inspect at least 60 MSB-first bits: 31 MAC-SYNC + 29 D-MLE-SYNC.
+///
+/// The caller must supply FEC-decoded, CRC-validated BSCH information bits,
+/// starting at the system code (without coding/CRC bits). Trailing bits are
+/// ignored. This function performs no RF CRC check and reads no configuration
+/// or protocol state; it neither retains the view nor changes clocks,
+/// scrambling, MAC, MLE or registration state.
+///
+/// Short input returns `DecodeError::Bits(BitError::Truncated)`; frame or
+/// multiframe outside 1..=18 or 1..=60 returns `BitError::InvalidValue`.
+/// All two-bit wire timeslots map to 1..=4. Raw/reserved encodings are retained.
+pub fn sync_metadata(bits: BitView<'_>) -> Result<SyncMetadata, DecodeError> {
+    let header = sync_header(bits)?;
+    let mle = crate::mle::SyncMetadata::parse(bits.window(header.sdu_offset, bits.len() - header.sdu_offset)?)?;
+    Ok(SyncMetadata { header, mle })
+}
+
+fn sync_header(bits: BitView<'_>) -> Result<SyncHeader, DecodeError> {
     let mut reader = Reader { bits, pos: 0 };
-    reader.read(4)?; // system code
+    let system_code = reader.read(4)? as u8;
     let colour_code = reader.read(6)? as u8;
     let time = TdmaTime {
         t: reader.read(2)? as u8 + 1,
@@ -281,13 +335,23 @@ pub fn sync(bits: BitView<'_>) -> Result<Sync, DecodeError> {
         m: reader.read(6)? as u8,
         h: 0,
     };
-    reader.read(8)?; // sharing, reserved frames, DTX, frame-18 extension, reserved
+    let sharing_mode = reader.read(2)? as u8;
+    let ts_reserved_frames = reader.read(3)? as u8;
+    let u_plane_dtx = reader.read(1)? != 0;
+    let frame_18_ext = reader.read(1)? != 0;
+    let reserved = reader.read(1)? != 0;
     if !time.is_valid() {
         return Err(BitError::InvalidValue.into());
     }
-    Ok(Sync {
+    Ok(SyncHeader {
+        system_code,
         colour_code,
         time,
+        sharing_mode,
+        ts_reserved_frames,
+        u_plane_dtx,
+        frame_18_ext,
+        reserved,
         sdu_offset: reader.pos,
     })
 }
