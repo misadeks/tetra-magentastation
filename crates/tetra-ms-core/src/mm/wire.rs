@@ -1,10 +1,10 @@
 //! MM wire layouts shared with the application PDU representations.
 
 use super::{
-    Config, Error, GROUP_CLASS_OF_USAGE, GroupAttachments, GroupList, GroupOperation, GroupRequest, GroupSet, LocationUpdateType,
-    MAX_GROUPS,
+    ClassOfMs, Config, Error, GROUP_CLASS_OF_USAGE, GroupAttachments, GroupList, GroupOperation, GroupRequest, GroupSet,
+    LocationUpdateType, MAX_GROUPS, RegistrationConfig,
 };
-use tetra_ms_types::bits::{BitView, PackedBits};
+use tetra_ms_types::bits::{BitError, BitView, MAX_PDU_BITS, PackedBits};
 
 pub(super) enum Downlink<'a> {
     Accept {
@@ -303,22 +303,118 @@ pub(super) fn location_update(
     groups: &[u32],
     report: bool,
 ) -> Result<(), Error> {
+    if let Some(identity) = identity {
+        command_location_update(bits, lu, identity, groups, report, ClassOfMs::DEFAULT)
+    } else {
+        encode_location_update(bits, lu, false, None, None, None, None, &[], false)
+    }
+}
+
+pub(super) fn initial_location_update(
+    bits: &mut PackedBits,
+    lu: LocationUpdateType,
+    identity: Config,
+    groups: &[u32],
+    registration: &RegistrationConfig,
+) -> Result<(), Error> {
+    registration.validate()?;
+    identity.validate()?;
+    let initial = registration.initial;
+    encode_location_update(
+        bits,
+        lu,
+        initial.request_to_append_la,
+        initial.class_of_ms.then_some(registration.class_of_ms),
+        initial.energy_saving_mode,
+        initial.ssi.then_some(identity.issi),
+        initial.mni.then_some(u32::from(identity.mcc) << 14 | u32::from(identity.mnc)),
+        if initial.groups { groups } else { &[] },
+        false,
+    )
+}
+
+pub(super) fn command_location_update(
+    bits: &mut PackedBits,
+    lu: LocationUpdateType,
+    identity: Config,
+    groups: &[u32],
+    report: bool,
+    class: ClassOfMs,
+) -> Result<(), Error> {
+    identity.validate()?;
+    encode_location_update(
+        bits,
+        lu,
+        false,
+        Some(class),
+        None,
+        Some(identity.issi),
+        Some(u32::from(identity.mcc) << 14 | u32::from(identity.mnc)),
+        groups,
+        report,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_location_update(
+    bits: &mut PackedBits,
+    lu: LocationUpdateType,
+    append_la: bool,
+    class: Option<ClassOfMs>,
+    energy: Option<u8>,
+    ssi: Option<u32>,
+    mni: Option<u32>,
+    groups: &[u32],
+    report: bool,
+) -> Result<(), Error> {
+    if groups.len() > MAX_GROUPS {
+        return Err(Error::GroupCapacity);
+    }
+    if groups.iter().any(|&gssi| gssi > 0xff_ffff) {
+        return Err(Error::InvalidIdentity);
+    }
+    let obit = class.is_some() || energy.is_some() || ssi.is_some() || mni.is_some() || !groups.is_empty() || report;
+    let mut len = 10;
+    if obit {
+        len += 6
+            + 24 * u16::from(class.is_some())
+            + 3 * u16::from(energy.is_some())
+            + 24 * u16::from(ssi.is_some())
+            + 24 * u16::from(mni.is_some());
+        if !groups.is_empty() {
+            len += 42 + 30 * groups.len() as u16;
+        }
+        if report {
+            len += 17;
+        }
+    }
+    if u32::from(bits.len()) + u32::from(len) > u32::from(MAX_PDU_BITS) {
+        return Err(BitError::Capacity.into());
+    }
     bits.push(4, 2)?;
     bits.push(3, lu as u32)?;
-    bits.push(2, 0)?; // No appended LA or cipher control.
-    bits.push(1, u32::from(identity.is_some()))?;
-    let Some(identity) = identity else { return Ok(()) };
-    bits.push(1, 1)?;
-    bits.push(24, 0x18_0060)?; // Original clear-mode class of MS, AI version 3.
-    bits.push(2, 0)?; // No energy saving mode or LA information.
-    bits.push(1, 1)?;
-    bits.push(24, identity.issi)?;
-    bits.push(1, 1)?;
-    bits.push(24, u32::from(identity.mcc) << 14 | u32::from(identity.mnc))?;
-    if !groups.is_empty() {
-        if groups.len() > MAX_GROUPS {
-            return Err(Error::GroupCapacity);
+    bits.push(1, u32::from(append_la))?;
+    bits.push(1, 0)?; // Cipher control remains off.
+    bits.push(1, u32::from(obit))?;
+    if !obit {
+        return Ok(());
+    }
+    bits.push(1, u32::from(class.is_some()))?;
+    if let Some(class) = class {
+        bits.push(24, class.raw())?;
+    }
+    bits.push(1, u32::from(energy.is_some()))?;
+    if let Some(energy) = energy {
+        bits.push(3, u32::from(energy))?;
+    }
+    bits.push(1, 0)?; // LA information layout is not yet verified.
+    for identity in [ssi, mni] {
+        bits.push(1, u32::from(identity.is_some()))?;
+        if let Some(identity) = identity {
+            bits.push(24, identity)?;
         }
+    }
+    if !groups.is_empty() {
         // Mandatory 3 bits + nested header 16 + count 6 + final m-bit.
         element_header(bits, 3, 26 + 30 * groups.len() as u16)?;
         bits.push(3, 0b011)?; // Reserved, detach-all mode, optional elements.
@@ -338,4 +434,40 @@ pub(super) fn detach() -> Result<PackedBits, Error> {
     bits.push(4, 1)?;
     bits.push(1, 0)?;
     Ok(bits)
+}
+
+#[cfg(test)]
+mod registration_tests {
+    use super::*;
+
+    #[test]
+    fn initial_encoding_checks_remaining_capacity_before_writing() {
+        let identity = Config {
+            issi: 1,
+            mcc: 0,
+            mnc: 0,
+            initial_la: 0,
+        };
+        for remaining in [9, 10] {
+            let mut bits = PackedBits::new();
+            for _ in 0..MAX_PDU_BITS - remaining {
+                bits.push(1, 1).unwrap();
+            }
+            let before = bits.clone();
+            let result = initial_location_update(
+                &mut bits,
+                LocationUpdateType::ItsiAttach,
+                identity,
+                &[],
+                &RegistrationConfig::DEFAULT,
+            );
+            if remaining == 9 {
+                assert_eq!(result, Err(Error::Bits(BitError::Capacity)));
+                assert_eq!(bits, before);
+            } else {
+                result.unwrap();
+                assert_eq!(bits.len(), MAX_PDU_BITS);
+            }
+        }
+    }
 }

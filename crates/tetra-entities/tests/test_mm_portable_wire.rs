@@ -1,6 +1,9 @@
 //! Characterization against the pre-extraction PDU codecs, without the MS adapter.
 use tetra_core::{BitBuffer, typed_pdu_fields::Type3FieldGeneric};
-use tetra_ms_core::mm::{Action, Config, Event, MmCore, RegState};
+use tetra_ms_core::mm::{
+    Action, ClassOfMs as PortableClass, Config, Event, InitialRegistration, LocationUpdateType as PortableLu, MmCore, RegState,
+    RegistrationConfig,
+};
 use tetra_pdus::mm::{
     enums::location_update_type::LocationUpdateType,
     fields::{
@@ -8,6 +11,74 @@ use tetra_pdus::mm::{
     },
     pdus::{d_location_update_command::DLocationUpdateCommand, u_location_update_demand::ULocationUpdateDemand},
 };
+
+#[test]
+fn configurable_initial_fields_match_existing_pdu_layout_and_reject_every_truncation() {
+    let identity = Config {
+        issi: 1,
+        mcc: 2,
+        mnc: 3,
+        initial_la: 0,
+    };
+    for mask in 0..32 {
+        for append in [false, true] {
+            for groups in [vec![7], (1..=63).collect()] {
+                let config = RegistrationConfig {
+                    class_of_ms: PortableClass::clear_mode(false, false, if groups.len() == 1 { 0 } else { 3 }).unwrap(),
+                    initial: InitialRegistration {
+                        class_of_ms: mask & 1 != 0,
+                        ssi: mask & 2 != 0,
+                        mni: mask & 4 != 0,
+                        groups: mask & 8 != 0,
+                        energy_saving_mode: (mask & 16 != 0).then_some(0),
+                        request_to_append_la: append,
+                    },
+                };
+                let packed = config.encode_initial(PortableLu::ItsiAttach, identity, &groups).unwrap();
+                let text: String = (0..packed.len())
+                    .map(|pos| if packed.view().read(pos, 1).unwrap() == 0 { '0' } else { '1' })
+                    .collect();
+                let mut buffer = BitBuffer::from_bitstr(&text);
+                let pdu = ULocationUpdateDemand::from_bitbuf(&mut buffer).unwrap();
+                assert_eq!(buffer.get_len_remaining(), 0);
+                assert_eq!(pdu.location_update_type, LocationUpdateType::ItsiAttach);
+                assert_eq!(pdu.request_to_append_la, append);
+                assert!(!pdu.cipher_control);
+                assert_eq!(pdu.class_of_ms.is_some(), config.initial.class_of_ms);
+                if let Some(class) = &pdu.class_of_ms {
+                    assert!(!class.voice);
+                    assert!(class.e2e_encryption_not_supported);
+                    assert_eq!(class.air_interface_version, if groups.len() == 1 { 0 } else { 3 });
+                }
+                assert_eq!(pdu.ssi, config.initial.ssi.then_some(1));
+                assert_eq!(pdu.address_extension, config.initial.mni.then_some(2 << 14 | 3));
+                assert_eq!(pdu.energy_saving_mode.is_some(), config.initial.energy_saving_mode.is_some());
+                assert!(pdu.la_information.is_none());
+                assert_eq!(pdu.group_identity_location_demand.is_some(), config.initial.groups);
+                if let Some(group) = &pdu.group_identity_location_demand {
+                    assert_eq!(group.group_identity_attach_detach_mode, 1);
+                    let entries = group.group_identity_uplink.as_ref().unwrap();
+                    assert_eq!(entries.len(), groups.len());
+                    for (entry, &gssi) in entries.iter().zip(&groups) {
+                        assert_eq!(entry.gssi, Some(gssi));
+                        assert_eq!(entry.class_of_usage, Some(4));
+                    }
+                }
+                let mut expected = BitBuffer::new_autoexpand(256);
+                pdu.to_bitbuf(&mut expected).unwrap();
+                assert_eq!(text, expected.to_bitstr());
+                if mask == 31 && append && groups.len() == 1 {
+                    for len in 0..text.len() {
+                        assert!(
+                            ULocationUpdateDemand::from_bitbuf(&mut BitBuffer::from_bitstr(&text[..len])).is_err(),
+                            "truncated at {len}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
 
 #[test]
 fn command_response_wire_matches_original_encoder_at_group_boundaries() {

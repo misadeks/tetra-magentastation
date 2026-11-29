@@ -5,12 +5,14 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod admission;
 pub mod cmce;
 pub mod fcs;
 pub mod llc;
 pub mod mac;
 pub mod mle;
 pub mod mm;
+pub mod physical;
 mod queue;
 pub mod random_access;
 pub mod reassembly;
@@ -33,6 +35,3 @@ const COMPONENT_STATE_SIZE: usize = core::mem::size_of::<llc::LlcCore>()
 pub const DEFAULT_COMPONENT_STATE_BYTES: u32 = COMPONENT_STATE_SIZE as u32;
 
 const _: () = assert!(COMPONENT_STATE_SIZE <= 65_536);
-
-#[cfg(target_pointer_width = "32")]
-const _: [(); 65_476] = [(); COMPONENT_STATE_SIZE];

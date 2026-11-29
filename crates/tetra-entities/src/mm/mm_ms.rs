@@ -172,7 +172,15 @@ impl MmMs {
     }
 
     fn core_event(&mut self, queue: &mut MessageQueue, event: MmEvent<'_>) -> Result<(), MmError> {
-        let result = self.core.handle(event);
+        let registration = self
+            .config
+            .config()
+            .ms
+            .as_ref()
+            .expect("MS config section required in MS mode")
+            .registration
+            .to_core()?;
+        let result = self.core.handle_with_registration(event, &registration);
         if let Err(error) = &result {
             tracing::warn!("MM: portable event rejected: {:?}", error);
         }
@@ -1747,6 +1755,40 @@ attach_groups = []
     fn ms_mm() -> MmMs {
         let cfg = from_toml_str(MS_TOML).expect("valid MS test config");
         MmMs::new(SharedConfig::from_parts(cfg, None), None, None)
+    }
+
+    #[test]
+    fn desktop_mm_uses_validated_registration_policy_without_a_second_encoder() {
+        let cfg = from_toml_str(
+            r#"
+config_version = "0.7"
+stack_mode = "Ms"
+[phy_io]
+backend = "None"
+[net_info]
+mcc = 2
+mnc = 3
+[ms]
+issi = 1
+[ms.registration]
+class_of_ms = 0x080060
+initial_class_of_ms = true
+initial_ssi = true
+initial_mni = true
+"#,
+        )
+        .unwrap();
+        let mut mm = MmMs::new(SharedConfig::from_parts(cfg, None), None, None);
+        let mut queue = MessageQueue::new();
+        mm.core_event(&mut queue, MmEvent::Register).unwrap();
+        let SapMsgInner::LmmMleUnitdataReq(mut request) = queue.pop_front().unwrap().msg else {
+            panic!()
+        };
+        let pdu = ULocationUpdateDemand::from_bitbuf(&mut request.sdu).unwrap();
+        assert!(!pdu.class_of_ms.unwrap().voice);
+        assert_eq!(pdu.ssi, Some(1));
+        assert_eq!(pdu.address_extension, Some(2 << 14 | 3));
+        assert_eq!(request.sdu.get_len_remaining(), 0);
     }
 
     #[test]

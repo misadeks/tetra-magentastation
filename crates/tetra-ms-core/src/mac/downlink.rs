@@ -123,6 +123,9 @@ pub struct Resource {
     pub usage_marker: Option<u8>,
     pub grant: Option<Grant>,
     pub allocation: Option<Allocation>,
+    /// Raw four-bit power-control element, including reserved encodings.
+    /// The caller must qualify its own power mapping; this is not a dBm value.
+    pub power_control: Option<u8>,
 }
 
 pub fn resource(bits: BitView<'_>) -> Result<Resource, DecodeError> {
@@ -142,6 +145,7 @@ pub fn resource(bits: BitView<'_>) -> Result<Resource, DecodeError> {
         usage_marker: None,
         grant: None,
         allocation: None,
+        power_control: None,
     };
     let address_type = reader.read(3)?;
     if address_type == 0 {
@@ -169,7 +173,7 @@ pub fn resource(bits: BitView<'_>) -> Result<Resource, DecodeError> {
         header.usage_marker = Some(reader.read(6)? as u8);
     }
     if reader.read(1)? != 0 {
-        reader.read(4)?; // power control, not acted on by the historical MS
+        header.power_control = Some(reader.read(4)? as u8);
     }
     if reader.read(1)? != 0 {
         header.grant = Some(reader.grant()?);
@@ -411,6 +415,14 @@ pub struct Sysinfo {
     pub freq_offset_index: u8,
     pub duplex_spacing: u8,
     pub reverse_operation: bool,
+    pub num_of_csch: u8,
+    /// Raw three-bit code; zero is reserved, not a qualified power limit.
+    pub ms_txpwr_max_cell: u8,
+    pub rxlev_access_min: u8,
+    pub access_parameter: u8,
+    /// Raw code; zero disables the radio downlink counter.
+    pub radio_dl_timeout: u8,
+    pub cck_id: Option<u16>,
     pub hyperframe: Option<u16>,
     pub default_access: Option<RandomAccessParams>,
     pub option: u8,
@@ -426,7 +438,11 @@ pub fn sysinfo(bits: BitView<'_>) -> Result<Sysinfo, DecodeError> {
     let freq_offset_index = reader.read(2)? as u8;
     let duplex_spacing = reader.read(3)? as u8;
     let reverse_operation = reader.read(1)? != 0;
-    reader.read(17)?; // CSCH count, cell power/access thresholds and timeout
+    let num_of_csch = reader.read(2)? as u8;
+    let ms_txpwr_max_cell = reader.read(3)? as u8;
+    let rxlev_access_min = reader.read(4)? as u8;
+    let access_parameter = reader.read(4)? as u8;
+    let radio_dl_timeout = reader.read(4)? as u8;
     let cck_field = reader.read(1)? != 0;
     let number = reader.read(16)? as u16;
     let option = reader.read(2)? as u8;
@@ -443,6 +459,12 @@ pub fn sysinfo(bits: BitView<'_>) -> Result<Sysinfo, DecodeError> {
         freq_offset_index,
         duplex_spacing,
         reverse_operation,
+        num_of_csch,
+        ms_txpwr_max_cell,
+        rxlev_access_min,
+        access_parameter,
+        radio_dl_timeout,
+        cck_id: cck_field.then_some(number),
         hyperframe: (!cck_field).then_some(number),
         default_access,
         option,
@@ -454,6 +476,106 @@ pub fn sysinfo(bits: BitView<'_>) -> Result<Sysinfo, DecodeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::PackedBits;
+
+    fn resource_header(length: u32, address_type: u32, power: Option<u32>) -> PackedBits {
+        let mut bits = PackedBits::new();
+        for (width, value) in [(2, 0), (1, 0), (1, 0), (2, 0), (1, 0), (6, length), (3, address_type)] {
+            bits.push(width, value).unwrap();
+        }
+        if address_type != 0 {
+            bits.push(24, 42).unwrap();
+            bits.push(1, u32::from(power.is_some())).unwrap();
+            if let Some(power) = power {
+                bits.push(4, power).unwrap();
+            }
+            bits.push(1, 0).unwrap();
+            bits.push(1, 0).unwrap();
+        }
+        bits
+    }
+
+    #[test]
+    fn metadata_retains_reserved_raw_power_and_sysinfo_thresholds() {
+        let bits = resource_header(0, 1, Some(15));
+        assert_eq!(resource(bits.view()).unwrap().power_control, Some(15));
+        assert!(resource(bits.view().window(0, 44).unwrap()).is_err());
+        assert_eq!(resource(resource_header(0, 0, None).view()).unwrap().power_control, None);
+        let mut bits = PackedBits::new();
+        for (width, value) in [
+            (4, 8),
+            (12, 1593),
+            (4, 4),
+            (2, 0),
+            (3, 4),
+            (1, 0),
+            (2, 3),
+            (3, 0),
+            (4, 15),
+            (4, 14),
+            (4, 13),
+            (1, 1),
+            (16, 0x1234),
+            (2, 3),
+            (20, 0),
+        ] {
+            bits.push(width, value).unwrap();
+        }
+        let info = sysinfo(bits.view()).unwrap();
+        assert_eq!(
+            (
+                info.num_of_csch,
+                info.ms_txpwr_max_cell,
+                info.rxlev_access_min,
+                info.access_parameter,
+                info.radio_dl_timeout
+            ),
+            (3, 0, 15, 14, 13)
+        );
+        assert_eq!(info.cck_id, Some(0x1234));
+        assert_eq!(info.hyperframe, None);
+        assert_eq!(info.sdu_offset, 82);
+        assert!(sysinfo(bits.view().window(0, 81).unwrap()).is_err());
+    }
+
+    #[test]
+    fn stealing_feedback_uses_channel_and_half_not_resource_route() {
+        use super::super::receive::{Block, BlockIdentity, ControlChannel};
+        let identity = BlockIdentity {
+            receive_epoch: 1,
+            cell_epoch: 1,
+            slot: TdmaTime::default(),
+            channel: ControlChannel::Stch,
+            block: Block::First,
+        };
+        for length in [62, 63] {
+            for address in [0, 1] {
+                let header = resource(resource_header(length, address, None).view()).unwrap();
+                assert_eq!(identity.second_half_stolen(header), Ok(Some(true)));
+                assert_eq!(
+                    BlockIdentity {
+                        block: Block::Second,
+                        ..identity
+                    }
+                    .second_half_stolen(header),
+                    Ok(None)
+                );
+                assert_eq!(
+                    BlockIdentity {
+                        channel: ControlChannel::SchF,
+                        block: Block::Full,
+                        ..identity
+                    }
+                    .second_half_stolen(header),
+                    Ok(None)
+                );
+            }
+        }
+        assert!(matches!(
+            kind(BitView::new(&[0xc0], 2).unwrap(), true),
+            Err(DecodeError::Unsupported(Unsupported::USignal))
+        ));
+    }
 
     #[test]
     fn payload_underdeclared_truncated_and_missing_fill_are_explicit() {

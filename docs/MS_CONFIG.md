@@ -79,6 +79,62 @@ MCC/MNC pairs.
 An empty affiliation list does not disable registration or other uplink
 signaling. Scanlist activation can add groups to the desired affiliation set.
 
+### `[ms.registration]`
+
+Optional, device-agnostic MM encoding policy, separate from subscriber class
+and PHY power class. Omit it to preserve exact existing wire defaults:
+10-bit initial/retry demands and command responses with class `0x180060`.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `class_of_ms` | `0x180060` | Bounded 24-bit clear-mode class advertisement; `0x080000` advertises registration without voice/security, AI version 0 |
+| `initial_class_of_ms` | `false` | Include the configured class in non-retry registration demands |
+| `initial_ssi`, `initial_mni` | `false` | Include the existing own ISSI/home MCC-MNC |
+| `initial_groups` | `false` | Include the desired groups using the existing bounded nested group element |
+| `request_to_append_la` | `false` | Set the request-to-append-LA bit on non-retry demands |
+| `energy_saving_mode` | absent | Optional StayAlive (`0`); economy modes are not implemented |
+
+Command responses always include the configured class and retain existing
+identity/group/report behavior. Retries remain minimal, even after a configured
+initial demand. An empty desired group set omits the group element. Affiliation
+after acceptance is unchanged. These switches change encoding, not admission,
+service implementation or transport/security policy.
+
+Clear-mode class profiles may vary voice (bit 4), CLCH-needed on carrier change
+(bit 10), and AI version (bits 17–19). TS 100 392-2 V2.1.1 clause 16.10.5,
+table 167 assigns versions `0..2`; `0` denotes edition 1 without security
+functions. Version `3` remains accepted for exact legacy-default compatibility,
+not because that historical table assigns it. Versions `4..7`, overflow and
+reserved class bit 21 are invalid. The reversed end-to-end-encryption-not-supported
+bit stays set; other capability claims return explicit unsupported errors,
+including security flags combined with version `0`. The caller must truthfully
+choose the advertised version, voice support and CLCH requirement; these fields
+do not enable protocol implementations. Rust callers may use
+`ClassOfMs::clear_mode(voice, clch_needed, air_interface_version)` or checked raw
+values. Energy modes `1..7` remain unsupported; above `7` is invalid.
+LA information is deliberately not exposed: the existing PDU
+codec marks its layout unverified. Ciphering, authentication, extended and
+proprietary elements remain unsupported.
+
+The portable authority is `mm::RegistrationConfig`; Rust callers supply it to
+`MmCore::handle_with_registration(event, &config)`. It is borrowed per call, so
+no MM component storage grows. `handle(event)` uses `RegistrationConfig::DEFAULT`.
+The desktop adapter reads the validated policy for each event.
+
+C callers use the additive `tetra_ms_mm_push_event_with_registration` extension
+in `tetra_mm.h`. Its separate 20-byte size/version-tagged input carries the
+class and initial-field flags; set the class explicitly, zero reserved bytes,
+and supply it on each call. Existing v1 config/event/action/status fields and
+4608-byte opaque storage are unchanged; legacy `push_event` retains defaults.
+Invalid extension inputs preserve protocol state and queued actions.
+
+Portable callers may also set MM `AdmissionMode::ReceiveOnly` while idle with
+no queued actions. It rejects local registration/group/detach operations and
+registration-triggering activation/commands with `Error::ReceiveOnly`; passive
+accepts cannot mark MM registered. Reset cancels work but preserves admission.
+The additive C setter is `tetra_ms_mm_set_admission` in `tetra_admission.h`;
+suppression returns `TETRA_MS_RECEIVE_ONLY` (`-17`) through both event APIs.
+
 ### `[duplex_table]`
 
 Optional `overrides` maps a 3-bit duplex index to spacing in Hz. Unlisted entries

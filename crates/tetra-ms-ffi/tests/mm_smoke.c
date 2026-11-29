@@ -1,4 +1,5 @@
 #include "tetra_mm.h"
+#include "tetra_admission.h"
 
 #define CHECK(expression) do { if (!(expression)) return __LINE__; } while (0)
 
@@ -14,6 +15,7 @@ int32_t tetra_ms_mm_c_smoke(void) {
     struct tetra_ms_mm_event event = MM_ZERO;
     struct tetra_ms_mm_action action = MM_ZERO;
     struct tetra_ms_mm_status status = MM_ZERO;
+    struct tetra_ms_mm_registration_config registration = MM_ZERO;
     config.size = sizeof(config);
     config.abi_version = TETRA_MS_MM_ABI_VERSION;
     config.own_issi = 1000001u;
@@ -126,6 +128,30 @@ int32_t tetra_ms_mm_c_smoke(void) {
     event.cell_mnc = 2u;
     event.cell_la = 3u;
     CHECK(tetra_ms_mm_push_event(&storage, &event) == TETRA_MS_MM_OK);
+    CHECK(tetra_ms_mm_reset(&storage, &config) == TETRA_MS_MM_OK);
+    registration.size = sizeof(registration);
+    registration.abi_version = TETRA_MS_MM_ABI_VERSION;
+    registration.class_of_ms = 0x080060u;
+    registration.initial_fields = TETRA_MS_MM_INITIAL_CLASS_OF_MS;
+    event.kind = TETRA_MS_MM_REGISTER;
+    CHECK(tetra_ms_mm_push_event_with_registration(&storage, &event, &registration) == TETRA_MS_MM_OK);
+    CHECK(tetra_ms_mm_poll_action(&storage, &action) == TETRA_MS_MM_OK);
+    CHECK(action.kind == TETRA_MS_MM_SEND && action.pdu_bits == 40u);
+    CHECK(action.pdu[0] == 0x26u && action.pdu[1] == 0x61u &&
+          action.pdu[2] == 0 && action.pdu[3] == 0x0cu && action.pdu[4] == 0);
+    CHECK(tetra_ms_mm_poll_action(&storage, &action) == TETRA_MS_MM_OK);
+    CHECK(tetra_ms_mm_poll_action(&storage, &action) == TETRA_MS_MM_EMPTY);
+    CHECK(tetra_ms_mm_reset(&storage, &config) == TETRA_MS_MM_OK);
+    registration.class_of_ms = TETRA_MS_MM_DEFAULT_CLASS_OF_MS | 8u;
+    CHECK(tetra_ms_mm_push_event_with_registration(&storage, &event, &registration) == TETRA_MS_MM_INVALID_REGISTRATION_CONFIG);
+    CHECK(tetra_ms_mm_get_status(&storage, &status) == TETRA_MS_MM_OK);
+    CHECK(status.registration == TETRA_MS_MM_IDLE && status.actions == 0u);
+    registration.class_of_ms = TETRA_MS_MM_DEFAULT_CLASS_OF_MS;
+    CHECK(tetra_ms_mm_set_admission(&storage, TETRA_MS_ADMISSION_RECEIVE_ONLY) == TETRA_MS_MM_OK);
+    CHECK(tetra_ms_mm_push_event(&storage, &event) == TETRA_MS_RECEIVE_ONLY);
+    CHECK(tetra_ms_mm_push_event_with_registration(&storage, &event, &registration) == TETRA_MS_RECEIVE_ONLY);
+    CHECK(tetra_ms_mm_reset(&storage, &config) == TETRA_MS_MM_OK);
+    CHECK(tetra_ms_mm_push_event(&storage, &event) == TETRA_MS_RECEIVE_ONLY);
     return 0;
 }
 

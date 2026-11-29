@@ -311,11 +311,9 @@ fn floor_loss_flushes_host_and_mac_audio_before_regrant() {
             }
         ));
         cc.apply_transmission_grant(&mut queue, 0x1234, TransmissionGrant::Granted, None);
-        let mut mac = Mac::<u32> {
-            scrambling_code: Some(123),
-            assigned_traffic_slots: [true; 4],
-            ..Mac::default()
-        };
+        let mut mac = Mac::<u32>::default();
+        mac.scrambling_code = Some(123);
+        mac.assigned_traffic_slots = [true; 4];
         bridge(&mut queue, &mut mac);
         cc.push_uplink_speech(0x1234, 274, &[1; 274]);
         cc.push_uplink_speech(0x1234, 274, &[1; 274]);

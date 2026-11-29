@@ -1,4 +1,6 @@
 #include "tetra_mac.h"
+#include "tetra_mac_metadata.h"
+#include "tetra_admission.h"
 
 #define CHECK(expression) do { if (!(expression)) return __LINE__; } while (0)
 
@@ -28,6 +30,19 @@ int32_t tetra_ms_mac_c_smoke(void) {
     static struct tetra_ms_mac_action action;
     static struct tetra_ms_mac_status status;
     static struct tetra_ms_mac_entropy entropy;
+    static struct tetra_mac_metadata metadata;
+    uint8_t metadata_pdu[6] = {0};
+    mac_zero(&metadata, sizeof(metadata));
+    metadata.size = sizeof(metadata); metadata.abi_version = TETRA_MS_MAC_ABI_VERSION;
+    CHECK(sizeof(metadata) == 44u);
+    mac_put(metadata_pdu, 13u, 3u, 1u);
+    mac_put(metadata_pdu, 16u, 24u, 42u);
+    mac_put(metadata_pdu, 40u, 1u, 1u);
+    mac_put(metadata_pdu, 41u, 4u, 15u);
+    CHECK(tetra_ms_mac_decode_metadata(metadata_pdu, sizeof(metadata_pdu), 47u, 0u, &metadata) == TETRA_MS_MAC_OK);
+    CHECK(metadata.flags == 1u && metadata.power_control == 15u);
+    CHECK(tetra_ms_mac_decode_metadata(metadata_pdu, sizeof(metadata_pdu), 44u, 0u, &metadata) == TETRA_MS_MAC_TRUNCATED);
+    CHECK(metadata.flags == 1u && metadata.power_control == 15u);
     mac_zero(&config, sizeof(config)); mac_zero(&event, sizeof(event));
     mac_zero(&action, sizeof(action)); mac_zero(&status, sizeof(status)); mac_zero(&entropy, sizeof(entropy));
     config.size = sizeof(config); config.abi_version = TETRA_MS_MAC_ABI_VERSION;
@@ -45,6 +60,13 @@ int32_t tetra_ms_mac_c_smoke(void) {
     CHECK(tetra_ms_mac_init(NULL, sizeof(storage), &config) == TETRA_MS_MAC_ARGUMENT);
     CHECK(tetra_ms_mac_init(&storage, sizeof(storage) - 1u, &config) == TETRA_MS_MAC_CAPACITY);
     CHECK(tetra_ms_mac_init(&storage, sizeof(storage), &config) == TETRA_MS_MAC_OK);
+    CHECK(tetra_ms_mac_set_admission(&storage, TETRA_MS_ADMISSION_RECEIVE_ONLY) == TETRA_MS_MAC_OK);
+    CHECK(tetra_ms_mac_reset(&storage, &config) == TETRA_MS_MAC_OK);
+    event.kind = TETRA_MS_MAC_UPLANE;
+    event.flags = TETRA_MS_MAC_E_SWITCH | TETRA_MS_MAC_E_TX_GRANT;
+    CHECK(tetra_ms_mac_push_event(&storage, &event) == TETRA_MS_RECEIVE_ONLY);
+    CHECK(tetra_ms_mac_set_admission(&storage, TETRA_MS_ADMISSION_ACTIVE) == TETRA_MS_MAC_OK);
+    event.flags = 0u;
     event.kind = TETRA_MS_MAC_SET_PARAMS; event.source = 1u;
     event.params.imm = 15u; event.params.wt = 6u; event.params.nu = 4u;
     CHECK(tetra_ms_mac_push_event(&storage, &event) == TETRA_MS_MAC_OK);

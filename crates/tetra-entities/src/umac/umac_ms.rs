@@ -3,16 +3,19 @@ use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut};
 use std::panic;
+use tetra_ms_core::mac::ownership::{Completion, Handoff, Payload, Selection};
 pub use tetra_ms_core::mac::wire::FragEndKind;
-use tetra_ms_core::mac::{self, Channel, FragmentAction, ReservedAction};
+use tetra_ms_core::mac::{self, Channel, FragmentAction};
 #[cfg(test)]
 use tetra_ms_core::mac::{Allocation, AllocationType, Grant, GrantCapacity};
+use tetra_ms_core::physical::{Disposition, FeedbackError};
 use tetra_ms_core::types::{BitError, BitStorage};
 
 use tetra_config::magentastation::{SharedConfig, StackMode};
 use tetra_core::freqs::FreqInfo;
 use tetra_core::tetra_entities::TetraEntity;
 use tetra_core::{BitBuffer, PhyBlockNum, PhysicalChannel, Sap, TdmaTime, TetraAddress, Todo, TxReporter, unimplemented_log};
+use tetra_saps::physical::{CompletionPolicy, GenerationFeedback, PhysicalFeedback, TmvPhysicalReq, TxAttempt};
 use tetra_saps::tlmb::{TlmbSyncInd, TlmbSysinfoInd};
 use tetra_saps::tma::TmaUnitdataInd;
 use tetra_saps::tmv::TmvConfigureReq;
@@ -126,8 +129,20 @@ type QueuedUplink = mac::QueuedUplink<u32>;
 const MAX_UPLINK_QUEUE: usize = mac::MAX_UPLINK_QUEUE;
 const MAX_TX_REPORTERS: usize = mac::MAX_UPLINK_QUEUE + mac::MAX_STOLEN_SIGNALLING + 2;
 
+/// An uncertain physical outcome with its actual immutable selected payload.
+/// The legacy receipt remains pending, not falsely rejected or transmitted.
+/// Taking this transfers recovery responsibility to the application.
+pub struct PhysicalRecovery {
+    pub completion: Completion<u32>,
+    pub reporter: Option<TxReporter>,
+}
+
 pub struct UmacMs {
     mac: mac::MsMac,
+    physical_handoff: Handoff<u32>,
+    physical_authority: Option<TxAttempt>,
+    physical_recovery: Option<PhysicalRecovery>,
+    completion_policy: CompletionPolicy,
     tx_reporters: BTreeMap<u32, TxReporter>,
     next_tx_reporter: u32,
     configured_role: StackMode,
@@ -205,6 +220,21 @@ impl UmacMs {
     }
 
     pub fn try_new(config: SharedConfig) -> Result<Self, BitError> {
+        Self::try_new_with_policy(config, CompletionPolicy::LegacyGeneration)
+    }
+
+    /// Strict physical handoffs for reserved/direct/traffic bursts. The caller
+    /// supplies genuine physical feedback; desktop random access remains the
+    /// explicitly legacy adapter and is not part of this strict contract.
+    pub fn new_physical(config: SharedConfig) -> Self {
+        Self::try_new_physical(config).expect("MS attached groups exceed portable MAC capacity")
+    }
+
+    pub fn try_new_physical(config: SharedConfig) -> Result<Self, BitError> {
+        Self::try_new_with_policy(config, CompletionPolicy::Physical)
+    }
+
+    fn try_new_with_policy(config: SharedConfig, completion_policy: CompletionPolicy) -> Result<Self, BitError> {
         // Seed the runtime downlink address-filter set from config (cl.
         // 23.4.1.2.1). This preserves pre-registration behaviour: before any
         // MLE-IDENTITIES update the MS accepts its own ISSI and the configured
@@ -220,6 +250,10 @@ impl UmacMs {
         };
         Ok(Self {
             mac,
+            physical_handoff: Handoff::default(),
+            physical_authority: None,
+            physical_recovery: None,
+            completion_policy,
             tx_reporters: BTreeMap::new(),
             next_tx_reporter: 0,
             configured_role,
@@ -267,6 +301,17 @@ impl UmacMs {
         }
     }
 
+    /// One real payload stays under backpressure until the caller takes
+    /// responsibility for an unknown/partially completed transfer. This is not
+    /// an implicit pre-emission refusal or an automatic retransmission.
+    pub fn take_physical_recovery(&mut self) -> Option<PhysicalRecovery> {
+        self.physical_recovery.take()
+    }
+
+    pub fn physical_recovery(&self) -> Option<&PhysicalRecovery> {
+        self.physical_recovery.as_ref()
+    }
+
     /// Cancel pending platform receipts and reset the numeric protocol state.
     /// Handle generations are deliberately not reused after reset.
     pub fn reset(&mut self) -> Result<(), BitError> {
@@ -287,7 +332,19 @@ impl UmacMs {
     }
 
     fn clear_protocol(&mut self) {
-        self.discard_reporters();
+        let retained = self.physical_handoff.receipt();
+        if let Some(authority) = &self.physical_authority {
+            authority.revoke();
+            let _ = self.physical_handoff.cancel(&mut self.mac, authority.id);
+        }
+        self.tx_reporters.retain(|handle, reporter| {
+            if Some(*handle) == retained {
+                true
+            } else {
+                reporter.try_mark_discarded();
+                false
+            }
+        });
         self.mac.reset();
         self.random_access.cancel();
         self.access_params = AccessParamStore::new();
@@ -308,6 +365,8 @@ impl UmacMs {
     fn rx_tmv_prim(&mut self, queue: &mut MessageQueue, message: SapMsg) {
         tracing::trace!("rx_tmv_prim");
         match message.msg {
+            SapMsgInner::TmvPhysicalFeedback(feedback) => self.apply_physical_feedback(feedback),
+            SapMsgInner::TmvGenerationFeedback(feedback) => self.apply_generation_feedback(feedback),
             SapMsgInner::TmvUnitdataInd(_) => {
                 self.rx_tmv_unitdata_ind(queue, message);
             }
@@ -631,6 +690,7 @@ impl UmacMs {
             panic!()
         };
         assert!(prim.pdu.get_pos() == 0); // We should be at the start of the MAC PDU
+        let first_stch = prim.logical_channel == LogicalChannel::Stch && prim.block_num == PhyBlockNum::Block1;
 
         let bits = match pack::<34>(&prim.pdu) {
             Ok(bits) => bits,
@@ -646,20 +706,19 @@ impl UmacMs {
                 cfg.ms.as_ref().map_or(0, |ms| ms.issi),
             )
         };
-        let event = match self.mac.resource_event(&mut self.random_access, bits.view(), own, filtered) {
-            Ok(event) => event,
+        let outcome = match self.mac.resource(bits.view(), own, filtered) {
+            Ok(outcome) => outcome,
             Err(error) => {
                 tracing::warn!("Invalid MAC-RESOURCE: {:?}", error);
                 return;
             }
         };
-        let outcome = event.outcome;
         let pdu = outcome.header;
 
         // Feed the random access response detector (cl. 23.5.1.4.8): a
         // MAC-RESOURCE addressed to our ISSI with the random access flag set
         // acknowledges the request we sent, completing the access procedure.
-        match event.access {
+        match self.mac.acknowledge_access(&mut self.random_access, &outcome) {
             mac::AccessCompletion::None => {}
             mac::AccessCompletion::Complete { receipt } => {
                 self.finish_receipt(receipt, true);
@@ -670,7 +729,7 @@ impl UmacMs {
         let orig_end = prim.pdu.get_raw_end();
         prim.pdu.seek(usize::from(pdu.header_bits));
         prim.pdu.set_raw_end(prim.pdu.get_raw_start() + usize::from(outcome.payload.end));
-        if outcome.second_half_stolen {
+        if outcome.second_half_stolen && first_stch {
             self.signal_lmac_second_half_stolen(queue);
         }
         match outcome.route {
@@ -902,6 +961,9 @@ impl UmacMs {
     }
 
     fn drive_random_access_assign(&mut self, queue: &mut MessageQueue, assign: &tetra_ms_core::random_access::SlotAccessAssign) {
+        if self.physical_recovery.is_some() {
+            return;
+        }
         // If the previously active uplink transfer has completed (acknowledged
         // or abandoned), pull the next queued transfer into the active slots so
         // it can contend for access. Done first, every slot, so a transfer that
@@ -914,13 +976,45 @@ impl UmacMs {
         // default-A or ACCESS-DEFINE).
         let code = AccessCode::A;
         let params = self.access_params.params_for(code).cloned();
+        let subscriber_classes = self
+            .config
+            .config()
+            .ms
+            .as_ref()
+            .and_then(|ms| (1..=16).contains(&ms.subscriber_class).then(|| 1u16 << (ms.subscriber_class - 1)));
+        if let (Some(params), Some(pending)) = (params.as_ref(), self.mac.access_candidate(self.random_access.is_active())) {
+            let priority = if pending.is_emergency && pending.pdu_priority.is_none_or(|priority| priority <= 7) {
+                7
+            } else {
+                pending.pdu_priority.unwrap_or(params.min_pdu_prio)
+            };
+            if let Err(error) = params.permits(
+                code,
+                tetra_ms_core::random_access::AccessRequest {
+                    priority,
+                    subscriber_classes,
+                    groups: self.valid_group_ssis.as_slice(),
+                },
+            ) {
+                tracing::warn!(?error, "random access restriction changed or refused the pending transfer");
+                self.random_access.cancel();
+                let (first, tail) = self.mac.abandon_access();
+                for handle in [first, tail] {
+                    self.finish_receipt(handle, false);
+                }
+                return;
+            }
+        }
 
         // Start the random access procedure for a queued uplink block that has
         // not been initiated yet (cl. 23.5.1.4). Initiation is deferred here
         // from `rx_tma_prim` so an uplink queued before the access parameters
         // were advertised is transmitted as soon as they arrive, rather than
         // dropped. No-op when nothing is queued and no attempt is in progress.
-        match self.mac.begin_access(&mut self.random_access, params.as_ref()) {
+        match self
+            .mac
+            .begin_access_for(&mut self.random_access, params.as_ref(), code, subscriber_classes)
+        {
             Ok(true) => {}
             Ok(false) => return,
             Err(error) => {
@@ -958,6 +1052,10 @@ impl UmacMs {
                 }
             }
             Some(RaAction::Succeeded) | None => {}
+            Some(RaAction::Selected { .. }) => {
+                // Legacy polling never returns a physical selection.
+                tracing::warn!("random access selection requires its physical handoff adapter");
+            }
         }
     }
 
@@ -1040,9 +1138,11 @@ impl UmacMs {
 
     #[cfg(test)]
     fn emit_fragment_end_core(&mut self, queue: &mut MessageQueue, grant: Option<Grant>) {
-        if let Some(action) = self.mac.grant_fragment(grant) {
-            self.apply_fragment_action(queue, action);
+        if self.physical_recovery.is_some() {
+            return;
         }
+        let selection = self.physical_handoff.select_fragment(&mut self.mac, grant);
+        self.apply_selection(queue, selection);
     }
 
     fn apply_fragment_action(&mut self, queue: &mut MessageQueue, action: FragmentAction<u32>) {
@@ -1057,29 +1157,139 @@ impl UmacMs {
     }
 
     fn emit_core_reserved(&mut self, queue: &mut MessageQueue, burst: mac::Burst<u32>) {
-        let block = TmvUnitdataReq {
-            mac_block: unpack(&burst.block),
-            logical_channel: desktop_channel(burst.channel),
-            scrambling_code: burst.scrambling_code,
+        if self.physical_recovery.is_some() {
+            self.finish_receipt(burst.receipt, false);
+            return;
+        }
+        match self.physical_handoff.retain_direct(&mut self.mac, burst) {
+            Ok(attempt) => self.emit_retained(queue, attempt),
+            Err((error, burst)) => {
+                tracing::warn!(?error, "direct fragment physical handoff refused");
+                self.finish_receipt(burst.receipt, false);
+            }
+        }
+    }
+
+    fn apply_physical_feedback(&mut self, feedback: PhysicalFeedback) {
+        match self
+            .physical_handoff
+            .physical_feedback(&mut self.mac, feedback.attempt, feedback.disposition)
+        {
+            Ok(Some(completion)) => {
+                if let Some(authority) = self.physical_authority.take() {
+                    authority.revoke();
+                }
+                if completion.disposition == Disposition::RestoreFailed && completion.receipt_complete {
+                    self.finish_receipt(completion.receipt, true);
+                    self.physical_recovery = Some(PhysicalRecovery {
+                        completion,
+                        reporter: None,
+                    });
+                } else if matches!(completion.disposition, Disposition::PartialUnknown | Disposition::RestoreFailed)
+                    || (!completion.receipt_complete && completion.receipt.is_some() && completion.disposition.may_have_emitted())
+                {
+                    let reporter = completion.receipt.and_then(|handle| self.tx_reporters.remove(&handle));
+                    self.physical_recovery = Some(PhysicalRecovery { completion, reporter });
+                } else {
+                    self.finish_receipt(completion.receipt, completion.receipt_complete);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => tracing::debug!(?error, "ignored stale physical feedback"),
+        }
+    }
+
+    fn apply_generation_feedback(&mut self, feedback: GenerationFeedback) {
+        if self.completion_policy != CompletionPolicy::LegacyGeneration
+            || !self.physical_authority.as_ref().is_some_and(|authority| {
+                authority.id == feedback.attempt && authority.completion_policy() == CompletionPolicy::LegacyGeneration
+            })
+        {
+            return;
+        }
+        match self.physical_handoff.legacy_generation_complete(&mut self.mac, feedback.attempt) {
+            Ok(completion) => {
+                if let Some(authority) = self.physical_authority.take() {
+                    authority.revoke();
+                }
+                // Compatibility receipt: generated transport data, not proof
+                // of physical emission. Never mark this while merely queuing.
+                self.finish_receipt(completion.receipt, completion.receipt_complete);
+            }
+            Err(error) => tracing::debug!(?error, "ignored stale generation feedback"),
+        }
+    }
+
+    fn apply_selection(&mut self, queue: &mut MessageQueue, selection: Result<Selection<u32>, FeedbackError>) {
+        match selection {
+            Ok(Selection::Selected { attempt }) => self.emit_retained(queue, attempt),
+            Ok(Selection::Refused { receipt, .. }) => self.finish_receipt(receipt, false),
+            Ok(Selection::Deferred) | Err(FeedbackError::Busy) => {}
+            Err(error) => tracing::warn!(?error, "MAC physical selection rejected"),
+        }
+    }
+
+    fn emit_retained(&mut self, queue: &mut MessageQueue, attempt: tetra_ms_core::physical::AttemptId) {
+        let authority = match self.completion_policy {
+            CompletionPolicy::Physical => TxAttempt::new(attempt),
+            CompletionPolicy::LegacyGeneration => TxAttempt::new_legacy(attempt),
+        };
+        let request = match self.physical_handoff.payload().expect("selected payload retained") {
+            Payload::Signalling(burst) => TmvUnitdataReqSlot {
+                ts: burst.time,
+                ul_phy_chan: PhysicalChannel::Cp,
+                placement: if burst.channel == Channel::SchHu {
+                    TxBurstPlacement::Subslot1
+                } else {
+                    TxBurstPlacement::FullSlot
+                },
+                blk1: Some(TmvUnitdataReq {
+                    mac_block: unpack(&burst.block),
+                    logical_channel: desktop_channel(burst.channel),
+                    scrambling_code: burst.scrambling_code,
+                }),
+                blk2: None,
+                bbk: None,
+                reserved_access: true,
+            },
+            Payload::Traffic(burst) => {
+                let speech = TmvUnitdataReq {
+                    mac_block: unpack(&burst.speech),
+                    logical_channel: LogicalChannel::TchS,
+                    scrambling_code: burst.scrambling_code,
+                };
+                let (blk1, blk2) = match burst.stolen.as_ref() {
+                    Some(stolen) => (
+                        TmvUnitdataReq {
+                            mac_block: unpack(&stolen.mac_block),
+                            logical_channel: LogicalChannel::Stch,
+                            scrambling_code: stolen.scrambling_code,
+                        },
+                        Some(speech),
+                    ),
+                    None => (speech, None),
+                };
+                TmvUnitdataReqSlot {
+                    ts: burst.time,
+                    ul_phy_chan: PhysicalChannel::Tp,
+                    placement: TxBurstPlacement::FullSlot,
+                    blk1: Some(blk1),
+                    blk2,
+                    bbk: None,
+                    reserved_access: false,
+                }
+            }
         };
         queue.push_back(SapMsg {
             sap: Sap::TmvSap,
             src: self.self_component,
             dest: TetraEntity::Lmac,
-            msg: SapMsgInner::TmvUnitdataReq(TmvUnitdataReqSlot {
-                ts: burst.time,
-                ul_phy_chan: PhysicalChannel::Cp,
-                placement: match burst.channel {
-                    Channel::SchHu => TxBurstPlacement::Subslot1,
-                    _ => TxBurstPlacement::FullSlot,
-                },
-                blk1: Some(block),
-                blk2: None,
-                bbk: None,
-                reserved_access: true,
+            msg: SapMsgInner::TmvPhysicalReq(TmvPhysicalReq {
+                attempt: authority.clone(),
+                request,
             }),
         });
-        self.finish_receipt(burst.receipt, true);
+        self.physical_authority = Some(authority);
     }
 
     /// Drive an in-flight multi-slot reserved uplink transfer (ETSI TS 100 392-2
@@ -1097,19 +1307,11 @@ impl UmacMs {
     /// burst), the whole plan is abandoned and its transmit receipt discarded so
     /// the LLC/MM retransmit the whole transfer.
     fn drive_reserved_tx(&mut self, queue: &mut MessageQueue) {
-        let action = self.mac.reserved();
-        self.apply_reserved_action(queue, action);
-    }
-
-    fn apply_reserved_action(&mut self, queue: &mut MessageQueue, action: ReservedAction<u32>) {
-        match action {
-            ReservedAction::Waiting => {}
-            ReservedAction::Missed { receipt } => {
-                tracing::warn!("uplink fragmentation: missed reserved slot; abandoning transfer");
-                self.finish_receipt(receipt, false);
-            }
-            ReservedAction::Transmit(burst) => self.emit_core_reserved(queue, burst),
+        if self.physical_recovery.is_some() {
+            return;
         }
+        let selection = self.physical_handoff.select_reserved(&mut self.mac);
+        self.apply_selection(queue, selection);
     }
 
     /// Emit the MS uplink burst on the assigned traffic slot for this timeslot:
@@ -1140,69 +1342,11 @@ impl UmacMs {
     /// speech the second (normal training sequence 2, cl. 9.4.4.3.2).
     #[cfg(test)]
     fn drive_uplink_traffic(&mut self, queue: &mut MessageQueue) {
-        let Some(burst) = self.mac.traffic() else {
+        if self.physical_recovery.is_some() {
             return;
-        };
-        self.emit_core_traffic(queue, burst);
-    }
-
-    fn emit_core_traffic(&mut self, queue: &mut MessageQueue, burst: mac::TrafficBurst<u32>) {
-        tracing::info!(
-            ul = %burst.time,
-            dltime = %self.dltime,
-            assigned_ts = ?self.assigned_traffic_slots,
-            granted = self.uplink_tx_granted,
-            has_steal = burst.stolen.is_some(),
-            speech_bits = burst.speech.len(),
-            "MS uplink traffic: emitting TCH/S burst"
-        );
-
-        let blk = TmvUnitdataReq {
-            mac_block: unpack(&burst.speech),
-            logical_channel: LogicalChannel::TchS,
-            scrambling_code: burst.scrambling_code,
-        };
-
-        // If associated signalling is queued for FACCH/STCH stealing (cl. 23),
-        // steal the first half of this traffic slot: blk1 carries the STCH
-        // signalling block, blk2 the remaining TCH/S speech half. The burst then
-        // uses normal training sequence 2 (selected in the LMAC from the STCH
-        // logical channel). Otherwise the whole slot carries TCH/S speech (blk1
-        // only). Mark the stolen block's LLC receipt transmitted so the
-        // acknowledged-mode basic link progresses (cl. 22.3.2.3).
-        let (blk1, blk2) = match burst.stolen {
-            Some(steal) => {
-                self.finish_receipt(steal.tx_reporter, true);
-                let stch = TmvUnitdataReq {
-                    mac_block: unpack(&steal.mac_block),
-                    logical_channel: LogicalChannel::Stch,
-                    scrambling_code: steal.scrambling_code,
-                };
-                (stch, Some(blk))
-            }
-            None => (blk, None),
-        };
-
-        let m = SapMsg {
-            sap: Sap::TmvSap,
-            src: self.self_component,
-            dest: TetraEntity::Lmac,
-            msg: SapMsgInner::TmvUnitdataReq(TmvUnitdataReqSlot {
-                ts: burst.time,
-                // Traffic physical channel carries the TCH/S burst (cl. 9.4.4.2),
-                // matching the BS which uses Tp for traffic and Cp otherwise.
-                ul_phy_chan: PhysicalChannel::Tp,
-                placement: TxBurstPlacement::FullSlot,
-                blk1: Some(blk1),
-                blk2,
-                bbk: None,
-                // Continuous traffic is clock-driven on the assigned slot, not a
-                // BS-reserved random-access opportunity (cl. 23.5.2); the PHY may
-                // schedule it at the paired uplink slot like BS downlink traffic.
-                reserved_access: false,
-            }),
-        };
-        queue.push_back(m);
+        }
+        let selection = self.physical_handoff.select_traffic(&mut self.mac);
+        self.apply_selection(queue, selection);
     }
 
     pub fn rx_tmv_bsch(&mut self, queue: &mut MessageQueue, mut message: SapMsg) {
@@ -1658,7 +1802,9 @@ impl UmacMs {
                 // (cl. 14.2.4.1 / 14.5.1.1). While an individual call is engaged
                 // the CMCE gate keeps a group's switch-off from reaching here, so
                 // this only fires on the engaged call's own release.
-                self.mac.configure_uplane(prim.switch_u_plane, prim.tx_grant);
+                if let Err(error) = self.mac.try_configure_uplane(prim.switch_u_plane, prim.tx_grant) {
+                    tracing::warn!(?error, "uplink plane configuration refused");
+                }
             }
             _ => {
                 panic!();
@@ -1859,8 +2005,8 @@ impl TetraEntityTrait for UmacMs {
         // each BSCH SYNC in `rx_tmv_bsch` (cl. 7 / 21.4.4.2). Before the first
         // recovered slot there is no reference, so bootstrap with `+1` (pre-sync
         // `dltime` is provisional until the first SYNC re-seed anyway).
-        let actions = match self.mac.tick(ts) {
-            Ok(actions) => actions,
+        match self.mac.advance(ts) {
+            Ok(_) => {}
             Err(error) => {
                 tracing::warn!("UMAC invalid recovered time: {:?}", error);
                 return;
@@ -1870,14 +2016,15 @@ impl TetraEntityTrait for UmacMs {
         // Drive any in-flight multi-slot reserved uplink transfer: emit the next
         // MAC-FRAG-UL/MAC-END-UL block when its reserved slot (dltime + 2) is
         // reached (cl. 23.4.2.1.2 / 23.5.2). No-op when nothing is reserved.
-        self.apply_reserved_action(queue, actions.reserved);
+        self.drive_reserved_tx(queue);
 
         // Emit the MS uplink TCH/S traffic burst on the granted slot when this
         // MS is the current talker (cl. 23 transmit scheduling / cl. 14.5.1.4
         // U-plane). No-op unless a U-plane transmit grant and an assigned
         // traffic slot are both active.
-        if let Some(burst) = actions.traffic {
-            self.emit_core_traffic(queue, burst);
+        if self.physical_recovery.is_none() {
+            let selection = self.physical_handoff.select_traffic(&mut self.mac);
+            self.apply_selection(queue, selection);
         }
     }
 }
@@ -1949,6 +2096,11 @@ attach_groups = []
     pub(super) fn ms_umac() -> UmacMs {
         let cfg = from_toml_str(MS_TOML).expect("valid MS test config");
         UmacMs::new(SharedConfig::from_parts(cfg, None))
+    }
+
+    pub(super) fn ms_umac_physical() -> UmacMs {
+        let cfg = from_toml_str(MS_TOML).expect("valid MS test config");
+        UmacMs::new_physical(SharedConfig::from_parts(cfg, None))
     }
 
     /// `tick_start` must advance the absolute downlink time by the *actual*
@@ -2106,6 +2258,32 @@ attach_groups = []
         assert!(q.pop_front().is_none(), "no uplink emitted");
     }
 
+    #[test]
+    fn configured_class_is_checked_again_when_access_definition_changes() {
+        let mut umac = umac_with_queued_priority(0, Some(3), false);
+        let mut queue = MessageQueue::new();
+        umac.drive_random_access(&mut queue, &ongoing_a_assign());
+        assert!(umac.random_access.is_active());
+        while queue.pop_front().is_some() {}
+        umac.access_params.update_access_define(&AccessDefine {
+            common_or_assigned_control: false,
+            access_code: 0,
+            imm: 15,
+            wt: 6,
+            nu: 4,
+            frame_len_factor: false,
+            ts_pointer: 0,
+            min_pdu_prio: 0,
+            opt_field_flag: 1,
+            subscriber_class: Some(2),
+            gssi: None,
+        });
+        umac.drive_random_access(&mut queue, &ongoing_a_assign());
+        assert!(!umac.random_access.is_active());
+        assert!(umac.pending_uplink.is_none());
+        assert!(queue.iter().next().is_none());
+    }
+
     /// Feature 2: an emergency uplink on access code A bypasses the priority gate
     /// (cl. 23.5.1.4.4), so even a below-minimum priority starts the attempt.
     #[test]
@@ -2196,7 +2374,7 @@ attach_groups = []
     /// SCH/HU (DL + 2 timeslots) and clears the pending fragment.
     #[test]
     fn test_grant_emits_mac_end_hu() {
-        let mut umac = ms_umac();
+        let mut umac = ms_umac_physical();
         umac.dltime = TdmaTime { t: 1, f: 1, m: 1, h: 0 };
         let reporter = TxReporter::new();
         umac.pending_fragment = Some(UplinkFragment {
@@ -2213,12 +2391,13 @@ attach_groups = []
         };
         umac.emit_fragment_end(&mut q, Some(&grant));
 
-        let msg = q.pop_front().expect("MAC-END-HU should be emitted");
+        let msg = q.pop_front().expect("MAC-END-HU should be selected");
         assert!(q.pop_front().is_none(), "exactly one message emitted");
         assert_eq!(msg.dest, TetraEntity::Lmac);
-        let SapMsgInner::TmvUnitdataReq(slot) = msg.msg else {
-            panic!("expected TmvUnitdataReq");
+        let SapMsgInner::TmvPhysicalReq(physical) = msg.msg else {
+            panic!("expected physical handoff");
         };
+        let slot = physical.request;
         assert_eq!(slot.ts, umac.dltime.add_timeslots(2), "MAC-END-HU at DL + 2 timeslots");
         assert!(slot.reserved_access, "MAC-END-HU is a reserved-access burst");
         assert_eq!(slot.placement, TxBurstPlacement::Subslot1);
@@ -2229,7 +2408,12 @@ attach_groups = []
         assert!(umac.pending_fragment.is_none(), "fragment consumed");
         // The LLC transmit receipt is marked transmitted so the acknowledged
         // basic link starts its ack-wait/retransmit timer (cl. 22.3.2.3).
-        assert!(reporter.is_transmitted(), "MAC-END-HU emission marks the receipt transmitted");
+        assert!(!reporter.is_transmitted(), "selection is not physical emission");
+        umac.apply_physical_feedback(PhysicalFeedback {
+            attempt: physical.attempt.id,
+            disposition: Disposition::Complete,
+        });
+        assert!(reporter.is_transmitted(), "explicit mock completion marks the receipt transmitted");
     }
 
     /// A remainder too large for a MAC-END-HU subslot is completed by a
@@ -2239,7 +2423,7 @@ attach_groups = []
     /// timeslots as a reserved-access burst (cl. 23.4.2.1.2 / 23.5.2).
     #[test]
     fn test_grant_emits_mac_end_ul_full_slot() {
-        let mut umac = ms_umac();
+        let mut umac = ms_umac_physical();
         umac.dltime = TdmaTime { t: 1, f: 1, m: 1, h: 0 };
         let reporter = TxReporter::new();
         // 160-bit remainder: too large for a MAC-END-HU (max ~81 bits), fits a
@@ -2258,12 +2442,13 @@ attach_groups = []
         };
         umac.emit_fragment_end(&mut q, Some(&grant));
 
-        let msg = q.pop_front().expect("MAC-END-UL should be emitted");
+        let msg = q.pop_front().expect("MAC-END-UL should be selected");
         assert!(q.pop_front().is_none(), "exactly one message emitted");
         assert_eq!(msg.dest, TetraEntity::Lmac);
-        let SapMsgInner::TmvUnitdataReq(slot) = msg.msg else {
-            panic!("expected TmvUnitdataReq");
+        let SapMsgInner::TmvPhysicalReq(physical) = msg.msg else {
+            panic!("expected physical handoff");
         };
+        let slot = physical.request;
         assert_eq!(slot.ts, umac.dltime.add_timeslots(2), "MAC-END-UL at DL + 2 timeslots");
         assert!(slot.reserved_access, "MAC-END-UL is a reserved-access burst");
         let blk = slot.blk1.expect("blk1 carries the MAC-END-UL");
@@ -2271,7 +2456,12 @@ attach_groups = []
         assert_eq!(blk.scrambling_code, 0x0BAD_F00D);
         assert_eq!(blk.mac_block.get_len(), SCH_F_TYPE1_BITS, "268-bit SCH/F type-1 block");
         assert!(umac.pending_fragment.is_none(), "fragment consumed");
-        assert!(reporter.is_transmitted(), "MAC-END-UL emission marks the receipt transmitted");
+        assert!(!reporter.is_transmitted(), "selection is not physical emission");
+        umac.apply_physical_feedback(PhysicalFeedback {
+            attempt: physical.attempt.id,
+            disposition: Disposition::Complete,
+        });
+        assert!(reporter.is_transmitted(), "explicit mock completion marks the receipt transmitted");
     }
 
     /// A grant whose capacity does not match the requested fragment-end kind
@@ -2335,7 +2525,7 @@ attach_groups = []
     /// reserved slot is reached on later downlink ticks.
     #[test]
     fn test_multislot_grant_schedules_and_drives() {
-        let mut umac = ms_umac();
+        let mut umac = ms_umac_physical();
         umac.dltime = TdmaTime { t: 1, f: 1, m: 1, h: 0 };
         let reporter = TxReporter::new();
         // 400-bit remainder => 1 MAC-FRAG-UL (264 SDU bits) + MAC-END-UL (136),
@@ -2357,11 +2547,12 @@ attach_groups = []
 
         // First reserved slot (dltime + 2) is due this tick: exactly one
         // MAC-FRAG-UL emitted; the plan retains the MAC-END-UL.
-        let msg = q.pop_front().expect("first MAC-FRAG-UL emitted");
+        let msg = q.pop_front().expect("first MAC-FRAG-UL selected");
         assert!(q.pop_front().is_none(), "only one block per slot");
-        let SapMsgInner::TmvUnitdataReq(slot) = msg.msg else {
-            panic!("expected TmvUnitdataReq");
+        let SapMsgInner::TmvPhysicalReq(physical) = msg.msg else {
+            panic!("expected physical handoff");
         };
+        let slot = physical.request;
         assert_eq!(slot.ts, slot0, "first block at DL + 2 timeslots");
         assert!(slot.reserved_access, "reserved-access burst");
         let mut blk0 = slot.blk1.expect("blk1").mac_block;
@@ -2371,6 +2562,10 @@ attach_groups = []
         assert!(umac.pending_fragment.is_none(), "fragment consumed");
         assert!(umac.reserved_tx.is_some(), "plan still holds the MAC-END-UL");
         assert!(!reporter.is_transmitted(), "receipt not marked until the last block");
+        umac.apply_physical_feedback(PhysicalFeedback {
+            attempt: physical.attempt.id,
+            disposition: Disposition::Complete,
+        });
 
         // Advance downlink ticks until the second reserved slot (slot0 + 4) is
         // reached; the MAC-END-UL is emitted then and the receipt marked. The
@@ -2386,16 +2581,22 @@ attach_groups = []
             }
             assert!(q.pop_front().is_none(), "at most one block per tick");
         }
-        let msg = emitted_end.expect("MAC-END-UL emitted on its reserved slot");
-        let SapMsgInner::TmvUnitdataReq(slot) = msg.msg else {
-            panic!("expected TmvUnitdataReq");
+        let msg = emitted_end.expect("MAC-END-UL selected on its reserved slot");
+        let SapMsgInner::TmvPhysicalReq(physical) = msg.msg else {
+            panic!("expected physical handoff");
         };
+        let slot = physical.request;
         assert_eq!(slot.ts, slot0.add_timeslots(4), "second block one TDMA frame later");
         assert!(slot.reserved_access);
         let mut blk1 = slot.blk1.expect("blk1").mac_block;
         assert_eq!(blk1.get_len(), SCH_F_TYPE1_BITS);
         let end_pdu = MacEndUl::from_bitbuf(&mut blk1).expect("MAC-END-UL decodes");
         assert!(end_pdu.length_ind.is_some(), "terminating PDU carries the length");
+        assert!(!reporter.is_transmitted(), "selection still does not finish the receipt");
+        umac.apply_physical_feedback(PhysicalFeedback {
+            attempt: physical.attempt.id,
+            disposition: Disposition::Complete,
+        });
         assert!(umac.reserved_tx.is_none(), "plan complete");
         assert!(reporter.is_transmitted(), "last block marks the receipt transmitted");
     }
@@ -2773,6 +2974,12 @@ colour_code = 1
             freq_offset_index: 0,
             duplex_spacing: duplex_idx,
             reverse_operation: reverse,
+            num_of_csch: 0,
+            ms_txpwr_max_cell: 0,
+            rxlev_access_min: 0,
+            access_parameter: 0,
+            radio_dl_timeout: 0,
+            cck_id: None,
             hyperframe: None,
             default_access: None,
             option: 0,
@@ -3076,18 +3283,14 @@ attach_groups = []
     /// Extract the emitted uplink TCH/S traffic burst (TMV-UNITDATA to LMAC),
     /// if any.
     fn extract_uplink_tchs(q: &MessageQueue) -> Option<TmvUnitdataReqSlot> {
-        q.iter().find_map(|m| match &m.msg {
-            SapMsgInner::TmvUnitdataReq(slot)
-                if m.dest == TetraEntity::Lmac
-                    && slot
-                        .blk1
-                        .as_ref()
-                        .map(|b| b.logical_channel == LogicalChannel::TchS)
-                        .unwrap_or(false) =>
-            {
-                Some(slot.clone())
-            }
-            _ => None,
+        q.iter().find_map(|m| {
+            let slot = match &m.msg {
+                SapMsgInner::TmvUnitdataReq(slot) => slot,
+                SapMsgInner::TmvPhysicalReq(physical) => &physical.request,
+                _ => return None,
+            };
+            (m.dest == TetraEntity::Lmac && slot.blk1.as_ref().is_some_and(|b| b.logical_channel == LogicalChannel::TchS))
+                .then(|| slot.clone())
         })
     }
 
@@ -3309,18 +3512,14 @@ attach_groups = []
     /// Extract the emitted stolen uplink burst (blk1 = STCH signalling,
     /// blk2 = TCH/S speech half), if any.
     fn extract_stolen_burst(q: &MessageQueue) -> Option<TmvUnitdataReqSlot> {
-        q.iter().find_map(|m| match &m.msg {
-            SapMsgInner::TmvUnitdataReq(slot)
-                if m.dest == TetraEntity::Lmac
-                    && slot
-                        .blk1
-                        .as_ref()
-                        .map(|b| b.logical_channel == LogicalChannel::Stch)
-                        .unwrap_or(false) =>
-            {
-                Some(slot.clone())
-            }
-            _ => None,
+        q.iter().find_map(|m| {
+            let slot = match &m.msg {
+                SapMsgInner::TmvUnitdataReq(slot) => slot,
+                SapMsgInner::TmvPhysicalReq(physical) => &physical.request,
+                _ => return None,
+            };
+            (m.dest == TetraEntity::Lmac && slot.blk1.as_ref().is_some_and(|b| b.logical_channel == LogicalChannel::Stch))
+                .then(|| slot.clone())
         })
     }
 
@@ -3404,7 +3603,7 @@ attach_groups = []
     /// link progresses rather than wedging.
     #[test]
     fn test_ms_stealing_marks_tx_reporter_on_emit() {
-        let mut umac = ms_umac();
+        let mut umac = ms_umac_physical();
         umac.scrambling_code = Some(0x1234_5678);
         umac.assigned_traffic_slots = [false, false, true, false];
         umac.uplink_tx_granted = true;
@@ -3416,7 +3615,12 @@ attach_groups = []
         assert!(!reporter.is_transmitted(), "not yet transmitted while queued");
 
         umac.drive_uplink_traffic(&mut q);
-        assert!(reporter.is_transmitted(), "receipt marked transmitted on emit");
+        assert!(!reporter.is_transmitted(), "queueing does not mark physical completion");
+        umac.apply_physical_feedback(PhysicalFeedback {
+            attempt: umac.physical_handoff.attempt().unwrap(),
+            disposition: Disposition::Complete,
+        });
+        assert!(reporter.is_transmitted(), "explicit mock completion marks the receipt");
     }
 
     /// Fallback: with NO traffic channel assigned (pre-TCH floor request), a

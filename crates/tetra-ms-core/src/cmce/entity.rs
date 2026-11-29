@@ -2,7 +2,10 @@ use super::{
     downlink::{self, Downlink},
     *,
 };
-use crate::queue::Queue;
+use crate::{
+    admission::{AdmissionError, AdmissionMode},
+    queue::Queue,
+};
 
 pub const MAX_CALLS: usize = 16;
 pub const MAX_ORIGINATIONS: usize = 16;
@@ -100,6 +103,9 @@ pub struct SpeechRoute {
 #[derive(Clone, Debug)]
 #[allow(clippy::large_enum_variant)] // Bounded inline wire payloads, never Box/alloc.
 pub enum CmceAction {
+    UplinkSuppressed {
+        route: CallRoute,
+    },
     Uplink {
         sdu: PackedBits,
         route: CallRoute,
@@ -202,6 +208,7 @@ pub struct CmceStatus {
 }
 
 pub struct CmceCore {
+    admission: AdmissionMode,
     pub own_issi: Option<u32>,
     pub dltime: TdmaTime,
     pub calls: CallTable<CmceCall, MAX_CALLS>,
@@ -237,6 +244,7 @@ impl CmceCore {
         // SAFETY: the caller supplies the complete entity; all fields are written.
         unsafe {
             core::ptr::addr_of_mut!((*out).own_issi).write(None);
+            core::ptr::addr_of_mut!((*out).admission).write(AdmissionMode::Active);
             core::ptr::addr_of_mut!((*out).dltime).write(TdmaTime::default());
             CallTable::init_at(core::ptr::addr_of_mut!((*out).calls));
             PendingStack::init_at(core::ptr::addr_of_mut!((*out).pending_originations));
@@ -246,6 +254,7 @@ impl CmceCore {
     pub fn new() -> Self {
         Self {
             own_issi: None,
+            admission: AdmissionMode::Active,
             dltime: TdmaTime::default(),
             calls: CallTable::new(),
             pending_originations: PendingStack::new(),
@@ -271,6 +280,16 @@ impl CmceCore {
     pub fn pop_action(&mut self) -> Option<CmceAction> {
         self.actions.pop()
     }
+    pub fn admission_mode(&self) -> AdmissionMode {
+        self.admission
+    }
+    pub fn set_admission_mode(&mut self, mode: AdmissionMode) -> Result<(), AdmissionError> {
+        if self.actions.len() != 0 || !self.calls.is_empty() || !self.pending_originations.is_empty() {
+            return Err(AdmissionError::Busy);
+        }
+        self.admission = mode;
+        Ok(())
+    }
     fn reserve(&self, count: usize) -> Result<(), CmceError> {
         if usize::from(self.actions.free()) < count {
             Err(CmceError::OutputFull)
@@ -280,6 +299,10 @@ impl CmceCore {
     }
     fn uplink(&mut self, sdu: PackedBits, mut route: CallRoute, stealing: bool) {
         route.main_address = signalling_address(route.main_address, self.own_issi);
+        if self.admission == AdmissionMode::ReceiveOnly {
+            self.actions.push(CmceAction::UplinkSuppressed { route });
+            return;
+        }
         self.actions.push(CmceAction::Uplink {
             sdu,
             route,
@@ -287,7 +310,10 @@ impl CmceCore {
             repeats: stealing,
         });
     }
-    pub fn configure(&mut self, id: u16, state: MsUPlaneState) -> Result<(), CmceError> {
+    pub fn configure(&mut self, id: u16, mut state: MsUPlaneState) -> Result<(), CmceError> {
+        if self.admission == AdmissionMode::ReceiveOnly {
+            state.tx_grant = false;
+        }
         let call = self.calls.get(&id).ok_or(CmceError::UnknownCall)?;
         if self.calls.values().any(|other| other.blocks_uplane_of(id, call.kind)) {
             return Ok(());
@@ -362,6 +388,19 @@ impl CmceCore {
     /// Errors never consume an event or mutate protocol state. Conservative
     /// output reservation makes retrying after draining actions deterministic.
     pub fn push_event(&mut self, now: TdmaTime, event: CmceEvent<'_>) -> Result<(), CmceError> {
+        if self.admission == AdmissionMode::ReceiveOnly
+            && !matches!(
+                event,
+                CmceEvent::Identity(_)
+                    | CmceEvent::Downlink { .. }
+                    | CmceEvent::Traffic { .. }
+                    | CmceEvent::Tick
+                    | CmceEvent::Break
+                    | CmceEvent::Reopen
+            )
+        {
+            return Err(CmceError::ReceiveOnly);
+        }
         let count = match event {
             CmceEvent::Tick => 2 * self.calls.len(),
             CmceEvent::Break => self.calls.len(),
@@ -824,12 +863,18 @@ impl CmceCore {
         })
     }
     pub fn transmit_target(&self) -> Option<u16> {
+        if self.admission == AdmissionMode::ReceiveOnly {
+            return None;
+        }
         self.calls
             .values()
             .find(|call| call.accepts_uplink())
             .map(|call| call.call_identifier)
     }
     pub fn transmitted(&mut self, id: u16) -> Result<u32, CmceError> {
+        if self.admission == AdmissionMode::ReceiveOnly {
+            return Err(CmceError::ReceiveOnly);
+        }
         let call = self.calls.get_mut(&id).ok_or(CmceError::UnknownCall)?;
         if !call.accepts_uplink() {
             return Err(CmceError::NotAllowed);

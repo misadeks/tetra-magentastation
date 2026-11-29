@@ -53,5 +53,6 @@ pub fn default_ms_info() -> CfgMs {
         issi: 1000001,
         subscriber_class: 1,
         attach_groups: vec![],
+        registration: Default::default(),
     }
 }

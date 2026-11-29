@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
-          target: thumbv8m.main-none-eabihf
+          target: thumbv8m.main-none-eabihf,i686-unknown-linux-gnu
           components: clippy,rustfmt
       - name: Install freestanding LLVM tools
         run: |
@@ -26,6 +26,7 @@ jobs:
       - run: cargo test -p tetra-ms-ffi --features std,c-smoke
       - run: cargo clippy -p tetra-ms-types -p tetra-ms-core -p tetra-ms-ffi -p tetra-phy-core --all-targets --all-features -- -D warnings
       - run: cargo build -p tetra-ms-core -p tetra-ms-ffi -p tetra-phy-core --no-default-features --target thumbv8m.main-none-eabihf
+      - run: cargo build -p tetra-ms-types -p tetra-ms-core -p tetra-ms-ffi -p tetra-phy-core --no-default-features --target i686-unknown-linux-gnu --locked
       - run: cargo build -p tetra-ms-core --no-default-features --example embedded --target thumbv8m.main-none-eabihf
       - run: cargo rustc -p tetra-ms-ffi --lib --release --target thumbv8m.main-none-eabihf --features standalone --crate-type staticlib -- -C panic=abort
       - name: Link all component C callers without libc

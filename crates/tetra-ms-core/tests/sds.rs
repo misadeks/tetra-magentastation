@@ -5,6 +5,32 @@ fn address(group: bool) -> TetraAddress {
     TetraAddress::new(555, if group { SsiType::Gssi } else { SsiType::Issi })
 }
 
+#[test]
+fn receive_only_classifies_sds_and_visibly_suppresses_automatic_reports() {
+    use tetra_ms_core::admission::AdmissionMode;
+    let mut core = SdsCore::new();
+    core.set_admission_mode(AdmissionMode::ReceiveOnly).unwrap();
+    assert_eq!(
+        core.push_event(SdsEvent::Status {
+            destination: address(false),
+            status: 1
+        }),
+        Err(SdsError::ReceiveOnly)
+    );
+    let bits = downlink(&[TEXT_PROTOCOL_ID, 0x0c, 42, 0xa8], 29);
+    core.push_event(SdsEvent::Downlink {
+        sdu: bits.view(),
+        group: false,
+    })
+    .unwrap();
+    assert!(matches!(core.pop_action(), Some(SdsAction::Message { reference: 42, .. })));
+    assert_eq!(core.pop_action(), Some(SdsAction::ReportSuppressed { source: 555 }));
+    assert!(core.pop_action().is_none());
+    assert_eq!(core.status().outstanding, 0);
+    core.reset();
+    assert_eq!(core.admission_mode(), AdmissionMode::ReceiveOnly);
+}
+
 fn downlink(data: &[u8], len: u16) -> PackedBits {
     let mut bits = PackedBits::new();
     bits.push(5, 15).unwrap();

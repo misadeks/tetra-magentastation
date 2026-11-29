@@ -8,8 +8,9 @@ use core::{
 };
 use tetra_ms_core::{
     mm::{
-        Action as CoreAction, CellId, Config as CoreConfig, Error, Event as CoreEvent, GroupOperation, GroupRequest as CoreGroupRequest,
-        MAX_GROUPS, MmCore, RegState, ServiceStatus, TransferState,
+        Action as CoreAction, CellId, ClassOfMs, Config as CoreConfig, Error, Event as CoreEvent, GroupOperation,
+        GroupRequest as CoreGroupRequest, InitialRegistration, MAX_GROUPS, MmCore, RegState, RegistrationConfig as CoreRegistrationConfig,
+        ServiceStatus, TransferState,
     },
     types::{BitError, BitView, MAX_PDU_BITS, MAX_PDU_BYTES},
 };
@@ -32,6 +33,26 @@ pub const REGISTRATION_IN_PROGRESS: i32 = -107;
 pub const ALREADY_REGISTERED: i32 = -108;
 pub const DETACHING: i32 = -109;
 pub const LEFT_SYSTEM: i32 = -110;
+pub const INVALID_REGISTRATION_CONFIG: i32 = -111;
+pub const UNSUPPORTED_REGISTRATION_CONFIG: i32 = -112;
+
+pub const INITIAL_CLASS_OF_MS: u32 = 1;
+pub const INITIAL_SSI: u32 = 2;
+pub const INITIAL_MNI: u32 = 4;
+pub const INITIAL_GROUPS: u32 = 8;
+pub const REQUEST_TO_APPEND_LA: u32 = 16;
+pub const INITIAL_ENERGY_SAVING_MODE: u32 = 32;
+
+/// Extension input only. Existing v1 structures and event fields are unchanged.
+#[repr(C)]
+pub struct RegistrationConfig {
+    pub size: u32,
+    pub abi_version: u32,
+    pub class_of_ms: u32,
+    pub initial_fields: u32,
+    pub energy_saving_mode: u8,
+    pub reserved: [u8; 3],
+}
 
 pub const ACTIVATE: u32 = 1;
 pub const REGISTER: u32 = 2;
@@ -183,6 +204,8 @@ const _: () = {
     assert!(size_of::<State>() <= STORAGE_SIZE as usize);
     assert!(align_of::<State>() == STORAGE_ALIGN as usize);
     assert!(size_of::<Config>() == 272);
+    assert!(size_of::<RegistrationConfig>() == 20);
+    assert!(align_of::<RegistrationConfig>() == 4);
     assert!(size_of::<GroupRequest>() == 8);
     assert!(size_of::<Cell>() == 8);
     assert!(size_of::<Event>() == 884);
@@ -206,6 +229,9 @@ fn code(error: Error) -> i32 {
         Error::GroupCapacity => GROUP_CAPACITY,
         Error::ActionCapacity => QUEUE_FULL,
         Error::InvalidIdentity => INVALID_IDENTITY,
+        Error::InvalidRegistrationConfig => INVALID_REGISTRATION_CONFIG,
+        Error::UnsupportedRegistrationConfig => UNSUPPORTED_REGISTRATION_CONFIG,
+        Error::ReceiveOnly => crate::RECEIVE_ONLY,
         Error::InvalidPdu => INVALID_PDU,
         Error::UnsupportedPdu(_) => UNSUPPORTED,
         Error::NotRegistered => NOT_REGISTERED,
@@ -216,6 +242,32 @@ fn code(error: Error) -> i32 {
         Error::Detaching => DETACHING,
         Error::LeftSystem => LEFT_SYSTEM,
     }
+}
+
+fn registration_config(input: &RegistrationConfig) -> Result<CoreRegistrationConfig, i32> {
+    if input.size != size_of::<RegistrationConfig>() as u32 || input.abi_version != ABI_VERSION {
+        return Err(ABI_MISMATCH);
+    }
+    let flags = input.initial_fields;
+    if flags & !(INITIAL_CLASS_OF_MS | INITIAL_SSI | INITIAL_MNI | INITIAL_GROUPS | REQUEST_TO_APPEND_LA | INITIAL_ENERGY_SAVING_MODE) != 0
+        || input.reserved != [0; 3]
+        || (flags & INITIAL_ENERGY_SAVING_MODE == 0 && input.energy_saving_mode != 0)
+    {
+        return Err(ARGUMENT);
+    }
+    let config = CoreRegistrationConfig {
+        class_of_ms: ClassOfMs::from_raw(input.class_of_ms).map_err(code)?,
+        initial: InitialRegistration {
+            class_of_ms: flags & INITIAL_CLASS_OF_MS != 0,
+            ssi: flags & INITIAL_SSI != 0,
+            mni: flags & INITIAL_MNI != 0,
+            groups: flags & INITIAL_GROUPS != 0,
+            request_to_append_la: flags & REQUEST_TO_APPEND_LA != 0,
+            energy_saving_mode: (flags & INITIAL_ENERGY_SAVING_MODE != 0).then_some(input.energy_saving_mode),
+        },
+    };
+    config.validate().map_err(code)?;
+    Ok(config)
 }
 
 fn config(input: &Config) -> Result<(CoreConfig, &[u32]), i32> {
@@ -280,6 +332,17 @@ pub extern "C" fn tetra_ms_mm_storage_align() -> u32 {
 }
 
 /// # Safety
+/// Storage must be initialized/aligned/exclusively accessible.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tetra_ms_mm_set_admission(storage: *mut c_void, mode: u32) -> i32 {
+    boundary(|| {
+        let mode = crate::admission(mode)?;
+        // SAFETY: Initialized storage is checked before exclusive core access.
+        unsafe { (*state_ptr(storage)?).core.set_admission_mode(mode) }.map_err(|_| crate::RECEIPT_BUSY)
+    })
+}
+
+/// # Safety
 /// Storage must own at least storage_size writable bytes with queried alignment.
 /// Input must be a readable Config, disjoint from the entire storage budget.
 /// No concurrent access is allowed. Invalid configuration leaves storage untouched.
@@ -326,29 +389,55 @@ pub unsafe extern "C" fn tetra_ms_mm_reset(storage: *mut c_void, input: *const C
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tetra_ms_mm_push_event(storage: *mut c_void, input: *const Event) -> i32 {
     boundary(|| {
-        disjoint_region(storage, STORAGE_SIZE, input)?;
-        // SAFETY: Input points to a readable aligned Event per caller contract.
-        let input = unsafe { &*input };
-        if input.size != size_of::<Event>() as u32 || input.abi_version != ABI_VERSION {
-            return Err(ABI_MISMATCH);
-        }
-        if input.reserved != 0 {
-            return Err(ARGUMENT);
-        }
-        let allowed_flags = match input.kind {
-            ACTIVATE => REGISTRATION_REQUIRED | SYSTEM_WIDE_SERVICES | FORCE_REGISTER,
-            GROUPS => DETACH_ALL | REPORT_REQUESTED,
-            _ => 0,
-        };
-        if input.flags & !allowed_flags != 0 {
-            return Err(ARGUMENT);
-        }
-        // SAFETY: Validate the header before obtaining exclusive core access.
-        let state = unsafe { state_ptr(storage)? };
-        let core = unsafe { &mut (*state).core };
-        match input.kind {
-            ACTIVATE => core
-                .handle(CoreEvent::Activate {
+        // SAFETY: The caller supplies the same storage/input contract as below.
+        unsafe { push_event(storage, input, &CoreRegistrationConfig::DEFAULT) }
+    })
+}
+
+/// # Safety
+/// As tetra_ms_mm_push_event. Registration must be readable/aligned/disjoint
+/// from storage and input. Options are borrowed only during this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tetra_ms_mm_push_event_with_registration(
+    storage: *mut c_void,
+    input: *const Event,
+    registration: *const RegistrationConfig,
+) -> i32 {
+    boundary(|| {
+        disjoint_region(storage, STORAGE_SIZE, registration)?;
+        disjoint_region(input.cast(), size_of::<Event>() as u32, registration)?;
+        // SAFETY: Extension input is readable/aligned/disjoint per contract.
+        let registration = registration_config(unsafe { &*registration })?;
+        // SAFETY: The caller supplies exclusive initialized storage/live input.
+        unsafe { push_event(storage, input, &registration) }
+    })
+}
+
+unsafe fn push_event(storage: *mut c_void, input: *const Event, registration: &CoreRegistrationConfig) -> Result<(), i32> {
+    disjoint_region(storage, STORAGE_SIZE, input)?;
+    // SAFETY: Input points to a readable aligned Event per caller contract.
+    let input = unsafe { &*input };
+    if input.size != size_of::<Event>() as u32 || input.abi_version != ABI_VERSION {
+        return Err(ABI_MISMATCH);
+    }
+    if input.reserved != 0 {
+        return Err(ARGUMENT);
+    }
+    let allowed_flags = match input.kind {
+        ACTIVATE => REGISTRATION_REQUIRED | SYSTEM_WIDE_SERVICES | FORCE_REGISTER,
+        GROUPS => DETACH_ALL | REPORT_REQUESTED,
+        _ => 0,
+    };
+    if input.flags & !allowed_flags != 0 {
+        return Err(ARGUMENT);
+    }
+    // SAFETY: Validate the header before obtaining exclusive core access.
+    let state = unsafe { state_ptr(storage)? };
+    let core = unsafe { &mut (*state).core };
+    match input.kind {
+        ACTIVATE => core
+            .handle_with_registration(
+                CoreEvent::Activate {
                     cell: CellId {
                         mcc: input.cell_mcc,
                         mnc: input.cell_mnc,
@@ -357,89 +446,96 @@ pub unsafe extern "C" fn tetra_ms_mm_push_event(storage: *mut c_void, input: *co
                     registration_required: input.flags & REGISTRATION_REQUIRED != 0,
                     system_wide_services: input.flags & SYSTEM_WIDE_SERVICES != 0,
                     force_register: input.flags & FORCE_REGISTER != 0,
-                })
-                .map_err(code),
-            REGISTER => core.handle(CoreEvent::Register).map_err(code),
-            DOWNLINK => {
-                if input.pdu_bits > MAX_PDU_BITS {
-                    return Err(CAPACITY);
-                }
-                let bits = BitView::new(&input.pdu, input.pdu_bits).map_err(|error| code(error.into()))?;
-                core.handle(CoreEvent::Downlink(bits)).map_err(code)
+                },
+                registration,
+            )
+            .map_err(code),
+        REGISTER => core.handle_with_registration(CoreEvent::Register, registration).map_err(code),
+        DOWNLINK => {
+            if input.pdu_bits > MAX_PDU_BITS {
+                return Err(CAPACITY);
             }
-            LINK_BREAK => core.handle(CoreEvent::LinkBreak).map_err(code),
-            LINK_REOPEN => core.handle(CoreEvent::LinkReopen).map_err(code),
-            GROUPS => {
-                if usize::from(input.group_count) > MAX_GROUPS {
-                    return Err(GROUP_CAPACITY);
+            let bits = BitView::new(&input.pdu, input.pdu_bits).map_err(|error| code(error.into()))?;
+            core.handle_with_registration(CoreEvent::Downlink(bits), registration).map_err(code)
+        }
+        LINK_BREAK => core.handle_with_registration(CoreEvent::LinkBreak, registration).map_err(code),
+        LINK_REOPEN => core.handle_with_registration(CoreEvent::LinkReopen, registration).map_err(code),
+        GROUPS => {
+            if usize::from(input.group_count) > MAX_GROUPS {
+                return Err(GROUP_CAPACITY);
+            }
+            let mut requests = [CoreGroupRequest {
+                gssi: 0,
+                operation: GroupOperation::Attach { class_of_usage: 0 },
+            }; MAX_GROUPS];
+            for (out, request) in requests.iter_mut().zip(&input.groups[..usize::from(input.group_count)]) {
+                if request.reserved != 0 {
+                    return Err(ARGUMENT);
                 }
-                let mut requests = [CoreGroupRequest {
-                    gssi: 0,
-                    operation: GroupOperation::Attach { class_of_usage: 0 },
-                }; MAX_GROUPS];
-                for (out, request) in requests.iter_mut().zip(&input.groups[..usize::from(input.group_count)]) {
-                    if request.reserved != 0 {
-                        return Err(ARGUMENT);
-                    }
-                    *out = CoreGroupRequest {
-                        gssi: request.gssi,
-                        operation: match request.operation {
-                            0 => GroupOperation::Attach {
-                                class_of_usage: request.value,
-                            },
-                            1 => GroupOperation::Detach { reason: request.value },
-                            _ => return Err(ARGUMENT),
+                *out = CoreGroupRequest {
+                    gssi: request.gssi,
+                    operation: match request.operation {
+                        0 => GroupOperation::Attach {
+                            class_of_usage: request.value,
                         },
-                    };
-                }
-                core.handle(CoreEvent::Groups {
+                        1 => GroupOperation::Detach { reason: request.value },
+                        _ => return Err(ARGUMENT),
+                    },
+                };
+            }
+            core.handle_with_registration(
+                CoreEvent::Groups {
                     handle: input.handle,
                     detach_all: input.flags & DETACH_ALL != 0,
                     report_requested: input.flags & REPORT_REQUESTED != 0,
                     requests: &requests[..usize::from(input.group_count)],
-                })
-                .map_err(code)
-            }
-            DEREGISTER => core.handle(CoreEvent::Deregister).map_err(code),
-            TICK => {
-                let detach_transfer = match input.transfer_state {
-                    0 => TransferState::Pending,
-                    1 => TransferState::Transmitted,
-                    2 => TransferState::Acknowledged,
-                    3 => TransferState::Discarded,
-                    4 => TransferState::Lost,
-                    _ => return Err(ARGUMENT),
-                };
-                core.handle(CoreEvent::Tick {
+                },
+                registration,
+            )
+            .map_err(code)
+        }
+        DEREGISTER => core.handle_with_registration(CoreEvent::Deregister, registration).map_err(code),
+        TICK => {
+            let detach_transfer = match input.transfer_state {
+                0 => TransferState::Pending,
+                1 => TransferState::Transmitted,
+                2 => TransferState::Acknowledged,
+                3 => TransferState::Discarded,
+                4 => TransferState::Lost,
+                _ => return Err(ARGUMENT),
+            };
+            core.handle_with_registration(
+                CoreEvent::Tick {
                     elapsed_slots: input.elapsed_slots,
                     detach_transfer,
-                })
-                .map_err(code)
-            }
-            SET_GROUPS => {
-                if usize::from(input.group_count) > MAX_GROUPS {
-                    return Err(GROUP_CAPACITY);
-                }
-                let mut groups = [0; MAX_GROUPS];
-                for (out, request) in groups.iter_mut().zip(&input.groups[..usize::from(input.group_count)]) {
-                    if request.reserved != 0 || request.operation != 0 || request.value != 0 {
-                        return Err(ARGUMENT);
-                    }
-                    *out = request.gssi;
-                }
-                core.configure_groups(&groups[..usize::from(input.group_count)]).map_err(code)
-            }
-            SET_IDENTITY => core
-                .configure(CoreConfig {
-                    issi: input.own_issi,
-                    mcc: input.cell_mcc,
-                    mnc: input.cell_mnc,
-                    initial_la: input.cell_la,
-                })
-                .map_err(code),
-            _ => Err(UNSUPPORTED),
+                },
+                registration,
+            )
+            .map_err(code)
         }
-    })
+        SET_GROUPS => {
+            if usize::from(input.group_count) > MAX_GROUPS {
+                return Err(GROUP_CAPACITY);
+            }
+            let mut groups = [0; MAX_GROUPS];
+            for (out, request) in groups.iter_mut().zip(&input.groups[..usize::from(input.group_count)]) {
+                if request.reserved != 0 || request.operation != 0 || request.value != 0 {
+                    return Err(ARGUMENT);
+                }
+                *out = request.gssi;
+            }
+            core.configure_groups(&groups[..usize::from(input.group_count)]).map_err(code)
+        }
+        SET_IDENTITY => core
+            .configure(CoreConfig {
+                issi: input.own_issi,
+                mcc: input.cell_mcc,
+                mnc: input.cell_mnc,
+                initial_la: input.cell_la,
+            })
+            .map_err(code),
+        _ => Err(UNSUPPORTED),
+    }
 }
 
 /// # Safety
@@ -679,6 +775,224 @@ mod tests {
             input.pdu[pos / 8] |= (bit - b'0') << (7 - pos % 8);
         }
         input
+    }
+
+    fn registration() -> RegistrationConfig {
+        RegistrationConfig {
+            size: size_of::<RegistrationConfig>() as u32,
+            abi_version: ABI_VERSION,
+            class_of_ms: ClassOfMs::DEFAULT.raw(),
+            initial_fields: 0,
+            energy_saving_mode: 0,
+            reserved: [0; 3],
+        }
+    }
+
+    #[test]
+    fn registration_only_class_is_encoded_exactly_by_the_c_extension() {
+        let mut storage = Storage([0; STORAGE_SIZE as usize]);
+        let pointer = storage.0.as_mut_ptr().cast();
+        let mut options = registration();
+        options.class_of_ms = 0x08_0000;
+        options.initial_fields = INITIAL_CLASS_OF_MS;
+        // SAFETY: Storage and all inputs/outputs are live/aligned/disjoint.
+        unsafe {
+            assert_eq!(tetra_ms_mm_init(pointer, STORAGE_SIZE, &config()), OK);
+            assert_eq!(tetra_ms_mm_push_event_with_registration(pointer, &event(REGISTER), &options), OK);
+            let actions = drain(pointer);
+            assert_eq!(actions[0].pdu_bits, 40);
+            assert_eq!(&actions[0].pdu[..5], &[0x26, 0x61, 0, 0, 0]);
+            assert_eq!(tetra_ms_mm_reset(pointer, &config()), OK);
+            assert_eq!(
+                tetra_ms_mm_push_event_with_registration(pointer, &downlink("0110000"), &options),
+                OK
+            );
+            let actions = drain(pointer);
+            assert_eq!(actions[0].pdu_bits, 88);
+            assert_eq!(
+                BitView::new(&actions[0].pdu, actions[0].pdu_bits).unwrap().read(11, 24).unwrap(),
+                0x08_0000,
+            );
+        }
+    }
+
+    #[test]
+    fn mm_c_admission_guards_legacy_and_extension_calls_and_survives_reset() {
+        let mut storage = Storage([0; STORAGE_SIZE as usize]);
+        let pointer = storage.0.as_mut_ptr().cast();
+        // SAFETY: All objects are live/aligned/disjoint; storage is exclusive.
+        unsafe {
+            assert_eq!(tetra_ms_mm_init(pointer, STORAGE_SIZE, &config()), OK);
+            assert_eq!(tetra_ms_mm_set_admission(pointer, 2), ARGUMENT);
+            assert_eq!(tetra_ms_mm_set_admission(pointer, 1), OK);
+            for input in [
+                event(REGISTER),
+                event(DEREGISTER),
+                event(GROUPS),
+                downlink("0110000"),
+                downlink("01010110"),
+            ] {
+                assert_eq!(tetra_ms_mm_push_event(pointer, &input), crate::RECEIVE_ONLY);
+                assert_eq!(
+                    tetra_ms_mm_push_event_with_registration(pointer, &input, &registration()),
+                    crate::RECEIVE_ONLY
+                );
+            }
+            assert_eq!(status(pointer).registration, 0);
+            assert_eq!(status(pointer).actions, 0);
+            assert_eq!(tetra_ms_mm_reset(pointer, &config()), OK);
+            assert_eq!(tetra_ms_mm_push_event(pointer, &event(REGISTER)), crate::RECEIVE_ONLY);
+            assert_eq!(tetra_ms_mm_set_admission(pointer, 0), OK);
+            assert_eq!(tetra_ms_mm_push_event(pointer, &event(REGISTER)), OK);
+            assert_eq!(tetra_ms_mm_set_admission(pointer, 1), crate::RECEIPT_BUSY);
+            drain(pointer);
+            assert_eq!(tetra_ms_mm_set_admission(pointer, 1), crate::RECEIPT_BUSY);
+            assert_eq!(tetra_ms_mm_reset(pointer, &config()), OK);
+            assert_eq!(tetra_ms_mm_set_admission(pointer, 1), OK);
+        }
+    }
+
+    #[test]
+    fn extension_encodes_selected_fields_without_retaining_or_reinterpreting_v1_inputs() {
+        let mut storage = Storage([0; STORAGE_SIZE as usize]);
+        let pointer = storage.0.as_mut_ptr().cast();
+        let mut cfg = config();
+        cfg.group_count = 1;
+        cfg.groups[0] = 7;
+        let mut options = registration();
+        options.class_of_ms = 0x08_0060;
+        options.initial_fields =
+            INITIAL_CLASS_OF_MS | INITIAL_SSI | INITIAL_MNI | INITIAL_GROUPS | REQUEST_TO_APPEND_LA | INITIAL_ENERGY_SAVING_MODE;
+        // SAFETY: All objects are live/aligned/disjoint; storage is exclusively owned.
+        unsafe {
+            assert_eq!(tetra_ms_mm_init(pointer, STORAGE_SIZE, &cfg), OK);
+            assert_eq!(tetra_ms_mm_push_event_with_registration(pointer, &event(REGISTER), &options), OK);
+            let actions = drain(pointer);
+            let sdu = BitView::new(&actions[0].pdu, actions[0].pdu_bits).unwrap();
+            assert_eq!(sdu.len(), 163);
+            assert_eq!(sdu.read(7, 1).unwrap(), 1);
+            assert_eq!(sdu.read(11, 24).unwrap(), 0x08_0060);
+            assert_eq!(sdu.read(41, 24).unwrap(), cfg.own_issi);
+            assert_eq!(sdu.read(66, 24).unwrap(), 234 << 14 | 5678);
+            assert_eq!(tetra_ms_mm_reset(pointer, &cfg), OK);
+            assert_eq!(tetra_ms_mm_push_event(pointer, &event(REGISTER)), OK);
+            assert_eq!(drain(pointer)[0].pdu_bits, 10);
+            assert_eq!(tetra_ms_mm_reset(pointer, &cfg), OK);
+            let command = downlink("0110000");
+            assert_eq!(tetra_ms_mm_push_event_with_registration(pointer, &command, &options), OK);
+            let actions = drain(pointer);
+            let sdu = BitView::new(&actions[0].pdu, actions[0].pdu_bits).unwrap();
+            assert_eq!(sdu.len(), 160);
+            assert_eq!(sdu.read(11, 24).unwrap(), 0x08_0060);
+            assert_eq!(tetra_ms_mm_reset(pointer, &cfg), OK);
+            assert_eq!(tetra_ms_mm_push_event(pointer, &command), OK);
+            let actions = drain(pointer);
+            assert_eq!(
+                BitView::new(&actions[0].pdu, actions[0].pdu_bits).unwrap().read(11, 24).unwrap(),
+                0x18_0060
+            );
+        }
+    }
+
+    #[test]
+    fn extension_validation_and_truncated_pdus_preserve_state_and_queue() {
+        let mut storage = Storage([0; STORAGE_SIZE as usize]);
+        let pointer = storage.0.as_mut_ptr().cast();
+        // SAFETY: Every object is live/aligned/disjoint and exclusively accessed.
+        unsafe {
+            assert_eq!(tetra_ms_mm_init(pointer, STORAGE_SIZE, &config()), OK);
+            assert_eq!(tetra_ms_mm_push_event(pointer, &event(LINK_BREAK)), OK);
+            let before = status(pointer);
+            let variants = [
+                (RegistrationConfig { size: 0, ..registration() }, ABI_MISMATCH),
+                (
+                    RegistrationConfig {
+                        abi_version: 2,
+                        ..registration()
+                    },
+                    ABI_MISMATCH,
+                ),
+                (
+                    RegistrationConfig {
+                        initial_fields: 64,
+                        ..registration()
+                    },
+                    ARGUMENT,
+                ),
+                (
+                    RegistrationConfig {
+                        reserved: [1, 0, 0],
+                        ..registration()
+                    },
+                    ARGUMENT,
+                ),
+                (
+                    RegistrationConfig {
+                        energy_saving_mode: 1,
+                        ..registration()
+                    },
+                    ARGUMENT,
+                ),
+                (
+                    RegistrationConfig {
+                        class_of_ms: 0x18_0068,
+                        ..registration()
+                    },
+                    INVALID_REGISTRATION_CONFIG,
+                ),
+                (
+                    RegistrationConfig {
+                        class_of_ms: 0x100_0000,
+                        ..registration()
+                    },
+                    INVALID_REGISTRATION_CONFIG,
+                ),
+                (
+                    RegistrationConfig {
+                        class_of_ms: 0x10_0060,
+                        ..registration()
+                    },
+                    UNSUPPORTED_REGISTRATION_CONFIG,
+                ),
+                (
+                    RegistrationConfig {
+                        initial_fields: INITIAL_ENERGY_SAVING_MODE,
+                        energy_saving_mode: 1,
+                        ..registration()
+                    },
+                    UNSUPPORTED_REGISTRATION_CONFIG,
+                ),
+                (
+                    RegistrationConfig {
+                        initial_fields: INITIAL_ENERGY_SAVING_MODE,
+                        energy_saving_mode: 8,
+                        ..registration()
+                    },
+                    INVALID_REGISTRATION_CONFIG,
+                ),
+            ];
+            for (options, expected) in variants {
+                assert_eq!(
+                    tetra_ms_mm_push_event_with_registration(pointer, &event(REGISTER), &options),
+                    expected
+                );
+                assert_eq!(status(pointer), before);
+            }
+            assert_eq!(
+                tetra_ms_mm_push_event_with_registration(pointer, &event(REGISTER), ptr::null()),
+                ARGUMENT
+            );
+            let alias = pointer.cast::<RegistrationConfig>();
+            assert_eq!(tetra_ms_mm_push_event_with_registration(pointer, &event(REGISTER), alias), ARGUMENT);
+            let options = registration();
+            for len in 0..7 {
+                let mut command = downlink("0110000");
+                command.pdu_bits = len;
+                assert_eq!(tetra_ms_mm_push_event_with_registration(pointer, &command, &options), TRUNCATED);
+                assert_eq!(status(pointer), before);
+            }
+            assert_eq!(drain(pointer).len(), 1);
+        }
     }
 
     fn group_ack(groups: &[u32]) -> Event {

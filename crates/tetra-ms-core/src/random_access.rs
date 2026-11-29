@@ -1,5 +1,10 @@
 //! Authoritative MS random access; entropy and decoded broadcast fields are caller-owned.
+use crate::{
+    admission::{AdmissionError, AdmissionMode},
+    physical::{AttemptId, Disposition, FeedbackError},
+};
 use tetra_ms_types::TdmaTime;
+pub const MAX_ACCESS_GROUPS: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccessAssignUlUsage {
@@ -162,6 +167,36 @@ impl RandomAccessParams {
     pub fn is_available(&self) -> bool {
         self.nu != 0
     }
+
+    /// Clause 23.5.1.4.4: class eligibility is an intersection, and an address
+    /// restriction refers to any valid MS group, not the PDU's destination.
+    pub fn permits(&self, code: AccessCode, request: AccessRequest<'_>) -> Result<(), RaFailure> {
+        self.validate()?;
+        if request.priority > 7 || request.groups.len() > MAX_ACCESS_GROUPS || request.groups.iter().any(|&gssi| gssi > 0xff_ffff) {
+            return Err(RaFailure::InvalidParameters);
+        }
+        if !self.is_available() {
+            return Err(RaFailure::NoValidAccessCode);
+        }
+        if request.priority == 7 && code == AccessCode::A {
+            return Ok(());
+        }
+        if request.priority < self.min_pdu_prio
+            || matches!((self.subscriber_class, request.subscriber_classes), (Some(invited), Some(member)) if invited & member == 0)
+            || self.gssi.is_some_and(|gssi| !request.groups.contains(&gssi))
+        {
+            return Err(RaFailure::AccessCodeNotPermitted);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct AccessRequest<'a> {
+    pub priority: u8,
+    /// None means subscription information is not yet known (migration).
+    pub subscriber_classes: Option<u16>,
+    pub groups: &'a [u32],
 }
 
 /// Store of the serving cell's random access parameters, per access code, with
@@ -234,6 +269,18 @@ pub struct SubslotAccess {
 }
 
 impl SubslotAccess {
+    fn validate(self) -> Result<(), RaFailure> {
+        match self.frame_len {
+            BaseFrameLength::FrameMarker(1 | 2 | 3 | 4 | 5 | 6 | 8 | 10 | 12 | 16 | 20 | 24 | 32) | BaseFrameLength::OngoingFrame
+                if self.access_code.is_some() =>
+            {
+                Ok(())
+            }
+            BaseFrameLength::ReservedSubslot | BaseFrameLength::ClchSubslot => Ok(()),
+            _ => Err(RaFailure::InvalidParameters),
+        }
+    }
+
     /// A reserved subslot (not usable for access).
     pub fn reserved() -> Self {
         SubslotAccess {
@@ -267,6 +314,11 @@ pub struct SlotAccessAssign {
 }
 
 impl SlotAccessAssign {
+    pub fn validate(self) -> Result<(), RaFailure> {
+        self.subslot1.validate()?;
+        self.subslot2.validate()
+    }
+
     fn both_reserved() -> Self {
         SlotAccessAssign {
             subslot1: SubslotAccess::reserved(),
@@ -407,6 +459,8 @@ pub enum RaFailure {
     /// The maximum number of transmissions (Nu, or 2·Nu for emergency) was
     /// reached without a response (cl. 23.5.1.4.9).
     MaxTransmissions,
+    GenerationExhausted,
+    ReceiveOnly,
 }
 
 /// An action the random access state machine asks its owner (UMAC) to perform.
@@ -416,6 +470,12 @@ pub enum RaAction {
     /// uplink slot is two timeslots after the downlink slot that produced this
     /// action (cl. 9, note in 23.5.1.4.2).
     Transmit { ul_time: TdmaTime, subslot: Subslot },
+    /// Physical-feedback API only. Neither Nu nor WT has advanced.
+    Selected {
+        attempt: AttemptId,
+        ul_time: TdmaTime,
+        subslot: Subslot,
+    },
     /// The attempt succeeded: a matching response was received (cl. 23.5.1.4.8).
     Succeeded,
     /// The attempt was abandoned (cl. 23.5.1.4.9).
@@ -431,18 +491,29 @@ enum RaState {
     /// First-try window: transmit in the first valid access opportunity subject
     /// to the IMM rule (cl. 23.5.1.4.5). `init_frame` is the absolute TDMA frame
     /// index at which the attempt was initiated.
-    FirstTry { init_frame: i32 },
+    FirstTry {
+        init_frame: i32,
+    },
     /// Waiting for the next frame marker for the access code to start a new
     /// access frame (cl. 23.5.1.4.6).
     AwaitFrameMarker,
     /// Counting access opportunities within the chosen access frame toward the
     /// randomly chosen subslot `chosen` (cl. 23.5.1.4.6/.4.7). `counted` is the
     /// number of qualifying subslots seen so far.
-    Counting { chosen: u16, counted: u16 },
+    Counting {
+        chosen: u16,
+        counted: u16,
+    },
     /// Transmitted; waiting up to WT downlink opportunities for a response
     /// (cl. 23.5.1.4.8). `wt_seen` counts elapsed downlink opportunities and
     /// `last_frame` is the last frame index counted (one opportunity per frame).
-    AwaitResponse { wt_seen: u8, last_frame: i32 },
+    AwaitResponse {
+        wt_seen: u8,
+        last_frame: i32,
+    },
+    Selected {
+        dltime: TdmaTime,
+    },
 }
 
 /// MS random access state machine (ETSI TS 100 392-2 cl. 23.5.1.4).
@@ -466,6 +537,10 @@ pub struct MsRandomAccess {
     /// Number of random access transmissions performed in this attempt
     /// (cl. 23.5.1.4.9).
     tx_count: u8,
+    epoch: u32,
+    sequence: u32,
+    admission: AdmissionMode,
+    pdu_priority: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -475,6 +550,7 @@ pub enum AccessPhase {
     AwaitFrameMarker,
     Counting,
     AwaitResponse,
+    Selected,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -492,6 +568,10 @@ impl Default for MsRandomAccess {
             code: AccessCode::A,
             is_emergency: false,
             tx_count: 0,
+            epoch: 1,
+            sequence: 0,
+            admission: AdmissionMode::Active,
+            pdu_priority: 0,
         }
     }
 }
@@ -521,6 +601,7 @@ impl MsRandomAccess {
                 RaState::AwaitFrameMarker => AccessPhase::AwaitFrameMarker,
                 RaState::Counting { .. } => AccessPhase::Counting,
                 RaState::AwaitResponse { .. } => AccessPhase::AwaitResponse,
+                RaState::Selected { .. } => AccessPhase::Selected,
             },
             code: self.active_code(),
             emergency: self.is_active() && self.is_emergency,
@@ -557,33 +638,72 @@ impl MsRandomAccess {
         pdu_prio: u8,
         is_emergency: bool,
     ) -> Result<(), RaFailure> {
+        // Compatibility entry point has no subscription/group context. Never
+        // silently bypass a restriction requiring information it cannot supply.
+        if params.subscriber_class.is_some() || params.gssi.is_some() {
+            return Err(RaFailure::AccessCodeNotPermitted);
+        }
+        if pdu_prio > 7 {
+            return Err(RaFailure::InvalidParameters);
+        }
+        self.initiate_request(
+            now,
+            code,
+            params,
+            AccessRequest {
+                priority: if is_emergency { 7 } else { pdu_prio },
+                subscriber_classes: None,
+                groups: &[],
+            },
+            is_emergency,
+        )
+    }
+
+    pub fn admission_mode(&self) -> AdmissionMode {
+        self.admission
+    }
+
+    pub fn set_admission_mode(&mut self, mode: AdmissionMode) -> Result<(), AdmissionError> {
+        if self.is_active() {
+            return Err(AdmissionError::Busy);
+        }
+        self.admission = mode;
+        Ok(())
+    }
+
+    pub fn initiate_request(
+        &mut self,
+        now: TdmaTime,
+        code: AccessCode,
+        params: &RandomAccessParams,
+        request: AccessRequest<'_>,
+        is_emergency: bool,
+    ) -> Result<(), RaFailure> {
+        if self.admission == AdmissionMode::ReceiveOnly {
+            return Err(RaFailure::ReceiveOnly);
+        }
+        if self.epoch == 0 {
+            return Err(RaFailure::GenerationExhausted);
+        }
         if !now.is_valid() {
             return Err(RaFailure::InvalidTime);
         }
         params.validate()?;
-        if pdu_prio > 7 {
+        if request.priority > 7 || (is_emergency && request.priority != 7) {
             return Err(RaFailure::InvalidParameters);
         }
         if self.is_active() {
             return Err(RaFailure::Busy);
         }
-        // cl. 23.5.1.4.1: Nu == 0 → access code not available.
-        if !params.is_available() {
-            return Err(RaFailure::NoValidAccessCode);
-        }
-        // cl. 23.5.1.4.4: an emergency PDU may use access code A without the
-        // priority check; otherwise the PDU priority must meet the minimum.
-        let emergency_code_a = is_emergency && code == AccessCode::A;
-        if !emergency_code_a && pdu_prio < params.min_pdu_prio {
-            return Err(RaFailure::AccessCodeNotPermitted);
-        }
+        params.permits(code, request)?;
 
         self.code = code;
-        self.is_emergency = is_emergency;
+        self.pdu_priority = request.priority;
+        self.is_emergency = request.priority == 7;
         self.tx_count = 0;
         // cl. 23.5.1.4.5: IMM == 0 always randomizes (go straight to a new
         // access frame); otherwise start the first-try window.
-        self.state = if params.imm == 0 && !is_emergency {
+        self.state = if params.imm == 0 && !self.is_emergency {
             RaState::AwaitFrameMarker
         } else {
             RaState::FirstTry {
@@ -604,12 +724,17 @@ impl MsRandomAccess {
     /// Arm the wait-for-response state after transmitting (cl. 23.5.1.4.8) and
     /// return the transmit action for the given downlink slot.
     fn transmit(&mut self, dltime: TdmaTime, subslot: Subslot) -> RaAction {
-        self.tx_count += 1;
-        self.state = RaState::AwaitResponse {
-            wt_seen: 0,
-            last_frame: frame_index(dltime),
+        let Some(sequence) = self.sequence.checked_add(1) else {
+            self.state = RaState::Idle;
+            return RaAction::Failed(RaFailure::GenerationExhausted);
         };
-        RaAction::Transmit {
+        self.sequence = sequence;
+        self.state = RaState::Selected { dltime };
+        RaAction::Selected {
+            attempt: AttemptId {
+                epoch: self.epoch,
+                sequence,
+            },
             // The uplink slot is two timeslots after the downlink slot that
             // conveyed the ACCESS-ASSIGN (cl. 9, note in 23.5.1.4.2).
             ul_time: dltime.add_timeslots(2),
@@ -646,8 +771,10 @@ impl MsRandomAccess {
             return Err(RaFailure::InvalidTime);
         }
         params.validate()?;
+        assign.validate()?;
         let mut probe = self.clone();
         let mut choices = RaChoices::new(1, Subslot::One);
+        let ul_slot_valid = ul_slot_valid && (params.ts_ptr == 0 || params.ts_ptr & (1 << (4 - dltime.t)) != 0);
         probe.poll_unchecked(dltime, assign, ul_slot_valid, params, &mut choices);
         Ok(choices.requested)
     }
@@ -660,12 +787,108 @@ impl MsRandomAccess {
         params: &RandomAccessParams,
         choices: &mut RaChoices,
     ) -> Result<Option<RaAction>, RaFailure> {
+        let action = self.select_downlink_slot(dltime, assign, ul_slot_valid, params, choices)?;
+        Ok(match action {
+            Some(RaAction::Selected { attempt, ul_time, subslot }) => {
+                // Compatibility timing is deliberately selection-based. This
+                // is not a call to the strict physical-feedback contract.
+                debug_assert_eq!(
+                    attempt,
+                    AttemptId {
+                        epoch: self.epoch,
+                        sequence: self.sequence
+                    }
+                );
+                self.tx_count += 1;
+                self.state = RaState::AwaitResponse {
+                    wt_seen: 0,
+                    last_frame: frame_index(dltime),
+                };
+                Some(RaAction::Transmit { ul_time, subslot })
+            }
+            other => other,
+        })
+    }
+
+    /// Select at most one outstanding physical attempt. Repeated polls while
+    /// feedback is missing do not count retries or advance WT. The legacy
+    /// `poll_downlink_slot` assumes immediate emission; do not mix the two APIs.
+    pub fn select_downlink_slot(
+        &mut self,
+        dltime: TdmaTime,
+        assign: &SlotAccessAssign,
+        ul_slot_valid: bool,
+        params: &RandomAccessParams,
+        choices: &mut RaChoices,
+    ) -> Result<Option<RaAction>, RaFailure> {
+        if matches!(self.state, RaState::Selected { .. }) {
+            return Err(RaFailure::Busy);
+        }
+        if self.is_active() && !params.is_available() {
+            return Err(RaFailure::NoValidAccessCode);
+        }
+        let ul_slot_valid = ul_slot_valid && (params.ts_ptr == 0 || (dltime.is_valid() && params.ts_ptr & (1 << (4 - dltime.t)) != 0));
         if let Some(EntropyRequest::SubslotIndex(length)) = self.entropy_needed(dltime, assign, ul_slot_valid, params)?
             && (choices.index == 0 || choices.index > length)
         {
             return Err(RaFailure::InvalidEntropy);
         }
         Ok(self.poll_unchecked(dltime, assign, ul_slot_valid, params, choices))
+    }
+
+    /// Revalidate changing ACCESS-DEFINE restrictions with current subscription
+    /// information before selecting another physical attempt.
+    pub fn select_downlink_slot_for(
+        &mut self,
+        dltime: TdmaTime,
+        assign: &SlotAccessAssign,
+        ul_slot_valid: bool,
+        params: &RandomAccessParams,
+        choices: &mut RaChoices,
+        request: AccessRequest<'_>,
+    ) -> Result<Option<RaAction>, RaFailure> {
+        if let Some(code) = self.active_code() {
+            if request.priority != self.pdu_priority {
+                return Err(RaFailure::InvalidParameters);
+            }
+            params.permits(code, request)?;
+        }
+        self.select_downlink_slot(dltime, assign, ul_slot_valid, params, choices)
+    }
+
+    pub fn physical_feedback(&mut self, attempt: AttemptId, now: TdmaTime, disposition: Disposition) -> Result<(), FeedbackError> {
+        if !now.is_valid() {
+            return Err(FeedbackError::InvalidTime);
+        }
+        let RaState::Selected { dltime } = self.state else {
+            return Err(FeedbackError::StaleAttempt);
+        };
+        if attempt
+            != (AttemptId {
+                epoch: self.epoch,
+                sequence: self.sequence,
+            })
+        {
+            return Err(FeedbackError::StaleAttempt);
+        }
+        if now.diff(dltime) < 0 {
+            return Err(FeedbackError::InvalidTime);
+        }
+        if disposition.may_have_emitted() && now.diff(dltime.add_timeslots(2)) < 0 {
+            return Err(FeedbackError::InvalidTime);
+        }
+        match disposition {
+            Disposition::Deferred => {}
+            Disposition::Refused => self.state = RaState::AwaitFrameMarker,
+            Disposition::Complete | Disposition::PartialUnknown | Disposition::RestoreFailed => {
+                self.tx_count += 1;
+                self.state = RaState::AwaitResponse {
+                    wt_seen: 0,
+                    last_frame: frame_index(now),
+                };
+            }
+        }
+        Ok(())
     }
 
     /// Drive the state machine with one received downlink slot
@@ -691,7 +914,7 @@ impl MsRandomAccess {
         rng: &mut RaChoices,
     ) -> Option<RaAction> {
         match self.state {
-            RaState::Idle => None,
+            RaState::Idle | RaState::Selected { .. } => None,
 
             RaState::AwaitResponse { wt_seen, last_frame } => {
                 // cl. 23.5.1.4.8: wait WT downlink opportunities for a response,
@@ -809,6 +1032,9 @@ impl MsRandomAccess {
     /// acknowledging a successful random access (cl. 21.4.3.1). Returns
     /// `Some(Succeeded)` when the attempt is completed.
     pub fn on_mac_resource(&mut self, addr_matches: bool, random_access_success: bool) -> Option<RaAction> {
+        if matches!(self.state, RaState::Selected { .. }) && self.tx_count == 0 {
+            return None;
+        }
         if self.is_active() && addr_matches && random_access_success {
             self.state = RaState::Idle;
             Some(RaAction::Succeeded)
@@ -817,11 +1043,26 @@ impl MsRandomAccess {
         }
     }
 
+    /// Physical API response path: selection/defer alone cannot be acknowledged
+    /// as an emitted access. The legacy response API retains older behavior.
+    pub fn on_physical_resource(&mut self, addr_matches: bool, random_access_success: bool) -> Option<RaAction> {
+        if self.tx_count == 0 {
+            return None;
+        }
+        self.on_mac_resource(addr_matches, random_access_success)
+    }
+
     /// Abandon any in-progress attempt without a response (cl. 23.5.1.4.9, e.g.
     /// on TMA-CANCEL). Resets to idle.
     pub fn cancel(&mut self) {
         self.state = RaState::Idle;
         self.tx_count = 0;
+        self.epoch = if self.epoch == 0 {
+            0
+        } else {
+            self.epoch.checked_add(1).unwrap_or(0)
+        };
+        self.sequence = 0;
     }
 }
 
@@ -831,3 +1072,35 @@ const _: () = {
     assert!(core::mem::size_of::<RaAction>() <= 32);
     assert!(core::mem::size_of::<AccessStatus>() <= 8);
 };
+
+#[cfg(test)]
+mod generation_tests {
+    use super::*;
+
+    #[test]
+    fn exhausted_epoch_never_revives_after_repeated_cancellation() {
+        let mut core = MsRandomAccess::new();
+        core.epoch = u32::MAX;
+        core.cancel();
+        core.cancel();
+        assert_eq!(core.epoch, 0);
+        let params = RandomAccessParams {
+            imm: 15,
+            wt: 1,
+            nu: 1,
+            fl_factor: false,
+            ts_ptr: 0,
+            min_pdu_prio: 0,
+            subscriber_class: None,
+            gssi: None,
+        };
+        assert_eq!(
+            core.initiate(TdmaTime::default(), AccessCode::A, &params, 0, false),
+            Err(RaFailure::GenerationExhausted)
+        );
+        assert_eq!(
+            core.physical_feedback(AttemptId { epoch: 1, sequence: 1 }, TdmaTime::default(), Disposition::Complete),
+            Err(FeedbackError::StaleAttempt)
+        );
+    }
+}

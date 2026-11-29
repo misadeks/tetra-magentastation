@@ -139,6 +139,10 @@ impl StackConfig {
             if ms.subscriber_class < 1 || ms.subscriber_class > 16 {
                 return Err("ms.subscriber_class must be in range 1-16");
             }
+            ms.registration.to_core().map_err(|error| match error {
+                tetra_ms_core::mm::Error::UnsupportedRegistrationConfig => "unsupported ms.registration capability or energy mode",
+                _ => "invalid ms.registration wire value or reserved bit",
+            })?;
             tetra_ms_core::mm::Config {
                 issi: ms.issi,
                 mcc: self.net.mcc,

@@ -1,4 +1,8 @@
 //! Versioned MAC/ALOHA boundary. Reassembly deliberately remains a separate ABI.
+//! C v1 preserves its eager selection contract and fixed layouts. Its action
+//! records have no physical attempt/epoch handoff; receipt tokens are not
+//! emission evidence. Native Rust `mac::ownership::Handoff` supplies immutable
+//! bounded retention and physical feedback; C v1 does not expose that contract.
 use crate::{
     ABI_MISMATCH, ARGUMENT, CAPACITY, EMPTY, INVALID_IDENTITY, INVALID_TIME, QUEUE_FULL, TRUNCATED, UNINITIALIZED, UNSUPPORTED, address,
     address_kind, boundary, disjoint_region, valid_ptr,
@@ -386,7 +390,7 @@ const _: () = {
     assert!(core::mem::offset_of!(Status, pending_pdu) == 2420);
 };
 
-fn bit_error(error: BitError) -> i32 {
+pub(crate) fn bit_error(error: BitError) -> i32 {
     match error {
         BitError::Truncated => TRUNCATED,
         BitError::Capacity => CAPACITY,
@@ -404,10 +408,12 @@ fn ra_error(error: RaFailure) -> i32 {
         RaFailure::NoValidAccessCode => 4,
         RaFailure::AccessCodeNotPermitted => 5,
         RaFailure::MaxTransmissions => 6,
+        RaFailure::GenerationExhausted => 7,
+        RaFailure::ReceiveOnly => 8,
     }
 }
 
-fn decode_error(error: downlink::DecodeError) -> i32 {
+pub(crate) fn decode_error(error: downlink::DecodeError) -> i32 {
     match error {
         downlink::DecodeError::Bits(error) => bit_error(error),
         downlink::DecodeError::Unsupported(kind) => -240 - kind as i32,
@@ -721,8 +727,31 @@ pub unsafe extern "C" fn tetra_ms_mac_reset(storage: *mut c_void, input: *const 
         let config = unsafe { &*input };
         validate_config(config)?;
         let state = unsafe { state_ptr(storage)? };
+        // SAFETY: The caller owns initialized exclusive state.
+        let (core_mode, ra_mode) = unsafe { ((*state).core.admission_mode(), (*state).ra.admission_mode()) };
         unsafe { initialize(state, config) };
+        // SAFETY: Reset leaves both components idle with no queued actions.
+        unsafe {
+            (*state).core.set_admission_mode(core_mode).map_err(|_| crate::RECEIPT_BUSY)?;
+            (*state).ra.set_admission_mode(ra_mode).map_err(|_| crate::RECEIPT_BUSY)?;
+        }
         Ok(())
+    })
+}
+
+/// # Safety
+/// Storage must be initialized, live, aligned and exclusively accessed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tetra_ms_mac_set_admission(storage: *mut c_void, mode: u32) -> i32 {
+    boundary(|| {
+        let mode = crate::admission(mode)?;
+        // SAFETY: The caller owns initialized exclusive state.
+        let state = unsafe { &mut *state_ptr(storage)? };
+        if state.ra.is_active() || state.len != 0 {
+            return Err(crate::RECEIPT_BUSY);
+        }
+        state.core.set_admission_mode(mode).map_err(|_| crate::RECEIPT_BUSY)?;
+        state.ra.set_admission_mode(mode).map_err(|_| crate::RECEIPT_BUSY)
     })
 }
 
@@ -815,6 +844,7 @@ fn grant_error(error: mac::GrantError) -> i32 {
         mac::GrantError::Delay => -221,
         mac::GrantError::Capacity => -222,
         mac::GrantError::MissedSlot => -223,
+        mac::GrantError::ReceiveOnly => crate::RECEIVE_ONLY,
         mac::GrantError::Bits(error) => bit_error(error),
     }
 }
@@ -905,6 +935,7 @@ impl State {
                     out.pdu_bits = copy_bits(&mut out.pdu, bits.view());
                 }
             }
+            Some(RaAction::Selected { .. }) => unreachable!("ABI v1 uses the legacy eager RA poll"),
             Some(RaAction::Succeeded) => {
                 self.action(RA_SUCCEEDED);
             }
@@ -1355,6 +1386,9 @@ impl State {
     // Keep unrelated event temporaries out of the common C entry's stack frame.
     #[inline(never)]
     fn handle(&mut self, event: &Event, bits: BitView<'_>) -> Result<(), i32> {
+        if self.core.admission_mode() == tetra_ms_core::admission::AdmissionMode::ReceiveOnly && matches!(event.kind, SUBMIT | AUDIO) {
+            return Err(crate::RECEIVE_ONLY);
+        }
         match event.kind {
             SUBMIT => self.submit(event, bits)?,
             TICK => {
@@ -1404,7 +1438,8 @@ impl State {
             }
             UPLANE => self
                 .core
-                .configure_uplane(event.flags & E_SWITCH != 0, event.flags & E_TX_GRANT != 0),
+                .try_configure_uplane(event.flags & E_SWITCH != 0, event.flags & E_TX_GRANT != 0)
+                .map_err(grant_error)?,
             AUDIO => {
                 self.reserve(1)?;
                 if self.core.queue_audio(bits).map_err(bit_error)? {
@@ -1664,6 +1699,7 @@ pub unsafe extern "C" fn tetra_ms_mac_get_status(storage: *const c_void, output:
             ra::AccessPhase::AwaitFrameMarker => 2,
             ra::AccessPhase::Counting => 3,
             ra::AccessPhase::AwaitResponse => 4,
+            ra::AccessPhase::Selected => 5,
         };
         if let Some(code) = ra.code {
             out.flags |= S_RA_ACTIVE;

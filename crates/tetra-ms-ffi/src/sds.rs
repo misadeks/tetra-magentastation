@@ -87,6 +87,7 @@ fn code(error: SdsError) -> i32 {
         SdsError::Bits(BitError::InvalidValue) | SdsError::InvalidValue => INVALID_VALUE,
         SdsError::UnsupportedPdu => UNSUPPORTED,
         SdsError::OutputFull => QUEUE_FULL,
+        SdsError::ReceiveOnly => crate::RECEIVE_ONLY,
     }
 }
 fn validate_config(input: &Config) -> Result<(), i32> {
@@ -179,8 +180,12 @@ pub unsafe extern "C" fn tetra_sds_reset(storage: *mut c_void, input: *const Con
         validate_config(unsafe { &*input })?;
         // SAFETY: only initialized header inspected before accessing the core.
         let state = unsafe { state_ptr(storage)? };
+        // SAFETY: State is initialized and exclusive.
+        let mode = unsafe { (*state).core.admission_mode() };
         // SAFETY: state has no Drop; initialize all fields in place.
         unsafe { initialize(state) };
+        // SAFETY: Reinitialization leaves no outstanding work.
+        unsafe { (*state).core.set_admission_mode(mode) }.map_err(|_| crate::RECEIPT_BUSY)?;
         Ok(())
     })
 }
@@ -271,14 +276,30 @@ fn payload(out: &mut Action, bits: &PackedBits) {
     out.pdu_bits = bits.len();
     out.pdu[..bits.as_bytes().len()].copy_from_slice(bits.as_bytes());
 }
+/// # Safety
+/// Storage must be live, initialized, aligned and exclusively accessed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tetra_sds_set_admission(storage: *mut c_void, mode: u32) -> i32 {
+    boundary(|| {
+        let mode = crate::admission(mode)?;
+        // SAFETY: The caller owns initialized exclusive storage.
+        unsafe { (*state_ptr(storage)?).core.set_admission_mode(mode) }.map_err(|_| crate::RECEIPT_BUSY)
+    })
+}
+
 fn action(out: &mut Action, next: SdsAction) {
     match next {
+        SdsAction::ReportSuppressed { source } => {
+            out.kind = 7;
+            out.ssi = source;
+        }
         SdsAction::Uplink { destination, sdu } => {
             out.kind = 1;
             out.ssi = destination.ssi;
             out.ssi_type = destination.ssi_type as u32;
             payload(out, &sdu);
         }
+
         SdsAction::Unitdata { source, group, data } => {
             out.kind = 2;
             out.ssi = source;

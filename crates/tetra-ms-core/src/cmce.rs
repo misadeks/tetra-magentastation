@@ -85,6 +85,7 @@ pub enum CmceError {
     Bits(BitError),
     Unsupported,
     OutputFull,
+    ReceiveOnly,
 }
 impl From<BitError> for CmceError {
     fn from(value: BitError) -> Self {

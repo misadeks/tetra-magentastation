@@ -4,6 +4,32 @@ fn core() -> LlcCore {
     LlcCore::new(LlcConfig { own_issi: 1 }).unwrap()
 }
 
+#[test]
+fn receive_only_delivers_acknowledged_data_without_automatic_ack_and_survives_reset() {
+    use tetra_ms_core::admission::{AdmissionError, AdmissionMode};
+    let mut core = core();
+    core.set_admission_mode(AdmissionMode::ReceiveOnly).unwrap();
+    assert_eq!(send(&mut core, 1, 1, Service::Acknowledged), Err(LlcError::ReceiveOnly));
+    core.handle(
+        TdmaTime::default(),
+        &LlcEvent::Receive {
+            tag: 9,
+            address: TetraAddress::issi(1),
+            pdu: bits("0001000010").view(),
+        },
+    )
+    .unwrap();
+    assert!(matches!(core.poll_action(), Some(LlcAction::Deliver { tag: 9, .. })));
+    tick(&mut core, TdmaTime::default());
+    assert_eq!(core.status().scheduled_acks, 0);
+    assert!(core.poll_action().is_none());
+    core.reset(LlcConfig { own_issi: 1 }).unwrap();
+    assert_eq!(core.admission_mode(), AdmissionMode::ReceiveOnly);
+    core.set_admission_mode(AdmissionMode::Active).unwrap();
+    send(&mut core, 1, 1, Service::Acknowledged).unwrap();
+    assert_eq!(core.set_admission_mode(AdmissionMode::ReceiveOnly), Err(AdmissionError::Busy));
+}
+
 fn bits(text: &str) -> PackedBits {
     let mut result = PackedBits::new();
     for byte in text.bytes() {

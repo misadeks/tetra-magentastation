@@ -38,6 +38,10 @@ pub(super) fn dispatch(
 pub(super) fn drain(core: &mut SdsCore, telemetry: Option<&TelemetrySink>, queue: &mut MessageQueue) {
     while let Some(action) = core.pop_action() {
         let indication = match action {
+            SdsAction::ReportSuppressed { source } => {
+                tracing::info!(source, "SDS receive-only admission suppressed automatic report");
+                continue;
+            }
             SdsAction::Uplink { destination, sdu } => {
                 let mut buffer = BitBuffer::new_autoexpand(usize::from(sdu.len()));
                 for bit in 0..sdu.len() {

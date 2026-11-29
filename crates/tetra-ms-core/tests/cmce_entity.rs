@@ -9,6 +9,34 @@ fn route(ssi: u32) -> CallRoute {
         link_id: 0,
     }
 }
+
+#[test]
+fn receive_only_retains_call_display_without_floor_speech_or_connect_ack() {
+    use tetra_ms_core::admission::AdmissionMode;
+    let mut core = CmceCore::new();
+    core.set_admission_mode(AdmissionMode::ReceiveOnly).unwrap();
+    core.push_event(TdmaTime::default(), CmceEvent::Identity(Some(123))).unwrap();
+    receive(&mut core, &setup(7, 0, true, 1, Some(456)), 123).unwrap();
+    assert!(drain(&mut core).iter().any(|action| matches!(action, CmceAction::Notify(_))));
+    assert_eq!(
+        core.push_event(TdmaTime::default(), CmceEvent::Demand { id: 7, priority: 2 }),
+        Err(CmceError::ReceiveOnly)
+    );
+    receive(&mut core, &floor(7, 0, Some(123)), 123).unwrap();
+    let actions = drain(&mut core);
+    assert!(!actions.iter().any(|action| matches!(
+        action,
+        CmceAction::Uplink { .. }
+            | CmceAction::Configure {
+                state: MsUPlaneState { tx_grant: true, .. },
+                ..
+            }
+    )));
+    assert_eq!(core.transmit_target(), None);
+    assert_eq!(core.transmitted(7), Err(CmceError::ReceiveOnly));
+    core.reset();
+    assert_eq!(core.admission_mode(), AdmissionMode::ReceiveOnly);
+}
 fn drain(core: &mut CmceCore) -> Vec<CmceAction> {
     let mut actions = Vec::new();
     while let Some(action) = core.pop_action() {

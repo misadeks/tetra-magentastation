@@ -1,7 +1,9 @@
 use tetra_config::magentastation::SharedConfig;
 use tetra_core::tetra_entities::TetraEntity;
 use tetra_core::{BitBuffer, BurstType, PhyBlockNum, PhyBlockType, Sap, TdmaTime, TrainingSequence};
+use tetra_ms_core::physical::FeedbackError;
 use tetra_pdus::phy::traits::rxtx_dev::{RfPath, RxBurstBits, RxTxDev, TxBurstPlacement, TxSlotBits};
+use tetra_saps::physical::{AttemptId, CompletionPolicy, Disposition, GenerationFeedback, PhysicalFeedback, TxAttempt};
 use tetra_saps::tlmb::{TlmbMonitorInd, TlmbScanDwellInd};
 use tetra_saps::tp::TpUnitdataInd;
 use tetra_saps::{SapMsg, SapMsgInner};
@@ -58,6 +60,8 @@ struct PendingTx {
     /// Uplink burst modulation bits (NUB or CUB).
     burst: Vec<u8>,
     placement: TxBurstPlacement,
+    attempt: Option<TxAttempt>,
+    presented: bool,
 }
 
 /// MS-mode physical layer.
@@ -381,6 +385,73 @@ impl<D: RxTxDev> PhyMs<D> {
             time,
             burst,
             placement: prim.placement,
+            attempt: None,
+            presented: false,
+        }
+    }
+
+    fn emit_physical_feedback(queue: &mut MessageQueue, attempt: AttemptId, disposition: Disposition) {
+        queue.push_back(SapMsg {
+            sap: Sap::TpSap,
+            src: TetraEntity::Phy,
+            dest: TetraEntity::Lmac,
+            msg: SapMsgInner::TpPhysicalFeedback(PhysicalFeedback { attempt, disposition }),
+        });
+    }
+
+    /// Adapter evidence, not a generation-frontier inference. `Complete` may
+    /// only be supplied at the transport's known full-emission completion point.
+    /// Current device methods cannot prove that point or restoration success.
+    pub fn physical_feedback(
+        &mut self,
+        queue: &mut MessageQueue,
+        attempt: AttemptId,
+        disposition: Disposition,
+    ) -> Result<(), FeedbackError> {
+        let pending = self
+            .pending_tx
+            .as_ref()
+            .filter(|pending| pending.attempt.as_ref().is_some_and(|token| token.id == attempt))
+            .ok_or(FeedbackError::StaleAttempt)?;
+        if disposition != Disposition::Deferred {
+            pending.attempt.as_ref().unwrap().revoke();
+            self.pending_tx = None;
+            if self.tx_path_active {
+                self.rxtxdev.set_rf_path(RfPath::Rx);
+                self.tx_path_active = false;
+            }
+        }
+        Self::emit_physical_feedback(queue, attempt, disposition);
+        Ok(())
+    }
+
+    fn abandon_pending(&mut self, queue: &mut MessageQueue) {
+        self.retire_pending(queue, false);
+    }
+
+    fn retire_pending(&mut self, queue: &mut MessageQueue, generated: bool) {
+        if let Some(pending) = self.pending_tx.take()
+            && let Some(attempt) = pending.attempt
+        {
+            attempt.revoke();
+            if generated && pending.presented && attempt.completion_policy() == CompletionPolicy::LegacyGeneration {
+                queue.push_back(SapMsg {
+                    sap: Sap::TpSap,
+                    src: TetraEntity::Phy,
+                    dest: TetraEntity::Lmac,
+                    msg: SapMsgInner::TpGenerationFeedback(GenerationFeedback { attempt: attempt.id }),
+                });
+            } else {
+                Self::emit_physical_feedback(
+                    queue,
+                    attempt.id,
+                    if pending.presented {
+                        Disposition::PartialUnknown
+                    } else {
+                        Disposition::Refused
+                    },
+                );
+            }
         }
     }
 }
@@ -390,7 +461,7 @@ impl<D: RxTxDev + Send + 'static> TetraEntityTrait for PhyMs<D> {
         TetraEntity::Phy
     }
 
-    fn rx_prim(&mut self, _queue: &mut MessageQueue, message: SapMsg) {
+    fn rx_prim(&mut self, queue: &mut MessageQueue, message: SapMsg) {
         tracing::trace!("rx_prim: {:?}", message);
 
         match message.sap {
@@ -398,9 +469,21 @@ impl<D: RxTxDev + Send + 'static> TetraEntityTrait for PhyMs<D> {
             // next device transaction schedules it in its granted slot. We do
             // not touch the radio here; drive_rx owns the TX timing.
             Sap::TpSap => {
-                let SapMsgInner::TpUnitdataReq(prim) = message.msg else {
-                    panic!("PhyMs TpSap expected TpUnitdataReq, got {:?}", message.msg);
+                let (prim, attempt) = match message.msg {
+                    SapMsgInner::TpUnitdataReq(prim) => (prim, None),
+                    SapMsgInner::TpPhysicalReq(physical) => (physical.request, Some(physical.attempt)),
+                    other => panic!("PhyMs TpSap expected uplink request, got {:?}", other),
                 };
+                if let Some(token) = attempt.as_ref() {
+                    if !token.is_authorized() || self.pending_tx.is_some() {
+                        token.revoke();
+                        Self::emit_physical_feedback(queue, token.id, Disposition::Refused);
+                        return;
+                    }
+                } else if self.pending_tx.as_ref().is_some_and(|pending| pending.attempt.is_some()) {
+                    // A legacy request cannot overwrite immutable owned work.
+                    return;
+                }
                 // Schedule at the exact granted uplink opportunity in the
                 // demodulator-local basis (`dltime + 2`, ETSI TS 100 392-2
                 // cl. 9.3.9 Frame alignment). `local_uplink_time` recovers that
@@ -434,11 +517,24 @@ impl<D: RxTxDev + Send + 'static> TetraEntityTrait for PhyMs<D> {
                 // first SYSINFO — well before any uplink is scheduled — so this
                 // only guards the pathological ordering, not steady state.
                 if !self.tx_frequency_set {
+                    if let Some(attempt) = attempt {
+                        attempt.revoke();
+                        Self::emit_physical_feedback(queue, attempt.id, Disposition::Refused);
+                    }
                     tracing::warn!("PhyMs: dropping uplink burst — TX carrier not yet derived from SYSINFO");
                     return;
                 }
 
-                let pending = Self::build_pending_tx(prim, granted);
+                if let Some(attempt) = attempt
+                    .as_ref()
+                    .filter(|_| self.rxtxdev.tx_air_time().is_some_and(|frontier| frontier.diff(granted) > 0))
+                {
+                    attempt.revoke();
+                    Self::emit_physical_feedback(queue, attempt.id, Disposition::Refused);
+                    return;
+                }
+                let mut pending = Self::build_pending_tx(prim, granted);
+                pending.attempt = attempt;
                 tracing::debug!(
                     scheduled = %pending.time,
                     reserved,
@@ -483,7 +579,7 @@ impl<D: RxTxDev + Send + 'static> TetraEntityTrait for PhyMs<D> {
                     SapMsgInner::TpcTxTuneReq(prim) => {
                         tracing::info!("PhyMs: retuning uplink to {} Hz (TPC-TX-TUNE)", prim.carrier_hz);
                         self.tx_frequency_set = false;
-                        self.pending_tx = None;
+                        self.abandon_pending(queue);
                         if self.tx_path_active {
                             self.rxtxdev.set_rf_path(RfPath::Rx);
                             self.tx_path_active = false;
@@ -520,6 +616,20 @@ impl<D: RxTxDev + Send + 'static> TetraEntityTrait for PhyMs<D> {
     fn drive_rx(&mut self, queue: &mut MessageQueue) -> Option<TdmaTime> {
         let mut recovered: Option<TdmaTime> = None;
         let mut has_burst = false;
+        if self
+            .pending_tx
+            .as_ref()
+            .is_some_and(|pending| pending.attempt.as_ref().is_some_and(|attempt| !attempt.is_authorized()))
+        {
+            self.abandon_pending(queue);
+            if self.tx_path_active {
+                self.rxtxdev.set_rf_path(RfPath::Rx);
+                self.tx_path_active = false;
+            }
+        }
+        if let Some(pending) = self.pending_tx.as_mut() {
+            pending.presented = true;
+        }
 
         // Only present a TX slot when there is a burst to send ("TX only when
         // needed"). The borrow of `self.pending_tx` is confined to this block so
@@ -541,7 +651,18 @@ impl<D: RxTxDev + Send + 'static> TetraEntityTrait for PhyMs<D> {
                 self.tx_path_active = true;
             }
 
-            let rx = self.rxtxdev.rxtx_timeslot(&tx_slots).expect("Got error from rxtx_timeslot");
+            let rx = match self.rxtxdev.rxtx_timeslot(&tx_slots) {
+                Ok(rx) => rx,
+                Err(error) => {
+                    tracing::warn!(?error, "PHY transport outcome unknown");
+                    self.abandon_pending(queue);
+                    if self.tx_path_active {
+                        self.rxtxdev.set_rf_path(RfPath::Rx);
+                        self.tx_path_active = false;
+                    }
+                    return None;
+                }
+            };
 
             // The MS uses a single downlink demodulator *channel*, but that
             // channel walks every timeslot of the frame (it advances one slot
@@ -603,27 +724,6 @@ impl<D: RxTxDev + Send + 'static> TetraEntityTrait for PhyMs<D> {
                     Self::emit_monitor_ind(queue, false, rssi);
                 }
             }
-
-            // Retire the pending burst once the TX generation frontier has
-            // passed its scheduled slot: by then the modulator has already
-            // swept through and produced the burst, so it is safe to drop it and
-            // hand the antenna back to RX. Using the frontier (`tx_air_time`) —
-            // the same clock the scheduling in `rx_prim` used — keeps the two
-            // consistent; comparing against the pipeline-delayed downlink time
-            // would retire the burst before it is produced.
-            if self.tx_path_active {
-                let now = self.rxtxdev.tx_air_time();
-                let sent = match (&self.pending_tx, now) {
-                    (Some(pending), Some(now)) => now.diff(pending.time) > 0,
-                    (None, _) => true,
-                    (Some(_), None) => false,
-                };
-                if sent {
-                    self.pending_tx = None;
-                    self.rxtxdev.set_rf_path(RfPath::Rx);
-                    self.tx_path_active = false;
-                }
-            }
         } else if !self.synced {
             // No slot was demodulated this cycle and we are not synchronized:
             // the currently-tuned carrier is (so far) empty. Count these
@@ -638,6 +738,18 @@ impl<D: RxTxDev + Send + 'static> TetraEntityTrait for PhyMs<D> {
             }
         }
 
+        // Generation is not physical emission. Strict requests close unknown;
+        // explicitly legacy requests use a distinct generation-only SAP event.
+        if self.tx_path_active
+            && self
+                .pending_tx
+                .as_ref()
+                .is_none_or(|pending| self.rxtxdev.tx_air_time().is_some_and(|now| now.diff(pending.time) > 0))
+        {
+            self.retire_pending(queue, true);
+            self.rxtxdev.set_rf_path(RfPath::Rx);
+            self.tx_path_active = false;
+        }
         recovered
     }
 }

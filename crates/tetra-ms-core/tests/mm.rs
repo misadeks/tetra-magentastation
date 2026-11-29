@@ -1,8 +1,348 @@
+use tetra_ms_core::admission::{AdmissionError, AdmissionMode};
 use tetra_ms_core::mm::{
-    Action, CellId, Config, DETACH_DRAIN_SLOTS, Error, Event, GroupAttachment, GroupAttachments, GroupOperation, GroupRequest, MAX_GROUPS,
-    MAX_REGISTRATION_ATTEMPTS, MmCore, RegState, T351_TIMEOUT_SLOTS, T353_TIMEOUT_SLOTS, TransferState,
+    Action, CellId, ClassOfMs, Config, DETACH_DRAIN_SLOTS, Error, Event, GroupAttachment, GroupAttachments, GroupOperation, GroupRequest,
+    InitialRegistration, MAX_GROUPS, MAX_REGISTRATION_ATTEMPTS, MmCore, RegState, RegistrationConfig, T351_TIMEOUT_SLOTS,
+    T353_TIMEOUT_SLOTS, TransferState,
 };
 use tetra_ms_types::bits::{BitView, PackedBits};
+
+#[test]
+fn receive_only_mm_rejects_registration_sources_without_state_or_wire_actions() {
+    let mut engine = core(&[]);
+    assert_eq!(engine.admission_mode(), AdmissionMode::Active);
+    engine.set_admission_mode(AdmissionMode::ReceiveOnly).unwrap();
+    let policy = RegistrationConfig {
+        initial: InitialRegistration {
+            class_of_ms: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let command = bits("0110000");
+    let accept = bits("01010110");
+    let before = engine.state().clone();
+    for event in [
+        Event::Register,
+        Event::Groups {
+            handle: 1,
+            detach_all: false,
+            report_requested: false,
+            requests: &[],
+        },
+        Event::Deregister,
+        Event::Downlink(command.view()),
+        Event::Downlink(accept.view()),
+    ] {
+        assert_eq!(engine.handle_with_registration(event, &policy), Err(Error::ReceiveOnly));
+        assert_eq!(engine.state(), &before);
+        assert_eq!(engine.action_count(), 0);
+    }
+    let cell = CellId { mcc: 2, mnc: 3, la: 4 };
+    for (required, wide, force) in [(true, true, false), (false, false, false), (false, true, true)] {
+        assert_eq!(
+            engine.handle(Event::Activate {
+                cell,
+                registration_required: required,
+                system_wide_services: wide,
+                force_register: force,
+            }),
+            Err(Error::ReceiveOnly),
+        );
+        assert_eq!(engine.state(), &before);
+    }
+    engine
+        .handle(Event::Activate {
+            cell,
+            registration_required: false,
+            system_wide_services: true,
+            force_register: false,
+        })
+        .unwrap();
+    assert_eq!(engine.state().current_cell, Some(cell));
+    assert_eq!(engine.state().reg_state, RegState::Idle);
+    assert_eq!(engine.action_count(), 0);
+    assert_eq!(
+        engine.handle(Event::Downlink(bits("011000").view())),
+        Err(tetra_ms_types::bits::BitError::Truncated.into())
+    );
+    for event in [Event::LinkBreak, Event::LinkReopen, Event::LinkBreak, Event::LinkReopen] {
+        engine.handle(event).unwrap();
+    }
+    let before = engine.state().clone();
+    assert_eq!(engine.handle(Event::Downlink(command.view())), Err(Error::ReceiveOnly));
+    assert_eq!(
+        engine.handle(Event::Activate {
+            cell,
+            registration_required: true,
+            system_wide_services: true,
+            force_register: false,
+        }),
+        Err(Error::ReceiveOnly),
+    );
+    assert_eq!(engine.state(), &before);
+    assert_eq!(engine.action_count(), 4);
+}
+
+#[test]
+fn mm_admission_changes_require_idle_drained_state_and_reset_preserves_mode() {
+    let config = Config {
+        issi: 1,
+        mcc: 2,
+        mnc: 3,
+        initial_la: 4,
+    };
+    let mut storage = core::mem::MaybeUninit::uninit();
+    let engine = MmCore::init_in_place(&mut storage, config, &[]).unwrap();
+    assert_eq!(engine.admission_mode(), AdmissionMode::Active);
+    engine.handle(Event::LinkBreak).unwrap();
+    assert_eq!(engine.set_admission_mode(AdmissionMode::ReceiveOnly), Err(AdmissionError::Busy));
+    drain(engine);
+    engine.set_admission_mode(AdmissionMode::ReceiveOnly).unwrap();
+    assert_eq!(engine.reset(Config { issi: 0, ..config }, &[]), Err(Error::InvalidIdentity));
+    assert_eq!(engine.admission_mode(), AdmissionMode::ReceiveOnly);
+    engine.reset(config, &[]).unwrap();
+    assert_eq!(engine.admission_mode(), AdmissionMode::ReceiveOnly);
+    assert_eq!(engine.handle(Event::Register), Err(Error::ReceiveOnly));
+    engine.set_admission_mode(AdmissionMode::Active).unwrap();
+    engine.handle(Event::Register).unwrap();
+    drain(engine);
+    assert_eq!(engine.set_admission_mode(AdmissionMode::ReceiveOnly), Err(AdmissionError::Busy));
+    engine.handle(Event::Downlink(bits("01010110").view())).unwrap();
+    drain(engine);
+    assert_eq!(engine.state().reg_state, RegState::Registered);
+    assert_eq!(engine.set_admission_mode(AdmissionMode::ReceiveOnly), Err(AdmissionError::Busy));
+    engine.reset(config, &[]).unwrap();
+    assert_eq!(engine.admission_mode(), AdmissionMode::Active);
+}
+
+#[test]
+fn registration_class_rejects_reserved_overflow_and_unimplemented_profiles() {
+    assert_eq!(ClassOfMs::from_raw(0x18_0060).unwrap(), ClassOfMs::DEFAULT);
+    assert_eq!(ClassOfMs::from_raw(0x08_0060).unwrap().raw(), 0x08_0060);
+    for raw in [0x100_0000, 0x18_0068, 0x08_0080, 0x18_00e0, u32::MAX] {
+        assert_eq!(ClassOfMs::from_raw(raw), Err(Error::InvalidRegistrationConfig));
+    }
+    for bit in (0..24).filter(|bit| ![3, 5, 6, 7, 14, 20].contains(bit)) {
+        assert_eq!(
+            ClassOfMs::from_raw(ClassOfMs::DEFAULT.raw() ^ (1 << bit)),
+            Err(Error::UnsupportedRegistrationConfig),
+            "bit {bit}"
+        );
+    }
+    for version in 0..=3 {
+        for voice in [false, true] {
+            for clch_needed in [false, true] {
+                let raw = 0x08_0000
+                    | (u32::from(version) << 5)
+                    | if voice { ClassOfMs::VOICE } else { 0 }
+                    | if clch_needed { ClassOfMs::CLCH_NEEDED } else { 0 };
+                assert_eq!(ClassOfMs::clear_mode(voice, clch_needed, version).unwrap().raw(), raw);
+                assert_eq!(ClassOfMs::from_raw(raw).unwrap().raw(), raw);
+            }
+        }
+    }
+    for version in [4, 5, 6, 7, 8, 255] {
+        assert_eq!(ClassOfMs::clear_mode(false, false, version), Err(Error::InvalidRegistrationConfig));
+    }
+    assert_eq!(ClassOfMs::from_raw(0x08_0000).unwrap().raw(), 0x08_0000);
+    for security in [1 << 15, 1 << 9, 1 << 8] {
+        assert_eq!(ClassOfMs::from_raw(0x08_0000 | security), Err(Error::UnsupportedRegistrationConfig));
+    }
+    for mode in 1..=255 {
+        let config = RegistrationConfig {
+            initial: InitialRegistration {
+                energy_saving_mode: Some(mode),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            config.validate(),
+            Err(if mode > 7 {
+                Error::InvalidRegistrationConfig
+            } else {
+                Error::UnsupportedRegistrationConfig
+            })
+        );
+    }
+}
+
+#[test]
+fn initial_registration_exact_wire_and_retries_preserve_legacy_minimal_demand() {
+    let mut engine = core(&[7]);
+    let policy = RegistrationConfig {
+        class_of_ms: ClassOfMs::from_raw(0x08_0060).unwrap(),
+        initial: InitialRegistration {
+            class_of_ms: true,
+            ssi: true,
+            mni: true,
+            groups: true,
+            request_to_append_la: true,
+            energy_saving_mode: Some(0),
+        },
+    };
+    engine
+        .configure(Config {
+            issi: 1,
+            mcc: 2,
+            mnc: 3,
+            initial_la: 0,
+        })
+        .unwrap();
+    engine.handle_with_registration(Event::Register, &policy).unwrap();
+    let actions = drain(&mut engine);
+    let Action::Send { sdu, .. } = &actions[0] else { panic!() };
+    assert_eq!(
+        bit_string(sdu),
+        concat!(
+            "0010",
+            "011",
+            "1",
+            "0",
+            "1",
+            "1",
+            "000010000000000001100000",
+            "1",
+            "000",
+            "0",
+            "1",
+            "000000000000000000000001",
+            "1",
+            "000000001000000000000011",
+            "1",
+            "0011",
+            "00000111000",
+            "011",
+            "1",
+            "1000",
+            "00000100100",
+            "000001",
+            "0",
+            "100",
+            "00",
+            "000000000000000000000111",
+            "0",
+            "0"
+        )
+    );
+    assert_eq!(sdu.len(), 163);
+    engine
+        .handle_with_registration(
+            Event::Tick {
+                elapsed_slots: T351_TIMEOUT_SLOTS + 1,
+                detach_transfer: TransferState::Pending,
+            },
+            &policy,
+        )
+        .unwrap();
+    let retry = drain(&mut engine);
+    let Action::Send { sdu, .. } = &retry[0] else { panic!() };
+    assert_eq!(bit_string(sdu), "0010011000");
+    let mut legacy = core(&[7]);
+    legacy.handle(Event::Register).unwrap();
+    let Action::Send { sdu, .. } = legacy.poll_action().unwrap() else {
+        panic!()
+    };
+    assert_eq!(bit_string(&sdu), "0010011000");
+    let class_only = RegistrationConfig {
+        class_of_ms: policy.class_of_ms,
+        initial: InitialRegistration {
+            class_of_ms: true,
+            ..Default::default()
+        },
+    };
+    assert_eq!(
+        class_only
+            .encode_initial(
+                tetra_ms_core::mm::LocationUpdateType::ItsiAttach,
+                Config {
+                    issi: 1,
+                    mcc: 2,
+                    mnc: 3,
+                    initial_la: 0
+                },
+                &[],
+            )
+            .unwrap()
+            .as_bytes(),
+        &[0x26, 0x61, 0x00, 0x0c, 0x00],
+    );
+    let registration_only = RegistrationConfig {
+        class_of_ms: ClassOfMs::clear_mode(false, false, 0).unwrap(),
+        ..class_only
+    };
+    assert_eq!(
+        registration_only
+            .encode_initial(
+                tetra_ms_core::mm::LocationUpdateType::ItsiAttach,
+                Config {
+                    issi: 1,
+                    mcc: 2,
+                    mnc: 3,
+                    initial_la: 0
+                },
+                &[],
+            )
+            .unwrap()
+            .as_bytes(),
+        &[0x26, 0x61, 0x00, 0x00, 0x00],
+    );
+}
+
+#[test]
+fn initial_registration_bounds_and_invalid_policy_are_atomic() {
+    let policy = RegistrationConfig {
+        initial: InitialRegistration {
+            groups: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let identity = Config {
+        issi: 1,
+        mcc: 0,
+        mnc: 0,
+        initial_la: 0,
+    };
+    let groups: Vec<u32> = (1..=63).collect();
+    let full = policy
+        .encode_initial(tetra_ms_core::mm::LocationUpdateType::ItsiAttach, identity, &groups)
+        .unwrap();
+    assert_eq!(full.len(), 1948);
+    assert_eq!(
+        policy.encode_initial(tetra_ms_core::mm::LocationUpdateType::ItsiAttach, identity, &[0; 64]),
+        Err(Error::GroupCapacity)
+    );
+    assert_eq!(
+        policy.encode_initial(tetra_ms_core::mm::LocationUpdateType::ItsiAttach, identity, &[0x100_0000]),
+        Err(Error::InvalidIdentity)
+    );
+    let mut engine = core(&[]);
+    let before = engine.state().clone();
+    let invalid = RegistrationConfig {
+        initial: InitialRegistration {
+            energy_saving_mode: Some(1),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert_eq!(
+        engine.handle_with_registration(Event::Register, &invalid),
+        Err(Error::UnsupportedRegistrationConfig)
+    );
+    assert_eq!(engine.state(), &before);
+    assert_eq!(engine.action_count(), 0);
+    for event in [Event::LinkBreak, Event::LinkReopen, Event::LinkBreak, Event::LinkReopen] {
+        engine.handle(event).unwrap();
+    }
+    let before = engine.state().clone();
+    assert_eq!(
+        engine.handle_with_registration(Event::Register, &policy),
+        Err(Error::ActionCapacity)
+    );
+    assert_eq!(engine.state(), &before);
+    assert_eq!(engine.action_count(), 4);
+}
 
 #[test]
 fn zero_issi_is_rejected_by_all_configuration_entry_points() {

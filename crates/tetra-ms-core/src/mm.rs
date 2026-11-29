@@ -28,9 +28,15 @@
 //! Decoding borrows validated group elements; only the final queued actions own
 //! group arrays. Encoders write into one staged PDU before procedure state commits.
 
+mod registration;
 mod wire;
 
-use crate::queue::Queue;
+pub use registration::{ClassOfMs, InitialRegistration, RegistrationConfig};
+
+use crate::{
+    admission::{AdmissionError, AdmissionMode},
+    queue::Queue,
+};
 use tetra_ms_types::bits::{BitError, BitView, PackedBits};
 
 pub const T351_TIMEOUT_SLOTS: u32 = 706;
@@ -49,6 +55,9 @@ pub enum Error {
     GroupCapacity,
     ActionCapacity,
     InvalidIdentity,
+    InvalidRegistrationConfig,
+    UnsupportedRegistrationConfig,
+    ReceiveOnly,
     InvalidPdu,
     UnsupportedPdu(u8),
     NotRegistered,
@@ -437,6 +446,7 @@ pub enum Action {
 
 pub struct MmCore {
     config: Config,
+    admission: AdmissionMode,
     state: MmState,
     actions: Queue<Action, ACTION_CAPACITY>,
 }
@@ -468,6 +478,7 @@ impl MmCore {
     pub fn new(config: Config, groups: &[u32]) -> Result<Self, Error> {
         Ok(Self {
             config,
+            admission: AdmissionMode::Active,
             state: Self::initial_state(config, groups)?,
             actions: Queue::new(),
         })
@@ -487,6 +498,7 @@ impl MmCore {
         // state. The compile-time no-Drop assertion permits resetting this way.
         unsafe {
             core::ptr::addr_of_mut!((*out).config).write(config);
+            core::ptr::addr_of_mut!((*out).admission).write(AdmissionMode::Active);
             core::ptr::addr_of_mut!((*out).state.reg_state).write(RegState::Idle);
             core::ptr::addr_of_mut!((*out).state.t351_countdown).write(0);
             core::ptr::addr_of_mut!((*out).state.attempts).write(0);
@@ -510,11 +522,27 @@ impl MmCore {
     /// Cancel pending procedures/actions and reset in place. Invalid input is atomic.
     /// The caller must discard external detach receipts associated with the old state.
     pub fn reset(&mut self, config: Config, groups: &[u32]) -> Result<(), Error> {
+        let admission = self.admission;
         let storage = core::ptr::from_mut(self).cast::<core::mem::MaybeUninit<Self>>();
         // SAFETY: Self is aligned/exclusive and has no Drop resources (asserted
         // above). Invalid input leaves it untouched; success initializes every
         // field before exposing Self again.
-        Self::init_in_place(unsafe { &mut *storage }, config, groups).map(|_| ())
+        Self::init_in_place(unsafe { &mut *storage }, config, groups).map(|core| {
+            core.admission = admission;
+        })
+    }
+
+    pub fn admission_mode(&self) -> AdmissionMode {
+        self.admission
+    }
+
+    /// Drain actions and explicitly reset live procedures before changing mode.
+    pub fn set_admission_mode(&mut self, mode: AdmissionMode) -> Result<(), AdmissionError> {
+        if self.state.reg_state != RegState::Idle || self.state.pending_group_op.is_some() || self.actions.len() != 0 {
+            return Err(AdmissionError::Busy);
+        }
+        self.admission = mode;
+        Ok(())
     }
 
     pub fn state(&self) -> &MmState {
@@ -560,6 +588,32 @@ impl MmCore {
     /// On error neither protocol state nor previously queued actions change.
     #[inline(never)]
     pub fn handle(&mut self, event: Event<'_>) -> Result<(), Error> {
+        self.handle_with_registration(event, &RegistrationConfig::DEFAULT)
+    }
+
+    /// As [`Self::handle`], with borrowed encoding options. Invalid options do
+    /// not change protocol state or queued actions. No policy is retained.
+    #[inline(never)]
+    pub fn handle_with_registration(&mut self, event: Event<'_>, registration: &RegistrationConfig) -> Result<(), Error> {
+        if self.admission == AdmissionMode::ReceiveOnly {
+            match event {
+                Event::Register | Event::Groups { .. } | Event::Deregister => return Err(Error::ReceiveOnly),
+                Event::Activate {
+                    registration_required,
+                    system_wide_services,
+                    force_register,
+                    ..
+                } if registration_required || !system_wide_services || force_register => return Err(Error::ReceiveOnly),
+                Event::Downlink(bits) if matches!(bits.read(0, 4)?, 5 | 6) => {
+                    // Validate before rejecting: malformed passive input must
+                    // not look like a successfully classified MM procedure.
+                    wire::decode(bits)?;
+                    return Err(Error::ReceiveOnly);
+                }
+                _ => {}
+            }
+        }
+        registration.validate()?;
         // Reserve before parsing to avoid a whole-engine transactional stack copy.
         // Time batches preflight their exact action count separately.
         if !matches!(event, Event::Tick { .. }) && self.actions.free() < 5 {
@@ -571,9 +625,9 @@ impl MmCore {
                 registration_required,
                 system_wide_services,
                 force_register,
-            } => self.activate(cell, registration_required, system_wide_services, force_register),
-            Event::Register => self.register(),
-            Event::Downlink(bits) => self.receive(bits),
+            } => self.activate(cell, registration_required, system_wide_services, force_register, registration),
+            Event::Register => self.register(registration),
+            Event::Downlink(bits) => self.receive(bits, registration),
             Event::LinkBreak => self.link_change(true),
             Event::LinkReopen => self.link_change(false),
             Event::Groups {
@@ -593,7 +647,7 @@ impl MmCore {
     // Keep procedure-specific PDU/action temporaries out of the dispatcher's
     // frame. These boundaries are intentional, including in firmware LTO builds.
     #[inline(never)]
-    fn register(&mut self) -> Result<(), Error> {
+    fn register(&mut self, registration: &RegistrationConfig) -> Result<(), Error> {
         if self.state.left_system {
             return Err(Error::LeftSystem);
         }
@@ -604,7 +658,13 @@ impl MmCore {
             RegState::Detaching => return Err(Error::Detaching),
         }
         let mut bits = PackedBits::new();
-        wire::location_update(&mut bits, LocationUpdateType::ItsiAttach, None, &[], false)?;
+        wire::initial_location_update(
+            &mut bits,
+            LocationUpdateType::ItsiAttach,
+            self.config,
+            self.state.attached_gssis.as_slice(),
+            registration,
+        )?;
         self.state.attempts = 0;
         self.send_registration(&bits, LocationUpdateType::ItsiAttach, 6);
         Ok(())
@@ -640,7 +700,7 @@ impl MmCore {
     }
 
     #[inline(never)]
-    fn activate(&mut self, cell: CellId, required: bool, wide: bool, force: bool) -> Result<(), Error> {
+    fn activate(&mut self, cell: CellId, required: bool, wide: bool, force: bool, registration: &RegistrationConfig) -> Result<(), Error> {
         cell.validate()?;
         let s = &self.state;
         if s.left_system || matches!(s.reg_state, RegState::Detaching | RegState::Registering) {
@@ -671,7 +731,10 @@ impl MmCore {
         };
         let mut bits = PackedBits::new();
         if let Some(lu) = lu {
-            wire::location_update(&mut bits, lu, None, &[], false)?;
+            if self.admission == AdmissionMode::ReceiveOnly {
+                return Err(Error::ReceiveOnly);
+            }
+            wire::initial_location_update(&mut bits, lu, self.config, self.state.attached_gssis.as_slice(), registration)?;
         }
         self.state.current_cell = Some(cell);
         self.state.serving_la = cell.la;
@@ -725,14 +788,14 @@ impl MmCore {
     }
 
     #[inline(never)]
-    fn receive(&mut self, bits: BitView<'_>) -> Result<(), Error> {
+    fn receive(&mut self, bits: BitView<'_>, registration: &RegistrationConfig) -> Result<(), Error> {
         let pdu = wire::decode(bits)?;
-        self.downlink(&pdu)
+        self.downlink(&pdu, registration)
     }
 
-    fn downlink(&mut self, pdu: &wire::Downlink<'_>) -> Result<(), Error> {
+    fn downlink(&mut self, pdu: &wire::Downlink<'_>, registration: &RegistrationConfig) -> Result<(), Error> {
         match pdu {
-            wire::Downlink::Command { report, mni } => self.downlink_command(*report, *mni),
+            wire::Downlink::Command { report, mni } => self.downlink_command(*report, *mni, registration),
             wire::Downlink::Accept { temporary, groups } => self.downlink_accept(*temporary, groups.as_ref()),
             wire::Downlink::Reject { cause } => self.downlink_reject(*cause),
             wire::Downlink::GroupAck { groups } => self.downlink_group_ack(groups),
@@ -740,7 +803,7 @@ impl MmCore {
     }
 
     #[inline(never)]
-    fn downlink_command(&mut self, report: bool, mni: Option<u32>) -> Result<(), Error> {
+    fn downlink_command(&mut self, report: bool, mni: Option<u32>, registration: &RegistrationConfig) -> Result<(), Error> {
         if mni.is_some_and(|mni| mni != (u32::from(self.config.mcc) << 14 | u32::from(self.config.mnc)))
             || self.state.left_system
             || self.state.reg_state == RegState::Detaching
@@ -749,12 +812,13 @@ impl MmCore {
             return Ok(());
         }
         let mut sdu = PackedBits::new();
-        wire::location_update(
+        wire::command_location_update(
             &mut sdu,
             LocationUpdateType::DemandLocationUpdating,
-            Some(self.config),
+            self.config,
             self.state.attached_gssis.as_slice(),
             report,
+            registration.class_of_ms,
         )?;
         self.state.attempts = 0;
         self.state.pending_cell = self.state.current_cell;

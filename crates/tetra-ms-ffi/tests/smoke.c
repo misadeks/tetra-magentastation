@@ -1,4 +1,5 @@
 #include "tetra_ms.h"
+#include "tetra_admission.h"
 
 #define CHECK(expression) do { if (!(expression)) return __LINE__; } while (0)
 
@@ -48,6 +49,19 @@ int32_t tetra_ms_c_smoke(void) {
     CHECK(tetra_ms_reset(&storage, &config) == TETRA_MS_OK);
     CHECK(tetra_ms_get_status(&storage, &status) == TETRA_MS_OK);
     CHECK(status.pending == 0 && status.links == 0);
+    CHECK(tetra_ms_set_admission(&storage, 99u) == TETRA_MS_ARGUMENT);
+    CHECK(tetra_ms_set_admission(&storage, TETRA_MS_ADMISSION_RECEIVE_ONLY) == TETRA_MS_OK);
+    CHECK(tetra_ms_reset(&storage, &config) == TETRA_MS_OK);
+    event.kind = TETRA_MS_SEND;
+    CHECK(tetra_ms_push_event(&storage, &event) == TETRA_MS_RECEIVE_ONLY);
+    event.kind = TETRA_MS_RECEIVE; event.pdu_bits = 10u;
+    event.pdu[0] = 0x10u; event.pdu[1] = 0x80u;
+    CHECK(tetra_ms_push_event(&storage, &event) == TETRA_MS_OK);
+    CHECK(tetra_ms_poll_action(&storage, &action) == TETRA_MS_OK);
+    CHECK(action.kind == TETRA_MS_DELIVER);
+    event.kind = TETRA_MS_TICK;
+    CHECK(tetra_ms_push_event(&storage, &event) == TETRA_MS_OK);
+    CHECK(tetra_ms_poll_action(&storage, &action) == TETRA_MS_EMPTY);
     return 0;
 }
 

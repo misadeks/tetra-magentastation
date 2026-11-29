@@ -69,6 +69,9 @@ impl CcMsSubentity {
     pub(super) fn drain_actions(&mut self, queue: &mut MessageQueue) {
         while let Some(action) = self.core.pop_action() {
             match action {
+                CmceAction::UplinkSuppressed { route } => {
+                    tracing::info!(?route, "CMCE receive-only admission suppressed uplink");
+                }
                 CmceAction::Uplink {
                     sdu,
                     route,

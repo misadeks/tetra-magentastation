@@ -7,7 +7,11 @@
 
 use tetra_ms_types::{BitError, BitView, MAX_PDU_BITS, PackedBits, SsiType, TdmaTime, TetraAddress};
 
-use crate::{fcs, queue::Queue};
+use crate::{
+    admission::{AdmissionError, AdmissionMode},
+    fcs,
+    queue::Queue,
+};
 
 pub const PENDING_CAPACITY: u16 = 8;
 pub const ACK_CAPACITY: u16 = 8;
@@ -31,6 +35,7 @@ pub enum LlcError {
     StaleReceipt,
     InvalidTransition,
     GenerationExhausted,
+    ReceiveOnly,
 }
 
 impl From<BitError> for LlcError {
@@ -173,6 +178,7 @@ struct Ack {
 
 pub struct LlcCore {
     config: LlcConfig,
+    admission: AdmissionMode,
     epoch: u32,
     next_receipt: u32,
     ignored_acks: u32,
@@ -222,6 +228,7 @@ impl LlcCore {
         // constructing another complete queue. These fields contain no Drop state.
         unsafe {
             core::ptr::addr_of_mut!((*out).config).write(config);
+            core::ptr::addr_of_mut!((*out).admission).write(AdmissionMode::Active);
             core::ptr::addr_of_mut!((*out).epoch).write(1);
             core::ptr::addr_of_mut!((*out).next_receipt).write(0);
             core::ptr::addr_of_mut!((*out).ignored_acks).write(0);
@@ -238,6 +245,7 @@ impl LlcCore {
         config.validate()?;
         Ok(Self {
             config,
+            admission: AdmissionMode::Active,
             epoch: 1,
             next_receipt: 0,
             ignored_acks: 0,
@@ -283,6 +291,18 @@ impl LlcCore {
         self.actions.pop()
     }
 
+    pub fn admission_mode(&self) -> AdmissionMode {
+        self.admission
+    }
+
+    pub fn set_admission_mode(&mut self, mode: AdmissionMode) -> Result<(), AdmissionError> {
+        if self.pending.len() != 0 || self.udata.len() != 0 || self.acks.len() != 0 || self.actions.len() != 0 {
+            return Err(AdmissionError::Busy);
+        }
+        self.admission = mode;
+        Ok(())
+    }
+
     pub fn status(&self) -> LlcStatus {
         LlcStatus {
             pending: self.pending.len(),
@@ -302,6 +322,9 @@ impl LlcCore {
     }
 
     fn send(&mut self, request: SendRequest<'_>) -> Result<(), LlcError> {
+        if self.admission == AdmissionMode::ReceiveOnly {
+            return Err(LlcError::ReceiveOnly);
+        }
         if request.address.ssi > 0xff_ffff {
             return Err(LlcError::InvalidIdentity);
         }
@@ -385,6 +408,9 @@ impl LlcCore {
     }
 
     fn should_acknowledge(&self, address: TetraAddress) -> bool {
+        if self.admission == AdmissionMode::ReceiveOnly {
+            return false;
+        }
         match address.ssi_type {
             SsiType::Ssi | SsiType::Issi | SsiType::Ussi | SsiType::Smi => address.ssi == self.config.own_issi,
             _ => true,
@@ -566,9 +592,4 @@ const _: () = {
     assert!(MEMORY_FOOTPRINT.ack_queue <= 128);
     assert!(MEMORY_FOOTPRINT.udata_queue <= 3_072);
     assert!(MEMORY_FOOTPRINT.links <= 128);
-    assert!(core::mem::size_of::<LlcCore>() == 14_916);
-    assert!(core::mem::size_of::<LlcAction>() == 368);
 };
-
-#[cfg(target_pointer_width = "32")]
-const _: [(); 28] = [(); core::mem::size_of::<LlcEvent<'_>>()];

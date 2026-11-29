@@ -5,8 +5,10 @@
 //!
 //! Use [`MsMac`] for fixed-width `u32` receipt tokens. Supply recovered downlink
 //! time to [`Mac::tick`], decoded SYNC/SYSINFO to their adoption methods, and
-//! LLC bits to [`Mac::submit_sdu`]. [`Mac::traffic`] and [`Mac::reserved`] return
-//! at most one burst each per caller tick. A reserved burst's time is exact;
+//! LLC bits to [`Mac::submit_sdu`]. Legacy [`Mac::traffic`] and [`Mac::reserved`]
+//! consume/select at most one burst each per caller tick, not physical emission.
+//! Use [`ownership::Handoff`] for immutable retention, bounded backpressure and
+//! exact attempt/epoch feedback. A reserved burst's time is exact;
 //! random-access retries are driven by the separate `random_access` component,
 //! with [`Mac::begin_access`] and [`Mac::acknowledge_access`] owning transfer
 //! admission/completion. Downlink wire parsing lives in [`downlink`]; the caller
@@ -22,8 +24,12 @@
 //! other broadcast types remain explicitly unsupported; encrypted resources
 //! are identified and not delivered. No cryptographic or radio work is done.
 pub mod downlink;
+pub mod ownership;
+pub mod receive;
 pub mod wire;
 
+use crate::admission::{AdmissionError, AdmissionMode};
+use crate::physical::AttemptId;
 use crate::queue::Queue;
 use crate::types::{BitError, BitStorage, BitView, FragmentBits, TdmaTime, TetraAddress};
 pub use wire::{FragEndKind, MacBlock};
@@ -233,6 +239,7 @@ pub enum GrantError {
     Delay,
     Capacity,
     MissedSlot,
+    ReceiveOnly,
     Bits(BitError),
 }
 
@@ -301,7 +308,7 @@ pub enum FragmentAction<R: Copy> {
         reason: GrantError,
         receipt: Option<R>,
     },
-    /// A plan is installed but its first slot has not been emitted. The
+    /// A plan is installed but its first slot has not been selected. The
     /// high-level `resource_event` polls it immediately; callers of the lower
     /// level `grant_fragment` must call `reserved` before advancing time.
     Reserved,
@@ -431,6 +438,11 @@ pub struct ResourceEvent<R: Copy> {
 /// let _ = Mac::<ApplicationReceipt>::default();
 /// ```
 pub struct Mac<R: Copy> {
+    physical_epoch: u32,
+    physical_sequence: u32,
+    physical_active: Option<AttemptId>,
+    physical_exhausted: bool,
+    admission: AdmissionMode,
     pub dltime: TdmaTime,
     pub last_recovered_dltime: Option<TdmaTime>,
     pub mcc: Option<u16>,
@@ -456,6 +468,11 @@ pub struct Mac<R: Copy> {
 impl<R: Copy> Default for Mac<R> {
     fn default() -> Self {
         Self {
+            physical_epoch: 0,
+            physical_sequence: 0,
+            physical_active: None,
+            physical_exhausted: false,
+            admission: AdmissionMode::Active,
             dltime: TdmaTime::default(),
             last_recovered_dltime: None,
             mcc: None,
@@ -481,6 +498,25 @@ impl<R: Copy> Default for Mac<R> {
 }
 
 impl<R: Copy> Mac<R> {
+    pub fn admission_mode(&self) -> AdmissionMode {
+        self.admission
+    }
+
+    /// Existing ownership must be drained or explicitly cancelled/reset first.
+    pub fn set_admission_mode(&mut self, mode: AdmissionMode) -> Result<(), AdmissionError> {
+        if mode != self.admission
+            && (self.uplink_in_flight(false)
+                || self.physical_active.is_some()
+                || !self.uplink_queue.is_empty()
+                || !self.pending_stolen_signalling.is_empty()
+                || !self.uplink_audio.is_empty())
+        {
+            return Err(AdmissionError::Busy);
+        }
+        self.admission = mode;
+        Ok(())
+    }
+
     /// The next candidate without promoting or mutating FIFO state. Used when
     /// querying entropy before committing a random-access input.
     pub fn access_candidate(&self, random_access_active: bool) -> Option<&PendingUplink<R>> {
@@ -582,6 +618,26 @@ impl<R: Copy> Mac<R> {
         random_access: &mut crate::random_access::MsRandomAccess,
         params: Option<&crate::random_access::RandomAccessParams>,
     ) -> Result<bool, AccessStartError<R>> {
+        self.begin_access_for(random_access, params, crate::random_access::AccessCode::A, None)
+    }
+
+    /// Caller-supplied access code and subscription class bitmap; attached
+    /// group restrictions always use the MAC's current configured group set.
+    pub fn begin_access_for(
+        &mut self,
+        random_access: &mut crate::random_access::MsRandomAccess,
+        params: Option<&crate::random_access::RandomAccessParams>,
+        code: crate::random_access::AccessCode,
+        subscriber_classes: Option<u16>,
+    ) -> Result<bool, AccessStartError<R>> {
+        if self.admission == AdmissionMode::ReceiveOnly {
+            let (first_receipt, fragment_receipt) = self.abandon_access();
+            return Err(AccessStartError {
+                reason: crate::random_access::RaFailure::ReceiveOnly,
+                first_receipt,
+                fragment_receipt,
+            });
+        }
         self.promote(random_access.is_active());
         let Some(params) = params else { return Ok(false) };
         if random_access.is_active() {
@@ -590,11 +646,21 @@ impl<R: Copy> Mac<R> {
         let Some(pending) = self.pending_uplink.as_ref() else {
             return Ok(false);
         };
-        match random_access.initiate(
+        match random_access.initiate_request(
             self.dltime,
-            crate::random_access::AccessCode::A,
+            code,
             params,
-            pending.pdu_priority.unwrap_or(params.min_pdu_prio),
+            crate::random_access::AccessRequest {
+                // The legacy MAC emergency flag requests class-7 access. Keep
+                // invalid explicit priorities invalid; do not bypass validation.
+                priority: if pending.is_emergency && pending.pdu_priority.is_none_or(|priority| priority <= 7) {
+                    7
+                } else {
+                    pending.pdu_priority.unwrap_or(params.min_pdu_prio)
+                },
+                subscriber_classes,
+                groups: self.valid_group_ssis.as_slice(),
+            },
             pending.is_emergency,
         ) {
             Ok(()) => Ok(true),
@@ -663,7 +729,10 @@ impl<R: Copy> Mac<R> {
             route,
             allocation,
             acknowledges_own,
-            second_half_stolen: header.length_ind == 62 && matches!(route, ResourceRoute::Deliver | ResourceRoute::Empty),
+            // TS 100 392-2 cl.21.4.3.1: on first-half STCH, both encodings
+            // signal stealing, including a null/foreign/encrypted resource.
+            // Channel/block qualification belongs to the decoder boundary.
+            second_half_stolen: matches!(header.length_ind, 62 | 63),
         })
     }
 
@@ -680,6 +749,12 @@ impl<R: Copy> Mac<R> {
     }
 
     pub fn submit_sdu(&mut self, request: SubmitRequest<'_, R>, random_access_active: bool) -> Result<SubmitResult<R>, SubmitError<R>> {
+        if self.admission == AdmissionMode::ReceiveOnly {
+            return Err(SubmitError {
+                reason: BitError::InvalidValue,
+                receipt: request.receipt,
+            });
+        }
         let Some(scrambling_code) = self.scrambling_code else {
             return Err(SubmitError {
                 reason: BitError::InvalidValue,
@@ -810,8 +885,18 @@ impl<R: Copy> Mac<R> {
         self.assigned_traffic_slots.iter().any(|&assigned| assigned)
     }
 
+    pub fn try_configure_uplane(&mut self, switch: bool, grant: bool) -> Result<(), GrantError> {
+        if self.admission == AdmissionMode::ReceiveOnly && (switch || grant) {
+            return Err(GrantError::ReceiveOnly);
+        }
+        self.configure_uplane(switch, grant);
+        Ok(())
+    }
+
+    /// Compatibility setter. Receive-only TX commands are masked; callers
+    /// needing explicit refusal use `try_configure_uplane`.
     pub fn configure_uplane(&mut self, switch: bool, grant: bool) {
-        self.uplink_tx_granted = switch && grant;
+        self.uplink_tx_granted = switch && grant && self.admission == AdmissionMode::Active;
         if !self.uplink_tx_granted {
             self.uplink_audio.clear();
         }
@@ -822,6 +907,9 @@ impl<R: Copy> Mac<R> {
 
     /// Returns whether audio was dropped, either on overflow or without a floor.
     pub fn queue_audio(&mut self, frame: BitView<'_>) -> Result<bool, BitError> {
+        if self.admission == AdmissionMode::ReceiveOnly {
+            return Err(BitError::InvalidValue);
+        }
         // Admission without a floor would survive until a later grant, leaking
         // speech from the previous transmission into the new one.
         if !self.uplink_tx_granted {
@@ -832,6 +920,9 @@ impl<R: Copy> Mac<R> {
     }
 
     pub fn traffic(&mut self) -> Option<TrafficBurst<R>> {
+        if self.admission == AdmissionMode::ReceiveOnly || self.physical_active.is_some() {
+            return None;
+        }
         let paired = self.dltime;
         if paired.f == 18
             || !(1..=4).contains(&paired.t)
@@ -861,10 +952,17 @@ impl<R: Copy> Mac<R> {
     }
 
     pub fn uplink_in_flight(&self, random_access_active: bool) -> bool {
-        self.pending_uplink.is_some() || self.pending_fragment.is_some() || random_access_active || self.reserved_tx.is_some()
+        self.pending_uplink.is_some()
+            || self.pending_fragment.is_some()
+            || random_access_active
+            || self.reserved_tx.is_some()
+            || self.physical_active.is_some()
     }
 
     pub fn submit(&mut self, transfer: QueuedUplink<R>, random_access_active: bool) -> Option<QueuedUplink<R>> {
+        if self.admission == AdmissionMode::ReceiveOnly {
+            return Some(transfer);
+        }
         if self.uplink_in_flight(random_access_active) {
             self.uplink_queue.push_drop_oldest(transfer)
         } else {
@@ -884,7 +982,16 @@ impl<R: Copy> Mac<R> {
     }
 
     pub fn grant_fragment(&mut self, grant: Option<Grant>) -> Option<FragmentAction<R>> {
+        if self.physical_active.is_some() {
+            return None;
+        }
         let fragment = self.pending_fragment.take()?;
+        if self.admission == AdmissionMode::ReceiveOnly {
+            return Some(FragmentAction::Rejected {
+                reason: GrantError::ReceiveOnly,
+                receipt: fragment.tx_reporter,
+            });
+        }
         let result = self.prepare_fragment(&fragment, grant);
         Some(match result {
             Err(reason) => FragmentAction::Rejected {
@@ -930,9 +1037,15 @@ impl<R: Copy> Mac<R> {
     }
 
     pub fn reserved(&mut self) -> ReservedAction<R> {
+        if self.physical_active.is_some() {
+            return ReservedAction::Waiting;
+        }
         let Some(mut plan) = self.reserved_tx.take() else {
             return ReservedAction::Waiting;
         };
+        if self.admission == AdmissionMode::ReceiveOnly {
+            return ReservedAction::Missed { receipt: plan.tx_reporter };
+        }
         let time = plan.slots[usize::from(plan.next)];
         let delta = self.dltime.add_timeslots(2).diff(time);
         if delta < 0 {
@@ -972,9 +1085,14 @@ impl Mac<u32> {
     }
 
     pub fn reset(&mut self) {
+        let epoch = self.physical_epoch.checked_add(1);
+        let admission = self.admission;
         // SAFETY: All stored receipt values are integers, and no field owns a
         // resource requiring Drop. Reinitialize every field in place.
         unsafe { Self::initialize(self) }
+        self.physical_epoch = epoch.unwrap_or(u32::MAX);
+        self.physical_exhausted = epoch.is_none();
+        self.admission = admission;
     }
 
     #[inline(never)]
@@ -982,6 +1100,11 @@ impl Mac<u32> {
         // SAFETY: The caller guarantees aligned writable storage for all fields.
         // No reference to the outer MAC is formed until initialization completes.
         unsafe {
+            core::ptr::addr_of_mut!((*out).physical_epoch).write(0);
+            core::ptr::addr_of_mut!((*out).physical_sequence).write(0);
+            core::ptr::addr_of_mut!((*out).physical_active).write(None);
+            core::ptr::addr_of_mut!((*out).physical_exhausted).write(false);
+            core::ptr::addr_of_mut!((*out).admission).write(AdmissionMode::Active);
             core::ptr::addr_of_mut!((*out).dltime).write(TdmaTime::default());
             core::ptr::addr_of_mut!((*out).last_recovered_dltime).write(None);
             core::ptr::addr_of_mut!((*out).mcc).write(None);
@@ -1322,6 +1445,49 @@ mod tests {
         assert_eq!(mac.status(), Status::Idle);
         mac.promote(false);
         assert_eq!(mac.pending_uplink.as_ref().unwrap().tx_reporter, Some(8));
+    }
+
+    #[test]
+    fn access_admission_uses_current_groups_and_caller_subscription_classes() {
+        use crate::random_access::{AccessCode, MsRandomAccess, RaFailure, RandomAccessParams};
+        let params = RandomAccessParams {
+            imm: 15,
+            wt: 6,
+            nu: 4,
+            fl_factor: false,
+            ts_ptr: 0,
+            min_pdu_prio: 0,
+            subscriber_class: Some(4),
+            gssi: Some(42),
+        };
+        for (groups, classes, accepted) in [
+            (&[42][..], None, true),
+            (&[43][..], None, false),
+            (&[42][..], Some(2), false),
+            (&[42][..], Some(4), true),
+        ] {
+            let mut mac = Mac::<u32> {
+                scrambling_code: Some(123),
+                ..Mac::default()
+            };
+            mac.valid_group_ssis.replace(groups).unwrap();
+            mac.submit_sdu(request(&bits(20), 7), false).unwrap();
+            let mut random_access = MsRandomAccess::new();
+            let result = if classes.is_none() {
+                mac.begin_access(&mut random_access, Some(&params))
+            } else {
+                mac.begin_access_for(&mut random_access, Some(&params), AccessCode::B, classes)
+            };
+            if accepted {
+                assert!(result.unwrap());
+                assert!(random_access.is_active());
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(error.reason, RaFailure::AccessCodeNotPermitted);
+                assert_eq!(error.first_receipt, Some(7));
+                assert!(!random_access.is_active());
+            }
+        }
     }
 
     #[test]

@@ -10,6 +10,7 @@
 
 pub mod cmce;
 pub mod mac;
+pub mod metadata;
 pub mod mle;
 pub mod mm;
 pub mod reassembly;
@@ -61,6 +62,26 @@ pub const STALE_RECEIPT: i32 = -13;
 pub const INVALID_TRANSITION: i32 = -14;
 pub const GENERATION_EXHAUSTED: i32 = -15;
 pub const PANIC: i32 = -16;
+pub const RECEIVE_ONLY: i32 = -17;
+
+fn admission(raw: u32) -> Result<tetra_ms_core::admission::AdmissionMode, i32> {
+    match raw {
+        0 => Ok(tetra_ms_core::admission::AdmissionMode::Active),
+        1 => Ok(tetra_ms_core::admission::AdmissionMode::ReceiveOnly),
+        _ => Err(ARGUMENT),
+    }
+}
+
+/// # Safety
+/// Storage must be live, initialized, aligned and exclusively accessed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tetra_ms_set_admission(storage: *mut c_void, mode: u32) -> i32 {
+    boundary(|| {
+        let mode = admission(mode)?;
+        // SAFETY: The caller owns initialized exclusive storage.
+        unsafe { (*state_ptr(storage)?).core.set_admission_mode(mode) }.map_err(|_| RECEIPT_BUSY)
+    })
+}
 
 #[repr(C)]
 pub struct Config {
@@ -171,6 +192,7 @@ fn code(error: LlcError) -> i32 {
         LlcError::StaleReceipt => STALE_RECEIPT,
         LlcError::InvalidTransition => INVALID_TRANSITION,
         LlcError::GenerationExhausted => GENERATION_EXHAUSTED,
+        LlcError::ReceiveOnly => RECEIVE_ONLY,
     }
 }
 

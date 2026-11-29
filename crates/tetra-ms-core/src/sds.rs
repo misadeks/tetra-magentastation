@@ -5,7 +5,10 @@
 //! implementation has no retransmission or delivery-report timer.
 //! Report correlation deliberately retains the original reference-only key;
 //! reusing a reference replaces its destination and any report clears that key.
-use crate::queue::Queue;
+use crate::{
+    admission::{AdmissionError, AdmissionMode},
+    queue::Queue,
+};
 use tetra_ms_types::{BitError, BitView, PackedBits, SsiType, TetraAddress};
 
 pub const MAX_TYPE4_BITS: u16 = 2047;
@@ -24,6 +27,7 @@ pub enum SdsError {
     InvalidValue,
     UnsupportedPdu,
     OutputFull,
+    ReceiveOnly,
 }
 impl From<BitError> for SdsError {
     fn from(value: BitError) -> Self {
@@ -70,6 +74,9 @@ pub enum SdsEvent<'a> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SdsAction {
+    ReportSuppressed {
+        source: u32,
+    },
     Uplink {
         destination: TetraAddress,
         sdu: PackedBits,
@@ -102,6 +109,7 @@ pub enum SdsAction {
 /// All 256 on-air references are representable; reuse replaces the previous
 /// destination, matching the MS application's reference-keyed map.
 pub struct SdsCore {
+    admission: AdmissionMode,
     outstanding: [Option<u32>; 256],
     actions: Queue<SdsAction, ACTION_CAPACITY>,
 }
@@ -134,11 +142,13 @@ impl SdsCore {
                 entries.add(index).write(None);
             }
             Queue::init_at(core::ptr::addr_of_mut!((*out).actions));
+            core::ptr::addr_of_mut!((*out).admission).write(AdmissionMode::Active);
         }
     }
     pub const fn new() -> Self {
         Self {
             outstanding: [None; 256],
+            admission: AdmissionMode::Active,
             actions: Queue::new(),
         }
     }
@@ -162,6 +172,18 @@ impl SdsCore {
         self.actions.pop()
     }
 
+    pub fn admission_mode(&self) -> AdmissionMode {
+        self.admission
+    }
+
+    pub fn set_admission_mode(&mut self, mode: AdmissionMode) -> Result<(), AdmissionError> {
+        if self.actions.len() != 0 || self.outstanding.iter().any(Option::is_some) {
+            return Err(AdmissionError::Busy);
+        }
+        self.admission = mode;
+        Ok(())
+    }
+
     /// Failed events leave both tracking and pending actions unchanged.
     ///
     /// Preflight retains borrowed views, not staged payloads. Out-of-line emitters
@@ -169,6 +191,9 @@ impl SdsCore {
     /// plus separately encoded CMCE and SDS-TL payloads.
     #[inline(never)]
     pub fn push_event(&mut self, event: SdsEvent<'_>) -> Result<(), SdsError> {
+        if self.admission == AdmissionMode::ReceiveOnly && !matches!(event, SdsEvent::Downlink { .. }) {
+            return Err(SdsError::ReceiveOnly);
+        }
         let plan = Plan::new(event)?;
         let count = 1 + u16::from(plan.second.is_some());
         if self.actions.free() < count {
@@ -193,7 +218,14 @@ impl SdsCore {
     #[inline(never)]
     fn emit(&mut self, action: PendingAction<'_>) -> Result<(), SdsError> {
         match action {
-            PendingAction::Uplink { destination, body } => self.emit_uplink(destination, body),
+            PendingAction::Uplink { destination, body } => {
+                if self.admission == AdmissionMode::ReceiveOnly {
+                    self.actions.push(SdsAction::ReportSuppressed { source: destination.ssi });
+                    Ok(())
+                } else {
+                    self.emit_uplink(destination, body)
+                }
+            }
             PendingAction::Unitdata { source, group, data } => self.emit_unitdata(source, group, data),
             PendingAction::Message {
                 source,

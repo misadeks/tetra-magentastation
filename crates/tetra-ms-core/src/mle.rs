@@ -6,7 +6,10 @@
 
 use tetra_ms_types::{BitError, BitView, FragmentBits, PackedBits};
 
-use crate::queue::Queue;
+use crate::{
+    admission::{AdmissionError, AdmissionMode},
+    queue::Queue,
+};
 
 pub const CANDIDATE_CAPACITY: usize = 256;
 pub const GROUP_CAPACITY: usize = 64;
@@ -23,6 +26,7 @@ pub enum MleError {
     UnsupportedManagement,
     CapacityExceeded,
     QueueFull,
+    ReceiveOnly,
 }
 
 impl From<BitError> for MleError {
@@ -46,7 +50,8 @@ pub struct Network {
 pub struct MleConfig<'a> {
     pub home_network: Network,
     pub allowed_networks: &'a [Network],
-    /// None (or a value outside 1..=16) preserves receive-only monitor behavior.
+    /// None (or outside 1..=16) skips class suitability only. It is not an
+    /// uplink veto; use `AdmissionMode::ReceiveOnly` on all components.
     pub subscriber_class: Option<u8>,
 }
 
@@ -190,6 +195,10 @@ pub struct DeliveryParameters {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum MleAction {
+    RegistrationSuppressed {
+        network: Network,
+        location_area: u16,
+    },
     Tune {
         carrier_hz: u32,
     },
@@ -255,6 +264,7 @@ pub struct MleState {
 }
 
 pub struct MleCore {
+    admission: AdmissionMode,
     state: MleState,
     scan_candidates: [u32; CANDIDATE_CAPACITY],
     scan_count: u16,
@@ -300,6 +310,7 @@ impl MleCore {
         // storage. Every field is initialized before assuming the value valid.
         unsafe {
             core::ptr::addr_of_mut!((*pointer).state).write(MleState::default());
+            core::ptr::addr_of_mut!((*pointer).admission).write(AdmissionMode::Active);
             core::ptr::write_bytes(
                 core::ptr::addr_of_mut!((*pointer).scan_candidates).cast::<u32>(),
                 0,
@@ -320,6 +331,7 @@ impl MleCore {
     pub fn new() -> Self {
         Self {
             state: MleState::default(),
+            admission: AdmissionMode::Active,
             scan_candidates: [0; CANDIDATE_CAPACITY],
             scan_count: 0,
             survey_candidates: [0; CANDIDATE_CAPACITY],
@@ -332,6 +344,16 @@ impl MleCore {
         self.state
     }
 
+    /// Cancel queued actions and selection state without changing admission.
+    pub fn reset(&mut self) {
+        self.state = MleState::default();
+        self.scan_candidates.fill(0);
+        self.scan_count = 0;
+        self.survey_candidates.fill(0);
+        self.survey_count = 0;
+        self.actions.clear();
+    }
+
     pub fn pop_action(&mut self) -> Option<MleAction> {
         self.actions.pop()
     }
@@ -340,9 +362,29 @@ impl MleCore {
         self.actions.len()
     }
 
+    pub fn admission_mode(&self) -> AdmissionMode {
+        self.admission
+    }
+
+    pub fn set_admission_mode(&mut self, mode: AdmissionMode) -> Result<(), AdmissionError> {
+        if self.actions.len() != 0 || self.state.activate_confirmed {
+            return Err(AdmissionError::Busy);
+        }
+        self.admission = mode;
+        Ok(())
+    }
+
     /// Maximum actions produced by one event is four (RSSI + two BREAKs +
     /// cleared RSSI). Reserve before mutating state, including heartbeat counters.
     pub fn handle(&mut self, config: MleConfig<'_>, event: MleEvent<'_>) -> Result<(), MleError> {
+        if self.admission == AdmissionMode::ReceiveOnly
+            && matches!(
+                event,
+                MleEvent::Uplink { .. } | MleEvent::Camp { register: true, .. } | MleEvent::UPlane { tx_grant: true, .. }
+            )
+        {
+            return Err(MleError::ReceiveOnly);
+        }
         let needed = match event {
             MleEvent::Monitor { .. } => 4,
             MleEvent::Dwell { .. } | MleEvent::Sync(_) | MleEvent::Sysinfo(_) => 2,
@@ -669,13 +711,20 @@ impl MleCore {
             }
             self.state.activate_confirmed = true;
             self.state.scanning = false;
-            self.actions.push(MleAction::Activate {
-                network,
-                location_area: info.location_area,
-                registration_required: info.registration_required,
-                system_wide_services: info.system_wide_services,
-                cell_type: 0,
-            });
+            if self.admission == AdmissionMode::ReceiveOnly {
+                self.actions.push(MleAction::RegistrationSuppressed {
+                    network,
+                    location_area: info.location_area,
+                });
+            } else {
+                self.actions.push(MleAction::Activate {
+                    network,
+                    location_area: info.location_area,
+                    registration_required: info.registration_required,
+                    system_wide_services: info.system_wide_services,
+                    cell_type: 0,
+                });
+            }
             self.state.camp_armed = false;
         }
     }

@@ -3,6 +3,7 @@ use tetra_config::magentastation::SharedConfig;
 use tetra_core::tetra_entities::TetraEntity;
 use tetra_core::{BurstType, TrainingSequence};
 use tetra_core::{PhyBlockNum, PhyBlockType, Sap, TdmaTime};
+use tetra_saps::physical::{Disposition, PhysicalFeedback, TpPhysicalReq};
 use tetra_saps::tmv::TmvUnitdataInd;
 use tetra_saps::tmv::enums::logical_chans::LogicalChannel;
 use tetra_saps::tp::TpUnitdataInd;
@@ -287,6 +288,24 @@ impl LmacMs {
     fn rx_tp_prim(&mut self, queue: &mut MessageQueue, message: SapMsg) {
         tracing::debug!("rx_tp_prim: time: {:?} msg {:?}", self.ts, message);
 
+        if let SapMsgInner::TpPhysicalFeedback(feedback) = &message.msg {
+            queue.push_back(SapMsg {
+                sap: Sap::TmvSap,
+                src: TetraEntity::Lmac,
+                dest: TetraEntity::Umac,
+                msg: SapMsgInner::TmvPhysicalFeedback(*feedback),
+            });
+            return;
+        }
+        if let SapMsgInner::TpGenerationFeedback(feedback) = &message.msg {
+            queue.push_back(SapMsg {
+                sap: Sap::TmvSap,
+                src: TetraEntity::Lmac,
+                dest: TetraEntity::Umac,
+                msg: SapMsgInner::TmvGenerationFeedback(*feedback),
+            });
+            return;
+        }
         let SapMsgInner::TpUnitdataInd(prim) = message.msg else { panic!() };
         let lchan = self.determine_logical_channel_dl(&prim, self.ts.as_ref().unwrap_or(&TdmaTime::default()));
 
@@ -343,9 +362,23 @@ impl LmacMs {
 
     fn rx_tmv_unitdata_req_slot(&mut self, queue: &mut MessageQueue, mut message: SapMsg) {
         tracing::debug!("rx_tmv_unitdata_req_slot");
-        let SapMsgInner::TmvUnitdataReq(prim) = &mut message.msg else {
-            panic!()
+        let (prim, attempt) = match &mut message.msg {
+            SapMsgInner::TmvUnitdataReq(prim) => (prim, None),
+            SapMsgInner::TmvPhysicalReq(physical) => (&mut physical.request, Some(physical.attempt.clone())),
+            _ => panic!(),
         };
+        if let Some(attempt) = attempt.as_ref().filter(|attempt| !attempt.is_authorized()) {
+            queue.push_back(SapMsg {
+                sap: Sap::TmvSap,
+                src: TetraEntity::Lmac,
+                dest: TetraEntity::Umac,
+                msg: SapMsgInner::TmvPhysicalFeedback(PhysicalFeedback {
+                    attempt: attempt.id,
+                    disposition: Disposition::Refused,
+                }),
+            });
+            return;
+        }
 
         // The MS transmits a single uplink burst per granted (sub)slot. Unlike the
         // BS downlink slot there is no BBK/AACH on the uplink. A burst carries
@@ -427,7 +460,13 @@ impl LmacMs {
             sap: Sap::TpSap,
             src: TetraEntity::Lmac,
             dest: TetraEntity::Phy,
-            msg: SapMsgInner::TpUnitdataReq(prim_phy),
+            msg: match attempt {
+                Some(attempt) => SapMsgInner::TpPhysicalReq(TpPhysicalReq {
+                    attempt,
+                    request: prim_phy,
+                }),
+                None => SapMsgInner::TpUnitdataReq(prim_phy),
+            },
         };
         queue.push_back(m);
     }
@@ -439,7 +478,7 @@ impl LmacMs {
             SapMsgInner::TmvConfigureReq(_) => {
                 self.rx_tmv_configure_req(queue, message);
             }
-            SapMsgInner::TmvUnitdataReq(_) => {
+            SapMsgInner::TmvUnitdataReq(_) | SapMsgInner::TmvPhysicalReq(_) => {
                 self.rx_tmv_unitdata_req_slot(queue, message);
             }
             SapMsgInner::TmvTuneReq(_) => {

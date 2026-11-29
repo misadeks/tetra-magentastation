@@ -31,6 +31,9 @@ pub enum SapMsgInner {
     /// TP-SAP (Contents not defined in standard)
     TpUnitdataInd(TpUnitdataInd),
     TpUnitdataReq(TpUnitdataReqSlot),
+    TpPhysicalReq(crate::physical::TpPhysicalReq),
+    TpPhysicalFeedback(crate::physical::PhysicalFeedback),
+    TpGenerationFeedback(crate::physical::GenerationFeedback),
 
     /// TPC-SAP (PHY <-> LMAC management) — MS runtime downlink retune.
     TpcTuneReq(TpcTuneReq),
@@ -39,6 +42,9 @@ pub enum SapMsgInner {
 
     // TMV-SAP
     TmvUnitdataReq(TmvUnitdataReqSlot),
+    TmvPhysicalReq(crate::physical::TmvPhysicalReq),
+    TmvPhysicalFeedback(crate::physical::PhysicalFeedback),
+    TmvGenerationFeedback(crate::physical::GenerationFeedback),
     TmvUnitdataInd(TmvUnitdataInd),
     TmvConfigureReq(TmvConfigureReq),
     TmvConfigureConf(TmvConfigureConf),
@@ -176,6 +182,12 @@ impl Display for SapMsgInner {
 
             // TMV-SAP
             SapMsgInner::TmvUnitdataReq(_) => write!(f, "TmvUnitdataReq"),
+            SapMsgInner::TmvPhysicalReq(_) => write!(f, "TmvPhysicalReq"),
+            SapMsgInner::TmvPhysicalFeedback(_) => write!(f, "TmvPhysicalFeedback"),
+            SapMsgInner::TmvGenerationFeedback(_) => write!(f, "TmvGenerationFeedback"),
+            SapMsgInner::TpPhysicalReq(_) => write!(f, "TpPhysicalReq"),
+            SapMsgInner::TpPhysicalFeedback(_) => write!(f, "TpPhysicalFeedback"),
+            SapMsgInner::TpGenerationFeedback(_) => write!(f, "TpGenerationFeedback"),
             SapMsgInner::TmvUnitdataInd(_) => write!(f, "TmvUnitdataInd"),
             SapMsgInner::TmvConfigureReq(_) => write!(f, "TmvConfigureReq"),
             SapMsgInner::TmvConfigureConf(_) => write!(f, "TmvConfigureConf"),

@@ -35,6 +35,16 @@
 #define TETRA_MS_MM_ALREADY_REGISTERED (-108)
 #define TETRA_MS_MM_DETACHING (-109)
 #define TETRA_MS_MM_LEFT_SYSTEM (-110)
+#define TETRA_MS_MM_INVALID_REGISTRATION_CONFIG (-111)
+#define TETRA_MS_MM_UNSUPPORTED_REGISTRATION_CONFIG (-112)
+
+#define TETRA_MS_MM_DEFAULT_CLASS_OF_MS 0x180060u
+#define TETRA_MS_MM_INITIAL_CLASS_OF_MS 1u
+#define TETRA_MS_MM_INITIAL_SSI 2u
+#define TETRA_MS_MM_INITIAL_MNI 4u
+#define TETRA_MS_MM_INITIAL_GROUPS 8u
+#define TETRA_MS_MM_REQUEST_TO_APPEND_LA 16u
+#define TETRA_MS_MM_INITIAL_ENERGY_SAVING_MODE 32u
 
 #define TETRA_MS_MM_ACTIVATE 1u
 #define TETRA_MS_MM_REGISTER 2u
@@ -124,6 +134,10 @@ struct tetra_ms_mm_config {
     uint16_t mcc, mnc, initial_la, group_count;
     uint32_t groups[TETRA_MS_MM_MAX_GROUPS];
 };
+struct tetra_ms_mm_registration_config {
+    uint32_t size, abi_version, class_of_ms, initial_fields;
+    uint8_t energy_saving_mode, reserved[3];
+};
 struct tetra_ms_mm_event {
     uint32_t size, abi_version, kind, handle, elapsed_slots, own_issi;
     uint16_t cell_mcc, cell_mnc, cell_la, group_count;
@@ -197,12 +211,32 @@ uint32_t tetra_ms_mm_storage_align(void);
 int32_t tetra_ms_mm_init(void *storage, uint32_t storage_size, const struct tetra_ms_mm_config *config);
 int32_t tetra_ms_mm_reset(void *storage, const struct tetra_ms_mm_config *config);
 int32_t tetra_ms_mm_push_event(void *storage, const struct tetra_ms_mm_event *event);
+/* Additive extension: v1 config/event/storage layouts and push_event defaults
+ * remain unchanged. Options are borrowed for this call, never stored.
+ * Set class_of_ms explicitly (zero is not the default). Clear-mode profiles
+ * allow voice, CLCH-needed and AI versions 0..2; version 3 is retained for legacy
+ * compatibility. 0x080000 advertises no voice/security with AI version 0.
+ * The reversed E2E-not-supported bit must remain set. Other capability claims
+ * are UNSUPPORTED_REGISTRATION_CONFIG. Overflow/reserved class bit 21 or AI
+ * versions 4..7 are INVALID_REGISTRATION_CONFIG. Economy modes 1..7 are
+ * unsupported; >7 invalid. These advertisements do not enable implementations.
+ * INITIAL_* flags select non-retry demand fields. Identities/groups come from
+ * existing MM configuration. Only energy mode 0 (StayAlive) is supported.
+ * Command responses always include the supplied class; retries stay minimal.
+ * All reserved bytes, unknown flags and absent energy payload must be zero.
+ * Input/config must be readable/aligned and disjoint from each other/storage.
+ * Supply the policy on every call; mixing legacy calls uses legacy defaults.
+ */
+int32_t tetra_ms_mm_push_event_with_registration(void *storage,
+    const struct tetra_ms_mm_event *event, const struct tetra_ms_mm_registration_config *config);
 int32_t tetra_ms_mm_poll_action(void *storage, struct tetra_ms_mm_action *action);
 int32_t tetra_ms_mm_get_status(const void *storage, struct tetra_ms_mm_status *status);
 
 TETRA_MS_MM_ASSERT(sizeof(struct tetra_ms_mm_storage) == TETRA_MS_MM_STORAGE_SIZE);
 TETRA_MS_MM_ASSERT(TETRA_MS_MM_ALIGNOF(struct tetra_ms_mm_storage) == TETRA_MS_MM_STORAGE_ALIGN);
 TETRA_MS_MM_ASSERT(sizeof(struct tetra_ms_mm_config) == 272);
+TETRA_MS_MM_ASSERT(sizeof(struct tetra_ms_mm_registration_config) == 20);
+TETRA_MS_MM_ASSERT(TETRA_MS_MM_ALIGNOF(struct tetra_ms_mm_registration_config) == 4);
 TETRA_MS_MM_ASSERT(sizeof(struct tetra_ms_mm_group_request) == 8);
 TETRA_MS_MM_ASSERT(sizeof(struct tetra_ms_mm_cell) == 8);
 TETRA_MS_MM_ASSERT(sizeof(struct tetra_ms_mm_event) == 884);

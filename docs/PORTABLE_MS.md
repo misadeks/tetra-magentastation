@@ -63,7 +63,7 @@ Using `no_std` libraries does not by itself supply a device driver.
 | --- | --- |
 | `llc::LlcCore` | `new`/`init_in_place`, `reset`, `handle(now, event)`, `poll_action`, `status` |
 | `mac::MsMac` | `init_in_place`/`reset`, `submit_sdu`, `tick`, `resource_event`, `aach`, `allocate`, `grant_fragment`, `reserved`, `traffic`, `snapshot` |
-| `random_access::MsRandomAccess` | `initiate`, `entropy_needed`, `poll_downlink_slot`, `on_mac_resource`, `cancel`, `status` |
+| `random_access::MsRandomAccess` | `initiate_request`, `entropy_needed`, `select_downlink_slot_for`, `physical_feedback`, `on_physical_resource`, `cancel`, `status`; legacy eager adapters remain available |
 | `reassembly::MsReassembly` | `init_in_place`/`reset`, `first`, `next`, `age`, `completed`, `release`, `status` |
 | `mle::MleCore` | Initialization, `handle(config, event)`, `pop_action`, typed state |
 | `mm::MmCore` | Initialization, `handle(event)`, `poll_action`, registration/service state |
@@ -104,6 +104,113 @@ sidecars, not protocol payloads. Audio FIFOs also remain outside CMCE calls.
 Reset cancels pending work, clears state in place and advances the receipt
 epoch; the adapter must notify its callers and discard old transport work.
 Do not initialize a live object again instead of resetting it.
+
+#### Physical selection and recovery
+
+RA `select_downlink_slot` returns `Selected { attempt, ul_time, subslot }`,
+not an emission. `physical_feedback` accepts the exact epoch/sequence and
+recovered completion time. `Deferred` retains the one outstanding attempt;
+another selection returns `Busy`. `Refused` means no emission and consumes
+neither Nu nor WT. `Complete`, `PartialUnknown` and `RestoreFailed` count a
+potential transmission and start WT. Partial/unknown emission must never be
+reported as a pre-emission refusal. Restoration/fault inhibition is caller-owned.
+Cancellation invalidates old RA feedback without modifying a newer attempt.
+Emission feedback time must not precede the selected uplink slot. Identifiers
+are scoped to the live component; exhausted epochs cannot be revived by
+repeated cancellation. Never reinitialize a live owner to reuse old identifiers.
+
+Use `AccessRequest` to supply the PDU priority, optional subscription-class
+bitmap and bounded valid group list. Restrictions require an invited/member
+class intersection and membership of the restricted GSSI in the MS's valid
+groups, not equality with the message destination. Unknown subscription
+information has the standards-defined migration exemption. Only priority 7
+on code A bypasses these restrictions; Nu=0 remains unavailable. The contextual
+selection API rechecks changed ACCESS-DEFINE parameters. Timeslot-pointer
+bitmaps refer to logical paired slots, not the physical `+2` scheduling label.
+
+MAC `mac::ownership::Handoff` retains one immutable signalling/traffic payload.
+Use its `select_reserved`, `select_fragment` or `select_traffic`, then report
+the exact `AttemptId`. Missing feedback blocks selection across handoffs.
+Reserved-plan advancement occurs only on complete emission. Terminal failure
+revokes the tail and returns the selected payload and its original receipt;
+it does not silently transmit the remainder in an ungranted slot. Cancellation
+and reset revoke future authorization but the old handoff stays alive until
+its old physical completion closes. Check `is_authorized` again before
+platform work; check completion ownership before applying protocol effects.
+Do not replace a retained handoff with a receipt-only record.
+Protocol ownership authorization is not hardware authorization. After unknown
+emission or failed restoration, inhibit platform work until recovery; no
+library selection or generation feedback proves a restored radio.
+
+Legacy RA polling assumes immediate emission. Legacy MAC `reserved`, `traffic`
+and ABI-v1 transmission actions are eager handoffs, not physical receipts.
+They remain compatibility interfaces; physical integrations must use the
+ownership APIs rather than reinterpret existing ABI-v1 fields.
+
+The default desktop adapter explicitly uses `CompletionPolicy::LegacyGeneration`.
+It closes MAC ownership through `legacy_generation_complete`, returning a
+distinct `LegacyCompletion` after the sample-generation frontier passes.
+It never turns that frontier into a physical `Complete`, and does not mark a
+reporter transmitted at queue time. This preserves host progression but is
+**not emission/restoration evidence**. Strict MAC constructors use physical
+feedback instead; unknown feedback retains payload/recovery under backpressure.
+Desktop RA remains the explicitly legacy adapter, not a strict physical RA
+integration. Callers requiring strict RA use the native selection/feedback APIs.
+Rust consumers with exhaustive action/error matches must handle the new
+selection and suppression variants. Existing default wire encodings and
+ABI-v1 field layouts/meanings are unchanged.
+
+#### Receive-only admission
+
+`admission::AdmissionMode::ReceiveOnly` is explicit protocol policy, not
+`Camp { register: false }`. Set it on **every participating** LLC, MAC, RA,
+MLE, MM, CMCE and SDS component before delivering input. Mode changes with
+live work are refused; explicitly cancel/reset and notify owners first.
+Reset preserves admission. Initial construction defaults to active.
+
+Receive-only rejects local uplink, registration, floor and SDS commands.
+LLC still delivers acknowledged downlink payloads but creates no automatic
+ACK. MLE keeps serving-cell/display information and emits
+`RegistrationSuppressed` instead of network activation. CMCE preserves call
+classification/receive routing without a transmit grant; automatic signalling
+and SDS reports have visible suppression actions. This is a library contract,
+not a complete hosted receiver or proof of passive firmware integration.
+
+#### Decoded control metadata and block identity
+
+RESOURCE exposes optional raw `power_control`. SYSINFO exposes CSCH count,
+TX-max, access thresholds/parameter, downlink timeout and optional CCK ID.
+Reserved codes are retained; these fields imply neither a qualified power
+mapping nor permission to transmit.
+
+`mac::receive::BlockTracker` correlates receive epoch, cell epoch, recovered
+slot, logical channel and full/first/second block. Advance the stack only on
+an advanced/gap slot; a gap is not an access opportunity. Check eligibility
+before delivery and commit only after successful canonical processing,
+including downstream capacity checks. Failed early probes remain eligible.
+SCH/F is one full block, never two independent half blocks.
+
+Consult the validated RESOURCE's first-half STCH feedback before decoding
+half two. Both LI62 and LI63 signal stealing, including a null or foreign
+RESOURCE; LI63 also starts fragmentation (TS 100 392-2, clause 21.4.3.1).
+Full SCH/F fragmentation is not half-slot stealing. MAC-U-SIGNAL remains a
+typed `Unsupported::USignal`; delayed fragment grants return
+`GrantError::Delay`. No independent delayed-grant/RF vectors or support for
+those procedures is implied.
+
+#### Registration advertisement
+
+`mm::RegistrationConfig` is borrowed by `handle_with_registration`; it adds
+no retained encoding-policy storage. `ClassOfMs` supports validated clear-mode
+voice/version/CLCH claims, and initial optional class, SSI, MNI, groups,
+LA-append request and stay-alive fields. Unsupported capability/security or
+economy-mode combinations are errors. The caller owns the truth of these
+claims; selecting a class does not implement or qualify voice.
+
+Defaults preserve the original minimal initial/retry demands and command
+response class `0x180060` bit-for-bit. For example,
+`ClassOfMs::clear_mode(false, false, 0)` advertises a bounded clear-mode class
+without claiming voice. Retries remain minimal.
 
 ### Bounds and errors
 
@@ -191,6 +298,12 @@ Lengths, enums and booleans are fixed-width integers. Structures carry
 size/version headers; no Rust references, `usize`, callbacks or allocation
 ownership cross the boundary.
 
+Additive extensions keep all existing ABI-v1 layouts/field meanings:
+`tetra_admission.h` supplies component admission setters,
+`tetra_mac_metadata.h` supplies checked 44-byte raw metadata decoding, and
+`tetra_mm.h` supplies caller-owned registration options. Set admission on all
+participating components; a single setter is not a global switch.
+
 ```c
 #include "tetra_ms.h"
 static struct tetra_ms_storage llc_storage;
@@ -222,6 +335,12 @@ archive; do not combine it with the firmware's own handler:
 cargo rustc -p tetra-ms-ffi --lib --release --target thumbv8m.main-none-eabihf --features standalone --crate-type staticlib -- -C panic=abort
 ```
 
+The protocol/types/PHY rlibs supply no panic handler. The final application
+must have exactly one panic owner; a panic must not unwind into C or return
+success. Fault/watchdog/cutoff handling and inhibition of a poisoned actor
+remain application-owned. A standalone MS archive is not proof of linkage
+with an external codec archive or a unified runtime.
+
 ### C ABI storage
 
 Sizes in bytes:
@@ -243,29 +362,40 @@ private Rust size.
 
 ## Native memory and coding scratch
 
-The following measurements use Rust 1.95.0 / LLVM 22 for Cortex-M33
-`thumbv8m.main-none-eabihf`. Compile-time assertions enforce bounds; Rust
-layout is private, not an ABI.
+The following compiler-IR measurements use `nightly-2026-11-22`
+(`bdf712ee8`, LLVM 23.1.6), release opt-level 2, codegen-units 1 and panic abort.
+CK803S uses abiv2/little-endian/soft-float/no-high-registers and the target JSON
+SHA-256 `48cbb294b0721185f30569846a8b3027e8a81597bc64267a380e4e35578fc814`.
+M33 uses `thumbv8m.main-none-eabihf`. Other compiler/target layouts are unknown
+until measured. Rust private padding is not stable ABI.
 
-| Object | Bytes |
-| --- | ---: |
-| LLC core, including queues | 14916 |
-| LLC event / action / status | 28 / 368 / 16 |
-| LLC pending / unacknowledged / action queues | 3012 / 2852 / 8836 |
-| Packed bits / fragment bits | 340 / 516 |
-| Random access / access parameters | 12 / 104 |
-| Four fragment chains with metadata | 2208 |
-| MM core | 4520 |
-| MLE core / action / state | 6412 / 536 / 68 |
-| MAC core / snapshot | 14292 / 6 |
-| CMCE core / SDS core | 19548 / 3464 |
-| Coding decoder workspace | 2880, alignment 4 |
-| SB1 traceback workspace | 1728, alignment 4 |
+| Object | CK803S bytes / alignment | M33 bytes / alignment |
+| --- | ---: | ---: |
+| LLC core | 14920 / 4 | 14920 / 4 |
+| MAC core | 14316 / 4 | 14316 / 4 |
+| Random access / access parameters | 24 / 4; 104 / 4 | 24 / 4; 104 / 4 |
+| Four fragment chains | 2208 / 4 | 2208 / 4 |
+| MLE core | 6416 / 4 | 6416 / 4 |
+| MM core | 4524 / 4 | 4524 / 4 |
+| CMCE core | 19548 / 4 | 19548 / 4 |
+| SDS core | 3464 / 4 | 3472 / 8 |
+| LLC event / action | 28 / 4; 368 / 4 | 28 / 4; 368 / 4 |
+| Packed bits / fragment bits | 340 / 4; 516 / 4 | 340 / 4; 516 / 4 |
+| Coding workspace / SB1 workspace | 2880 / 4; 1728 / 4 | 2880 / 4; 1728 / 4 |
 
-`tetra_ms_core::DEFAULT_COMPONENT_STATE_BYTES` is **65476 bytes**. Its 32-bit
-sum and 64 KiB aggregate ceiling are compile-time checked. This excludes
+`tetra_ms_core::DEFAULT_COMPONENT_STATE_BYTES` measures **65524 bytes** on
+CK803S and **65532 bytes** on M33. The 64 KiB aggregate ceiling, LLC ceilings,
+fixed buffer checks and fixed-width pointer-free C layout/storage budgets
+remain enforced on every target. Private reference equalities are not
+pointer-width portability requirements. Before these API changes the same
+compiler measured M33's component sum as 65476; the untouched CK803S and Linux
+i686 builds failed solely because their sum was 65472, not that M33 reference.
+Windows i686's different alignment passed that old reference, illustrating why
+pointer width alone is insufficient. This excludes
 inter-object alignment, caller config/events/actions, coding workspace,
-audio/DMA buffers and task stacks.
+physical handoffs/block tracking, audio/DMA buffers and task stacks.
+On both measured targets, a caller-owned `Handoff<u32>` is 120 bytes and a
+`BlockTracker` is 20 bytes, each aligned to 4; neither is included in the sum.
 
 Initialize `tetra_phy_core::errorcontrol::Workspace` and
 `tetra_phy_core::viterbi::Sb1Workspace` in caller-owned storage with their
@@ -278,10 +408,11 @@ worst case or hardware watermark. Include runtime helpers, callers and nested
 interrupts, and remeasure for your compiler/settings. Large C storage/status
 objects should not be automatic variables on a small task stack.
 
-The all-component freestanding smoke link with Clang/LLD has measured
-149634 bytes text, zero data and 48496 bytes BSS with no undefined symbols.
+The all-component freestanding M33 smoke link with Clang/LLD has measured
+141505 bytes text, zero data and 48540 bytes BSS with no undefined symbols.
 It is a link fixture, not bootable firmware; some caller objects are automatic,
-so BSS is not its whole RAM budget.
+so BSS is not its whole RAM budget. This is not a CK803S C/codec/runtime link
+or a current firmware flash/RAM/stack fit proof.
 
 The packed-bit implementation has a bit-at-a-time reference and byte-chunk
 implementation. Run its host microbenchmark with:

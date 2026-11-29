@@ -4,6 +4,76 @@ use tetra_ms_types::{BitView, FragmentBits, MAX_PDU_BITS, PackedBits};
 const HOME: Network = Network { mcc: 901, mnc: 9999 };
 const CARRIERS: [u32; 2] = [390_000_000, 396_000_000];
 
+#[test]
+fn receive_only_camp_network_registration_and_uplink_are_separate() {
+    use tetra_ms_core::admission::AdmissionMode;
+    let mut core = MleCore::new();
+    core.set_admission_mode(AdmissionMode::ReceiveOnly).unwrap();
+    assert!(matches!(
+        event(
+            &mut core,
+            MleEvent::Camp {
+                carrier_hz: CARRIERS[0],
+                register: false,
+                candidates: &CARRIERS
+            }
+        )[..],
+        [MleAction::Tune { .. }]
+    ));
+    event(&mut core, MleEvent::Sync(sync(HOME).view()));
+    assert_eq!(
+        event(&mut core, MleEvent::Sysinfo(sysinfo(9, 1, 0x840).view())),
+        [MleAction::RegistrationSuppressed {
+            network: HOME,
+            location_area: 9
+        }]
+    );
+    assert_eq!(core.state().serving_cell.unwrap().location_area, Some(9));
+    let before = core.state();
+    assert_eq!(
+        core.handle(
+            config(),
+            MleEvent::Camp {
+                carrier_hz: CARRIERS[0],
+                register: true,
+                candidates: &CARRIERS
+            }
+        ),
+        Err(MleError::ReceiveOnly)
+    );
+    assert_eq!(core.state(), before);
+    assert_eq!(
+        core.handle(
+            config(),
+            MleEvent::UPlane {
+                switch_u_plane: true,
+                tx_grant: true
+            }
+        ),
+        Err(MleError::ReceiveOnly)
+    );
+    let sdu = PackedBits::new();
+    assert_eq!(
+        core.handle(
+            config(),
+            MleEvent::Uplink {
+                source: UplinkSource::Mm {
+                    priority: None,
+                    emergency: false
+                },
+                sdu: sdu.view(),
+                endpoint_id: 0,
+                link_id: 0
+            }
+        ),
+        Err(MleError::ReceiveOnly)
+    );
+    assert!(core.pop_action().is_none());
+    core.reset();
+    assert_eq!(core.admission_mode(), AdmissionMode::ReceiveOnly);
+    assert!(core.state().serving_cell.is_none());
+}
+
 fn config() -> MleConfig<'static> {
     MleConfig {
         home_network: HOME,

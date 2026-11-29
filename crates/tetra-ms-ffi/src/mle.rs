@@ -195,6 +195,7 @@ fn code(error: MleError) -> i32 {
         MleError::UnsupportedManagement => UNSUPPORTED_MANAGEMENT,
         MleError::CapacityExceeded => CAPACITY,
         MleError::QueueFull => QUEUE_FULL,
+        MleError::ReceiveOnly => crate::RECEIVE_ONLY,
     }
 }
 
@@ -395,8 +396,12 @@ pub unsafe extern "C" fn tetra_mle_reset(storage: *mut c_void, input: *const Con
         validate_config(input)?;
         // SAFETY: The caller owns live storage; the helper checks its header.
         let state = unsafe { state_ptr(storage)? };
+        // SAFETY: State is initialized and exclusive.
+        let mode = unsafe { (*state).core.admission_mode() };
         // SAFETY: State is exclusive and all Config fields are validated.
         unsafe { initialize(state, input) };
+        // SAFETY: Reinitialization leaves no outstanding protocol work.
+        unsafe { (*state).core.set_admission_mode(mode) }.map_err(|_| crate::RECEIPT_BUSY)?;
         Ok(())
     })
 }
@@ -466,13 +471,31 @@ fn optional_i32(flags: &mut u32, flag: u32, output: &mut i32, value: Option<i32>
     }
 }
 
+/// # Safety
+/// Storage must be live, initialized, aligned and exclusively accessed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tetra_mle_set_admission(storage: *mut c_void, mode: u32) -> i32 {
+    boundary(|| {
+        let mode = crate::admission(mode)?;
+        // SAFETY: The caller owns initialized exclusive storage.
+        unsafe { (*state_ptr(storage)?).core.set_admission_mode(mode) }.map_err(|_| crate::RECEIPT_BUSY)
+    })
+}
+
 fn action(output: &mut Action, action: &MleAction) {
     match action {
+        MleAction::RegistrationSuppressed { network, location_area } => {
+            output.kind = 15;
+            output.mcc = u32::from(network.mcc);
+            output.mnc = u32::from(network.mnc);
+            output.location_area = u32::from(*location_area);
+        }
         MleAction::Tune { carrier_hz } => {
             output.kind = 1;
             output.target = 5;
             output.carrier_hz = *carrier_hz;
         }
+
         MleAction::ConfigureNetwork(network) => {
             output.kind = 2;
             output.target = 5;

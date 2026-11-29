@@ -72,6 +72,10 @@ impl MleMs {
                         SapMsgInner::TlmcTuneReq(TlmcTuneReq { carrier_hz }),
                     )
                 }
+                MleAction::RegistrationSuppressed { network, location_area } => {
+                    tracing::info!(?network, location_area, "MLE receive-only admission suppressed activation");
+                    continue;
+                }
                 MleAction::ConfigureNetwork(network) => (
                     Sap::TlmcSap,
                     TetraEntity::Umac,

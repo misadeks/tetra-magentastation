@@ -41,6 +41,60 @@ The SDR receives the serving-cell downlink and transmits discontinuous uplink
 bursts. The uplink carrier comes from SYSINFO; PHY rejects bursts before the
 TX retune. Speech coding runs in the external application, not the radio.
 
+### Physical ownership
+
+Native `tetra_ms_core::mac::ownership::Handoff` retains one caller-owned immutable
+signalling/traffic payload. `select_reserved`, `select_fragment`, and
+`select_traffic` select work, not emission. MAC's existing queue capacities are
+unchanged. A second selection returns bounded backpressure while feedback is
+missing, including while the retained attempt has been cancelled.
+
+Feedback distinguishes `Deferred` (keep ownership), `Refused` (before emission),
+`Complete`, `PartialUnknown`, and `RestoreFailed`. Terminal feedback returns the
+exact selected payload for caller-driven recovery, not automatic retransmission.
+In the strict API only full physical completion advances a reserved continuation; completing an
+intermediate block does not complete the SDU receipt. Cancellation revokes future
+work but retains the old payload until terminal feedback. Reset epochs and attempt
+sequences do not wrap; old/cancelled completions cannot mutate newer MAC state.
+Keep the handoff paired with its MAC and alive across reset. Construct MAC through
+`Default` or `init_in_place`; its ownership fields are private.
+
+Desktop UMAC/LMAC/PHY carry revocable physical attempts through SAP envelopes.
+Queueing or channel encoding does not mark a receipt transmitted. A PHY transport
+error/retune after presentation is `PartialUnknown`; a readiness rejection before
+presentation is `Refused`. The current device API's generation frontier proves
+only sample generation, **not full physical emission**.
+
+Default `UmacMs::new`/`try_new` preserve desktop progression using explicit
+`CompletionPolicy::LegacyGeneration` and `TxAttempt::new_legacy`. Frontier
+retirement emits distinct `TpGenerationFeedback`/`TmvGenerationFeedback`, not
+physical `Complete`. `Handoff::legacy_generation_complete` returns a separate
+`LegacyCompletion` without any physical disposition and advances only the legacy
+compatibility state. The legacy LLC receipt may become “transmitted” at this
+generation-feedback boundary, never when queued; this means transport generation
+under the compatibility contract and is **not physical emission evidence**.
+
+`UmacMs::new_physical`/`try_new_physical` opt into strict reserved/direct/traffic
+handoffs using `CompletionPolicy::Physical` (`TxAttempt::new`). For these attempts,
+frontier retirement is `PartialUnknown`, never a fabricated physical completion.
+A transport with genuine completion evidence can explicitly call
+`PhyMs::physical_feedback`; mocked offline tests exercise that path. Desktop
+random access remains explicitly legacy even with these constructors; strict
+physical desktop RA is unsupported. The current device interface cannot
+independently prove full emission or restoration failure.
+Desktop `UmacMs::physical_recovery`/`take_physical_recovery` expose one retained
+uncertain outcome with its actual payload and receipt reporter. It blocks further
+physical selection until the application takes recovery responsibility. The
+legacy receipt remains pending: an uncertain emission is neither a successful
+transmission nor a pre-emission rejection that could trigger automatic retries.
+This retained outcome survives reset; no uncertain payload is replaced by a
+receipt-only placeholder.
+
+Legacy native `reserved`/`traffic` and C ABI v1 remain eager selection adapters.
+C v1's fixed action layouts do not support the physical attempt/retention
+contract; receipt handles alone must not be interpreted as emission evidence.
+This API and its offline tests do not qualify RF timing or interoperability.
+
 ## Capabilities and limits
 
 | Area | Implemented | Not implemented / limits |

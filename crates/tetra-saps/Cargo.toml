@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 tetra-core = { workspace = true }
+tetra-ms-core = { workspace = true }
 tracing = { workspace = true }
 bitcode = { workspace = true }
 serde = { version = "1.0", features = ["derive"] }

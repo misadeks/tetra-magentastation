@@ -183,6 +183,7 @@ fn code(error: CmceError) -> i32 {
         CmceError::Bits(BitError::InvalidWidth) => INVALID_WIDTH,
         CmceError::Unsupported => UNSUPPORTED,
         CmceError::OutputFull => QUEUE_FULL,
+        CmceError::ReceiveOnly => crate::RECEIVE_ONLY,
     }
 }
 fn basic(input: Basic) -> Result<BasicService, i32> {
@@ -423,8 +424,12 @@ pub unsafe extern "C" fn tetra_cmce_reset(storage: *mut c_void, input: *const Co
         let own = validate_config(unsafe { &*input })?;
         // SAFETY: caller supplies initialized, exclusive storage.
         let state = unsafe { state_ptr(storage)? };
+        // SAFETY: State is initialized and exclusive.
+        let mode = unsafe { (*state).core.admission_mode() };
         // SAFETY: fixed primitive state has no Drop; complete initialization is in-place.
         unsafe { initialize(state, own) };
+        // SAFETY: Reinitialization leaves no outstanding work.
+        unsafe { (*state).core.set_admission_mode(mode) }.map_err(|_| crate::RECEIPT_BUSY)?;
         Ok(())
     })
 }
@@ -496,8 +501,23 @@ fn payload(out: &mut Action, pdu: &PackedBits) {
     out.pdu_bits = pdu.len();
     out.pdu[..pdu.as_bytes().len()].copy_from_slice(pdu.as_bytes());
 }
+/// # Safety
+/// Storage must be live, initialized, aligned and exclusively accessed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tetra_cmce_set_admission(storage: *mut c_void, mode: u32) -> i32 {
+    boundary(|| {
+        let mode = crate::admission(mode)?;
+        // SAFETY: The caller owns initialized exclusive storage.
+        unsafe { (*state_ptr(storage)?).core.set_admission_mode(mode) }.map_err(|_| crate::RECEIPT_BUSY)
+    })
+}
+
 fn action(out: &mut Action, next: CmceAction) {
     match next {
+        CmceAction::UplinkSuppressed { route } => {
+            out.kind = 6;
+            out.route = native_route(route);
+        }
         CmceAction::Uplink {
             sdu,
             route,
@@ -509,6 +529,7 @@ fn action(out: &mut Action, next: CmceAction) {
             out.flags = u32::from(stealing) | (u32::from(repeats) << 1);
             payload(out, &sdu);
         }
+
         CmceAction::Configure { id, route, basic, state } => {
             out.kind = 2;
             out.id = id;
