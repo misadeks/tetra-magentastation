@@ -5,6 +5,10 @@
 #[cfg(test)]
 extern crate std;
 
+#[cfg(doctest)]
+#[doc = include_str!("../../../docs/PORTABLE_MS.md")]
+mod portable_guide {}
+
 pub mod admission;
 pub mod cmce;
 pub mod fcs;

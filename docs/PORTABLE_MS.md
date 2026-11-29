@@ -514,8 +514,7 @@ cargo fmt --all -- --check
 The inspect-then-apply Rust example above is checked as a Markdown doctest:
 
 ```sh
-cargo build -p tetra-ms-core --locked
-rustdoc --test docs/PORTABLE_MS.md --edition 2024 --extern tetra_ms_core=target/debug/libtetra_ms_core.rlib -L dependency=target/debug/deps
+cargo test -p tetra-ms-core --doc --locked
 ```
 
 Application tests require native SoapySDR linkage, but the offline fixtures use no
