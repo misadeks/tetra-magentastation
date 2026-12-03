@@ -108,7 +108,9 @@ impl CmceMs {
             {
                 continue;
             }
-            if active.as_ref().is_some_and(|active| **active == 0 || **active != cmd.session) {
+            if active.as_ref().is_some_and(|active| **active == 0 || **active != cmd.session)
+                && !crate::net_control::channel::station_submission(&cmd.command, cmd.session)
+            {
                 continue;
             }
             if matches!(cmd.command, ControlCommand::MsUplinkSpeech { .. })
@@ -341,7 +343,9 @@ impl TetraEntityTrait for CmceMs {
             if gate.fault.load(std::sync::atomic::Ordering::Acquire) {
                 continue;
             }
-            if *active == 0 || *active != queued.session {
+            if (*active == 0 || *active != queued.session)
+                && !crate::net_control::channel::station_submission(&queued.command, queued.session)
+            {
                 continue;
             }
             endpoint.select_session(queued.session);

@@ -49,6 +49,7 @@ pub struct MmMs {
     mgmt_ctx: Option<ManagementContext>,
     restart_required: bool,
     active_scanlists: BTreeSet<String>,
+    host_manual_groups: BTreeSet<u32>,
     deferred_control: Vec<crate::net_control::channel::QueuedCommand>,
     selection_mode_manual: bool,
     camp_force_register: bool,
@@ -144,6 +145,7 @@ impl MmMs {
             mgmt_ctx: None,
             restart_required: false,
             active_scanlists,
+            host_manual_groups: BTreeSet::new(),
             deferred_control: Vec::new(),
             selection_mode_manual: false,
             camp_force_register: false,
@@ -342,8 +344,99 @@ impl MmMs {
     /// GSSIs of every active scan list (**NON-STANDARD**, Plane B superset control).
     fn desired_affiliation_set(&self) -> BTreeSet<u32> {
         let mut set = self.base_attach_groups();
+        set.extend(&self.host_manual_groups);
         set.extend(self.active_scanlist_gssis());
         set
+    }
+
+    pub fn set_initial_operator_intent(&mut self, intent: &crate::net_control::channel::HostOperatorIntent) -> Result<(), String> {
+        let desired = self.validate_host_intent(intent)?;
+        self.core
+            .configure_groups(&desired.iter().copied().collect::<Vec<_>>())
+            .map_err(Self::core_error_detail)?;
+        self.active_scanlists = intent.enabled_scanlists.iter().cloned().collect();
+        self.host_manual_groups = intent.manual_groups.iter().copied().collect();
+        self.selection_mode_manual = intent.manual_selection;
+        Ok(())
+    }
+
+    fn validate_host_intent(&self, intent: &crate::net_control::channel::HostOperatorIntent) -> Result<BTreeSet<u32>, String> {
+        let lists = intent.enabled_scanlists.iter().collect::<BTreeSet<_>>();
+        let manual = intent.manual_groups.iter().collect::<BTreeSet<_>>();
+        if lists.len() != intent.enabled_scanlists.len()
+            || manual.len() != intent.manual_groups.len()
+            || manual.iter().any(|g| **g == 0 || **g > 0xff_ffff)
+        {
+            return Err("duplicate or invalid host operator intent identities".into());
+        }
+        let mut desired = self.base_attach_groups();
+        desired.extend(intent.manual_groups.iter().copied());
+        let cfg = self.config.config();
+        for id in &intent.enabled_scanlists {
+            let list = cfg
+                .codeplug
+                .scanlist(id)
+                .ok_or_else(|| format!("operator intent references deleted scanlist '{id}'"))?;
+            desired.extend(list.talkgroups.iter().copied());
+        }
+        if desired.len() > 63 {
+            return Err("operator intent exceeds affiliation capacity".into());
+        }
+        Ok(desired)
+    }
+
+    fn poll_host_intent(&mut self, queue: &mut MessageQueue) {
+        let request = self.control.as_ref().and_then(ControlEndpoint::try_intent);
+        let Some(request) = request else {
+            return;
+        };
+        let result = if std::time::Instant::now() > request.deadline {
+            Err("host intent expired before radio admission".into())
+        } else {
+            self.apply_host_intent(&request.intent, queue)
+        };
+        let _ = request.response.try_send(result);
+    }
+
+    fn apply_host_intent(
+        &mut self,
+        intent: &crate::net_control::channel::HostOperatorIntent,
+        queue: &mut MessageQueue,
+    ) -> Result<(), String> {
+        let desired = self.validate_host_intent(intent)?;
+        let mode_changed = self.selection_mode_manual != intent.manual_selection;
+        if mode_changed {
+            self.manual_selection_allowed()?;
+            if self.config.state_read().survey.is_active() {
+                return Err("stop the current survey before changing selection mode".into());
+            }
+        }
+        let attached = self.attached_gssis.iter().copied().collect::<BTreeSet<_>>();
+        let attach = desired.difference(&attached).copied().collect::<Vec<_>>();
+        let detach = attached.difference(&desired).copied().collect::<Vec<_>>();
+        if self.reg_state == RegState::Registered && !mode_changed && (!attach.is_empty() || !detach.is_empty()) {
+            self.begin_group_amendment(queue, &attach, &detach, 0)?;
+        } else if self.reg_state != RegState::Registered || mode_changed {
+            if mode_changed && intent.manual_selection && self.reg_state == RegState::Registered {
+                self.begin_deregistration(queue);
+            }
+            self.core
+                .configure_groups(&desired.iter().copied().collect::<Vec<_>>())
+                .map_err(Self::core_error_detail)?;
+        }
+        self.active_scanlists = intent.enabled_scanlists.iter().cloned().collect();
+        self.host_manual_groups = intent.manual_groups.iter().copied().collect();
+        if mode_changed {
+            self.selection_mode_manual = intent.manual_selection;
+            self.send_lmm_to_mle(
+                queue,
+                SapMsgInner::LmmMleSelectionModeReq(LmmMleSelectionModeReq {
+                    context: None,
+                    manual: intent.manual_selection,
+                }),
+            );
+        }
+        Ok(())
     }
 
     /// Own Mobile Network Identity (MNI) as the 24-bit value carried in the
@@ -1783,10 +1876,12 @@ impl TetraEntityTrait for MmMs {
     /// commands are buffered and replayed on the first real tick. See
     /// `MmMs::poll_control_offline`.
     fn drive_offline_control(&mut self, queue: &mut MessageQueue) {
+        self.poll_host_intent(queue);
         self.poll_control_offline(queue);
     }
 
     fn tick_start(&mut self, queue: &mut MessageQueue, ts: TdmaTime) {
+        self.poll_host_intent(queue);
         self.poll_control(queue);
         // A first/recovered clock contributes one slot, not the unsynchronized
         // interval. Duplicate or backwards clock corrections add no protocol time.

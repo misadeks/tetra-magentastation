@@ -81,7 +81,7 @@ pub enum ServerFrame {
     },
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CallSnapshot {
     pub call_identifier: u16,
     #[serde(with = "CallStateWire")]
@@ -160,6 +160,7 @@ pub struct Boundary {
     generation: u64,
     sequence: u64,
     ready: bool,
+    stop_requests: Receiver<StopRequest>,
 }
 
 pub struct NetworkSide {
@@ -167,6 +168,14 @@ pub struct NetworkSide {
     snapshots: Sender<(u64, String)>,
     output: Receiver<ServerFrame>,
     speech: Receiver<(Instant, ServerFrame)>,
+    stop_requests: Sender<StopRequest>,
+}
+
+struct StopRequest {
+    allow_disruption: bool,
+    deadline: Instant,
+    running: Arc<AtomicBool>,
+    response: Sender<Result<(), String>>,
 }
 
 pub fn interface_channel(telemetry: TelemetrySource) -> (Boundary, NetworkSide) {
@@ -174,6 +183,7 @@ pub fn interface_channel(telemetry: TelemetrySource) -> (Boundary, NetworkSide) 
     let (snapshot_tx, snapshot_rx) = bounded(8);
     let (out_tx, out_rx) = bounded(256);
     let (speech_tx, speech_rx) = bounded(2);
+    let (stop_tx, stop_rx) = bounded(8);
     (
         Boundary {
             gate: gate.clone(),
@@ -185,17 +195,78 @@ pub fn interface_channel(telemetry: TelemetrySource) -> (Boundary, NetworkSide) 
             generation: 0,
             sequence: 0,
             ready: false,
+            stop_requests: stop_rx,
         },
         NetworkSide {
             gate,
             snapshots: snapshot_tx,
             output: out_rx,
             speech: speech_rx,
+            stop_requests: stop_tx,
         },
     )
 }
 
+impl NetworkSide {
+    pub fn request_stop(&self, allow_disruption: bool, running: Arc<AtomicBool>) -> Result<Receiver<Result<(), String>>, String> {
+        let (response, receiver) = bounded(1);
+        self.stop_requests
+            .try_send(StopRequest {
+                allow_disruption,
+                deadline: Instant::now() + std::time::Duration::from_secs(1),
+                running,
+                response,
+            })
+            .map_err(|_| "radio stop-admission queue full or closed")?;
+        Ok(receiver)
+    }
+
+    /// Host-only bridge. The observer remains connected independently of an MMI.
+    pub fn set_controller(&self, generation: u64) {
+        *self.gate.active.write().expect("session gate poisoned") = generation;
+    }
+
+    pub fn request_snapshot(&self, observer: String) -> Result<(), String> {
+        self.snapshots
+            .try_send((self.gate.current(), observer))
+            .map_err(|_| "snapshot queue full or closed".to_string())
+    }
+
+    pub fn try_frame(&self) -> Option<ServerFrame> {
+        self.output.try_recv().ok()
+    }
+
+    pub fn try_speech(&self) -> Option<(Instant, ServerFrame)> {
+        self.speech.try_recv().ok()
+    }
+
+    pub fn failed(&self) -> bool {
+        self.gate.fault.load(Ordering::Acquire)
+    }
+}
+
 impl Boundary {
+    pub(crate) fn admit_stop(&mut self, busy: bool) -> bool {
+        let Ok(request) = self.stop_requests.try_recv() else {
+            return false;
+        };
+        if Instant::now() > request.deadline {
+            let _ = request
+                .response
+                .try_send(Err("radio stop-admission expired before execution".into()));
+            return false;
+        }
+        if busy && !request.allow_disruption {
+            let _ = request
+                .response
+                .try_send(Err("active or pending call prevents nondisruptive restart".into()));
+            return false;
+        }
+        request.running.store(false, Ordering::Release);
+        let _ = request.response.try_send(Ok(()));
+        true
+    }
+
     pub fn gate(&self) -> SessionGate {
         self.gate.clone()
     }

@@ -9,6 +9,32 @@ use tetra_core::tetra_entities::TetraEntity;
 use crate::net_control::commands::{ControlCommand, ControlResponse};
 
 pub const CONTROL_QUEUE_CAPACITY: usize = 64;
+pub const STATION_SESSION: u64 = u64::MAX;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostOperatorIntent {
+    pub enabled_scanlists: Vec<String>,
+    pub manual_groups: Vec<u32>,
+    pub manual_selection: bool,
+}
+
+pub(crate) struct HostIntentRequest {
+    pub intent: HostOperatorIntent,
+    pub deadline: Instant,
+    pub response: Sender<Result<(), String>>,
+}
+
+pub fn station_submission(command: &ControlCommand, session: u64) -> bool {
+    session == STATION_SESSION
+        && matches!(
+            command,
+            ControlCommand::TnsdsSendMessage { .. }
+                | ControlCommand::TnsdsUnitdata { .. }
+                | ControlCommand::TnsdsStatus { .. }
+                | ControlCommand::TnsdsSendReport { .. }
+        )
+}
 
 // ---------------------------------------------------------------------------
 // CommandDispatcher  (worker side of a per‑entity link)
@@ -19,11 +45,26 @@ pub const CONTROL_QUEUE_CAPACITY: usize = 64;
 
 pub struct CommandDispatcher {
     cmd_tx: Sender<QueuedCommand>,
+    speech_tx: Sender<QueuedCommand>,
     resp_rx: Receiver<(u64, ControlResponse)>,
     resp_closed: Cell<bool>,
+    intent_tx: Sender<HostIntentRequest>,
 }
 
 impl CommandDispatcher {
+    /// Private host authority, deliberately not a ControlCommand wire variant.
+    pub fn try_send_intent(&self, intent: HostOperatorIntent) -> Result<Receiver<Result<(), String>>, String> {
+        let (response, receiver) = bounded(1);
+        self.intent_tx
+            .try_send(HostIntentRequest {
+                intent,
+                deadline: Instant::now() + Duration::from_secs(1),
+                response,
+            })
+            .map_err(|_| "host intent queue full or closed")?;
+        Ok(receiver)
+    }
+
     /// Submit a command, logging failure for local callers without a reply path.
     #[inline]
     pub fn send(&self, command: ControlCommand) {
@@ -37,7 +78,12 @@ impl CommandDispatcher {
     }
 
     pub fn try_send_session(&self, command: ControlCommand, session: u64) -> Result<(), TrySendError<ControlCommand>> {
-        self.cmd_tx
+        let sender = if matches!(command, ControlCommand::MsUplinkSpeech { .. }) {
+            &self.speech_tx
+        } else {
+            &self.cmd_tx
+        };
+        sender
             .try_send(QueuedCommand {
                 command,
                 session,
@@ -90,9 +136,11 @@ impl CommandDispatcher {
 
 pub struct ControlEndpoint {
     cmd_rx: Receiver<QueuedCommand>,
+    speech_rx: Receiver<QueuedCommand>,
     resp_tx: Sender<(u64, ControlResponse)>,
     pub(crate) gate: Option<crate::ms_interface::SessionGate>,
     session: Cell<u64>,
+    intent_rx: Receiver<HostIntentRequest>,
 }
 
 pub(crate) struct QueuedCommand {
@@ -102,12 +150,16 @@ pub(crate) struct QueuedCommand {
 }
 
 impl ControlEndpoint {
+    pub(crate) fn try_intent(&self) -> Option<HostIntentRequest> {
+        self.intent_rx.try_recv().ok()
+    }
+
     pub fn set_session_gate(&mut self, gate: crate::ms_interface::SessionGate) {
         self.gate = Some(gate);
     }
 
     pub(crate) fn try_recv_owned(&self) -> Option<QueuedCommand> {
-        self.cmd_rx.try_recv().ok()
+        self.cmd_rx.try_recv().or_else(|_| self.speech_rx.try_recv()).ok()
     }
 
     pub(crate) fn select_session(&self, session: u64) {
@@ -171,18 +223,24 @@ impl ControlEndpoint {
 /// - The **endpoint** (entity side) receives [`ControlCommand`]s and sends [`ControlResponse`]s.
 pub fn make_control_link() -> (CommandDispatcher, ControlEndpoint) {
     let (cmd_tx, cmd_rx) = bounded(CONTROL_QUEUE_CAPACITY);
+    let (speech_tx, speech_rx) = bounded(2);
+    let (intent_tx, intent_rx) = bounded(8);
     let (resp_tx, resp_rx) = bounded(CONTROL_QUEUE_CAPACITY * 2);
     (
         CommandDispatcher {
             cmd_tx,
+            speech_tx,
             resp_rx,
             resp_closed: Cell::new(false),
+            intent_tx,
         },
         ControlEndpoint {
             cmd_rx,
+            speech_rx,
             resp_tx,
             gate: None,
             session: Cell::new(0),
+            intent_rx,
         },
     )
 }

@@ -161,6 +161,25 @@ impl CcMsSubentity {
                 CmceAction::Speech(_) => {}
                 CmceAction::Call { change, id, new_id } => {
                     use tetra_ms_core::cmce::CallChange;
+                    if let Some(sink) = &self.telemetry {
+                        use crate::net_telemetry::channel::{CallChange as RecordChange, RecordingEvent};
+                        let record_change = match change {
+                            CallChange::Created => RecordChange::Created,
+                            CallChange::Removed => RecordChange::Removed,
+                            CallChange::Rekeyed => RecordChange::Rekeyed,
+                        };
+                        let snapshot = self
+                            .interface_calls()
+                            .0
+                            .into_iter()
+                            .find(|call| call.call_identifier == if matches!(change, CallChange::Rekeyed) { new_id } else { id });
+                        sink.record(RecordingEvent::Call {
+                            change: record_change,
+                            call_identifier: id,
+                            new_call_identifier: new_id,
+                            snapshot,
+                        });
+                    }
                     match change {
                         CallChange::Created | CallChange::Removed => {
                             self.audio.remove(&id);

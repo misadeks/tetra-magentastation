@@ -144,7 +144,7 @@ impl<T: NetworkTransport> ControlWorker<T> {
 
     /// Determine which entity should handle a given command.
     /// Placeholder routing — will be extended as real commands are defined.
-    pub(crate) fn route_control_command(command: &ControlCommand) -> TetraEntity {
+    pub fn route_control_command(command: &ControlCommand) -> TetraEntity {
         match command {
             ControlCommand::SendSds { .. } => TetraEntity::Cmce,
             ControlCommand::CommandA { .. } => TetraEntity::Mm,

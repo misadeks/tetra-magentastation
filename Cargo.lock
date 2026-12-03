@@ -756,17 +756,24 @@ name = "magentastation"
 version = "0.5.9"
 dependencies = [
  "clap",
+ "crossbeam-channel",
  "ctrlc",
+ "libc",
  "rustls",
+ "rustls-pemfile",
+ "serde",
  "serde_json",
  "tetra-config",
  "tetra-core",
  "tetra-entities",
  "tetra-saps",
+ "tetra-station",
+ "toml",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
  "tungstenite",
+ "uuid",
 ]
 
 [[package]]

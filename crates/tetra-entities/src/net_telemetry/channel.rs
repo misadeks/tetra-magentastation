@@ -7,6 +7,28 @@ use std::time::{Duration, Instant};
 
 use crate::net_telemetry::events::TelemetryEvent;
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RecordingEvent {
+    Telemetry {
+        payload: TelemetryEvent,
+    },
+    Call {
+        change: CallChange,
+        call_identifier: u16,
+        new_call_identifier: u16,
+        snapshot: Option<crate::ms_interface::CallSnapshot>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallChange {
+    Created,
+    Removed,
+    Rekeyed,
+}
+
 // ---------------------------------------------------------------------------
 // TelemetrySink  (cloneable, push‑only handle given to entities)
 //
@@ -21,6 +43,8 @@ use crate::net_telemetry::events::TelemetryEvent;
 pub struct TelemetrySink {
     tx: Sender<(Instant, TelemetryEvent)>,
     overflow: Arc<AtomicBool>,
+    recording: Option<Sender<(Instant, RecordingEvent)>>,
+    recording_dropped: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl TelemetrySink {
@@ -29,9 +53,20 @@ impl TelemetrySink {
     #[inline]
     pub fn send(&self, event: TelemetryEvent) {
         let critical = !matches!(event, TelemetryEvent::MsSpeechFrame { .. });
+        if critical {
+            self.record(RecordingEvent::Telemetry { payload: event.clone() });
+        }
         if self.tx.try_send((Instant::now(), event)).is_err() && critical {
             self.overflow.store(true, Ordering::Release);
             tracing::warn!("Critical telemetry overflow: controller must resnapshot");
+        }
+    }
+
+    pub fn record(&self, event: RecordingEvent) {
+        if let Some(recording) = &self.recording
+            && recording.try_send((Instant::now(), event)).is_err()
+        {
+            self.recording_dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -95,9 +130,39 @@ pub fn telemetry_channel() -> (TelemetrySink, TelemetrySource) {
         TelemetrySink {
             tx,
             overflow: overflow.clone(),
+            recording: None,
+            recording_dropped: Arc::default(),
         },
         TelemetrySource { rx, overflow },
     )
+}
+
+/// A separate semantic recording queue, populated before subscriber delivery.
+/// The consumer must expose dropped records; this never blocks the RF thread.
+pub struct RecordingSource {
+    rx: Receiver<(Instant, RecordingEvent)>,
+    dropped: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl RecordingSource {
+    pub fn try_recv(&self) -> Option<(Instant, RecordingEvent)> {
+        self.rx.try_recv().ok()
+    }
+
+    pub fn take_dropped(&self) -> u64 {
+        self.dropped.swap(0, Ordering::AcqRel)
+    }
+}
+
+pub fn recorded_telemetry_channel() -> (TelemetrySink, TelemetrySource, RecordingSource) {
+    let (mut sink, source) = telemetry_channel();
+    let (tx, rx) = bounded(512);
+    sink.recording = Some(tx);
+    let recording = RecordingSource {
+        rx,
+        dropped: sink.recording_dropped.clone(),
+    };
+    (sink, source, recording)
 }
 
 // ---------------------------------------------------------------------------
@@ -107,6 +172,24 @@ pub fn telemetry_channel() -> (TelemetrySink, TelemetrySource) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recorder_precedes_lossy_subscriber_and_reports_its_own_overflow() {
+        let (sink, source, recording) = recorded_telemetry_channel();
+        for issi in 0..257 {
+            sink.send(TelemetryEvent::MsRegistration { issi });
+        }
+        assert!(source.take_overflow());
+        let recorded = std::iter::from_fn(|| recording.try_recv()).count();
+        assert_eq!(recorded, 257, "subscriber overflow must not erase a semantic record");
+        for issi in 0..513 {
+            sink.record(RecordingEvent::Telemetry {
+                payload: TelemetryEvent::MsRegistration { issi },
+            });
+        }
+        assert_eq!(recording.take_dropped(), 1);
+        assert_eq!(recording.take_dropped(), 0);
+    }
 
     #[test]
     fn test_send_two_events() {

@@ -1,0 +1,1038 @@
+use super::{
+    ipc,
+    service::{ApiError, ApiRequest, ApiResult, Role, Service},
+    supervisor::{Notice, Target},
+};
+use crossbeam_channel::Receiver;
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use tetra_station::{Error, RevisionToken, StationDocument, Store, TargetProfile, bootstrap::HostConfig, compile, store::ApplySelection};
+
+struct Stage {
+    session: String,
+    base: RevisionToken,
+    document: StationDocument,
+    created: Instant,
+}
+
+pub struct Worker {
+    config: HostConfig,
+    store: Option<Store>,
+    service: Service,
+    stages: HashMap<String, Stage>,
+    target: TargetProfile,
+    history: super::history::History,
+    current_intent: Option<tetra_station::shared::OperatorState>,
+}
+
+pub fn decode<T: DeserializeOwned>(value: Value) -> Result<T, ApiError> {
+    serde_json::from_value(value).map_err(|_| ApiError::new("invalid_request", "arguments do not match the typed operation schema"))
+}
+
+pub fn storage_error(error: Error) -> ApiError {
+    match error {
+        Error::Conflict => ApiError::new("conflict", "saved revision or record version changed"),
+        Error::Validation(message) => ApiError::new("validation_failed", message),
+        Error::NotFound => ApiError::new("not_found", "record or revision not found"),
+        Error::TooLate => ApiError::new("too_late", "submission is no longer in cancellable host custody"),
+        Error::ResyncRequired => ApiError::new("resync_required", "history cursor expired; take a new snapshot"),
+        Error::BindingMismatch => ApiError::new("resync_required", "store identity or recovery epoch changed; reload the station"),
+        Error::Quota(message) => ApiError::new("quota_exceeded", message),
+        other => ApiError::new("store_unavailable", other.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Empty {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DocumentArgs {
+    document: StationDocument,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevisionArgs {
+    revision: RevisionToken,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApplyArgs {
+    revision: RevisionToken,
+    #[serde(default)]
+    allow_disruption: bool,
+}
+
+impl Worker {
+    pub fn spawn(
+        config: HostConfig,
+        service: Service,
+        requests: Receiver<ApiRequest>,
+        notices: Receiver<Notice>,
+        running: Arc<AtomicBool>,
+    ) -> thread::JoinHandle<()> {
+        thread::spawn(move || {
+            let mut worker = Self {
+                config,
+                store: None,
+                service,
+                stages: HashMap::new(),
+                target: TargetProfile::default(),
+                history: Default::default(),
+                current_intent: None,
+            };
+            match Store::open(&worker.config.storage.database, &worker.config.storage.binding) {
+                Ok(store) => {
+                    worker.store = Some(store);
+                    if let Some(store) = &mut worker.store
+                        && let Err(error) = worker.history.recover(store, &worker.service)
+                    {
+                        worker.unavailable(storage_error(error));
+                        worker.store = None;
+                    }
+                    worker.refresh_storage();
+                    if let Err(error) = worker.start_boot() {
+                        worker.service.broadcast("engine", json!({"state":"fault","reason":error.message}));
+                        let mut engine = worker.service.supervisor.state.lock().unwrap();
+                        engine.state = "fault".into();
+                        engine.reason = Some(error.message);
+                    }
+                }
+                Err(error) => worker.unavailable(storage_error(error)),
+            }
+            while running.load(Ordering::Acquire) {
+                for notice in notices.try_iter().take(4) {
+                    worker.notice(notice);
+                }
+                if let Ok(request) = requests.recv_timeout(Duration::from_millis(5)) {
+                    if !worker.service.authorized(&request.session, Role::Management) {
+                        let _ = request
+                            .response
+                            .try_send(Err(ApiError::new("forbidden", "management session is no longer authorized")));
+                        continue;
+                    }
+                    let result = worker.request(&request.session, &request.op, request.args);
+                    if let Err(error) = &result
+                        && error.code == "store_unavailable"
+                    {
+                        worker.unavailable(error.clone());
+                    }
+                    let _ = request.response.try_send(result);
+                }
+                worker.stages.retain(|_, stage| stage.created.elapsed() < Duration::from_secs(300));
+                if let Some(store) = &mut worker.store
+                    && let Err(error) = worker.history.dispatch(store, &worker.service)
+                {
+                    worker.recording_failure(error);
+                }
+            }
+            // The supervisor is joined by the host before this worker exits.
+            for notice in notices.try_iter() {
+                worker.notice(notice);
+            }
+        })
+    }
+
+    fn store(&self) -> Result<&Store, ApiError> {
+        self.store
+            .as_ref()
+            .ok_or_else(|| ApiError::new("store_unavailable", "station storage requires explicit initialization or recovery"))
+    }
+    fn store_mut(&mut self) -> Result<&mut Store, ApiError> {
+        self.store
+            .as_mut()
+            .ok_or_else(|| ApiError::new("store_unavailable", "station storage requires explicit initialization or recovery"))
+    }
+
+    fn unavailable(&mut self, error: ApiError) {
+        *self.service.storage.lock().unwrap() = json!({"state":"unavailable","reason":error.message,"heads":null});
+        self.service.revoke("storage unavailable");
+        let _ = self.service.supervisor.stop();
+        self.service.broadcast("health", self.service.health());
+    }
+
+    fn refresh_storage(&self) {
+        let result = self.store().and_then(|store| store.heads().map_err(storage_error));
+        *self.service.storage.lock().unwrap() = match result {
+            Ok(heads) => json!({"state":"ready","reason":null,"heads":heads}),
+            Err(error) => json!({"state":"unavailable","reason":error.message,"heads":null}),
+        };
+    }
+
+    fn target(&self, revision: &RevisionToken, operation_id: String) -> Result<Target, ApiError> {
+        let document = self.store()?.read_revision(revision).map_err(storage_error)?;
+        let compiled = compile(&document, &self.target).map_err(storage_error)?;
+        let intent = self
+            .current_intent
+            .as_ref()
+            .map(|state| runtime_intent(&document, state))
+            .transpose()?;
+        Ok(Target {
+            revision: serde_json::to_value(revision).map_err(|_| ApiError::new("internal", "cannot encode revision"))?,
+            engine_toml: compiled.engine_toml,
+            fingerprint: compiled.engine_fingerprint,
+            operation_id,
+            intent,
+        })
+    }
+
+    fn start_boot(&mut self) -> ApiResult {
+        let heads = self.store()?.heads().map_err(storage_error)?;
+        if self.current_intent.is_none() {
+            let record = self.store()?.operator_state().map_err(storage_error)?;
+            let document = self.store()?.read_revision(&heads.boot_selected).map_err(storage_error)?;
+            let intent = if record.state.resume_on_cold_boot {
+                record.state.clone()
+            } else {
+                tetra_station::shared::OperatorState {
+                    enabled_scanlists: document.codeplug.startup.enabled_scanlists.clone(),
+                    ..Default::default()
+                }
+            };
+            runtime_intent(&document, &intent)?;
+            if intent != record.state {
+                self.store_mut()?
+                    .update_operator(record.version, &intent, &document)
+                    .map_err(storage_error)?;
+            }
+            self.current_intent = Some(intent);
+        }
+        let selection = match self.store()?.applying().map_err(storage_error)? {
+            Some(selection) => selection,
+            None => {
+                let id = uuid::Uuid::new_v4().to_string();
+                self.store_mut()?.select_apply(&heads.boot_selected, &id).map_err(storage_error)?
+            }
+        };
+        let target = self.target(&selection.revision, selection.operation_id.clone())?;
+        self.service
+            .supervisor
+            .start(target)
+            .map_err(|e| ApiError::new("engine_unavailable", e))?;
+        Ok(json!({"revision":selection.revision,"operation_id":selection.operation_id,"state":"applying"}))
+    }
+
+    fn notice(&mut self, notice: Notice) {
+        match notice {
+            Notice::Ready { target, generation } => {
+                let result = (|| {
+                    let revision: RevisionToken = decode(target.revision.clone())?;
+                    self.store_mut()?.pin_engine_revision(Some(&revision)).map_err(storage_error)?;
+                    let selection = ApplySelection {
+                        operation_id: target.operation_id,
+                        revision,
+                        engine_fingerprint: target.fingerprint,
+                    };
+                    self.store_mut()?.record_initialized(&selection).map_err(storage_error)?;
+                    Ok::<_, ApiError>(())
+                })();
+                if let Err(error) = result {
+                    self.unavailable(error);
+                } else {
+                    self.refresh_storage();
+                    self.service.broadcast(
+                        "engine",
+                        json!({"state":"ready","engine_generation":generation,"active":self.service.supervisor.snapshot().active}),
+                    );
+                    self.service.broadcast("configuration", self.service.status());
+                }
+            }
+            Notice::Interrupted { generation, reason } => {
+                self.service.revoke(&reason);
+                self.service.recording_unknown.store(true, Ordering::Release);
+                if let Some(store) = &mut self.store
+                    && let Err(error) = store.pin_engine_revision(None)
+                {
+                    self.recording_failure(error);
+                }
+                if let Some(store) = &mut self.store
+                    && let Err(error) = self.history.interrupted(store, &self.service, generation, &reason)
+                {
+                    self.recording_failure(error);
+                }
+                self.service.broadcast(
+                    "engine",
+                    json!({"state":"interrupted","engine_generation":generation,"reason":reason}),
+                );
+            }
+            Notice::Event { generation, event } => match event {
+                ipc::FromEngine::Frame { payload } if !matches!(payload, tetra_entities::ms_interface::ServerFrame::Snapshot { .. }) => {
+                    self.service
+                        .broadcast("radio.event", json!({"engine_generation":generation,"payload":payload}));
+                }
+                ipc::FromEngine::Response { id, lease, payload } => {
+                    if self.store.is_some() && !id.contains(':') {
+                        let result = self.history.response(self.store.as_mut().unwrap(), &self.service, &id, payload);
+                        if let Err(error) = result {
+                            self.recording_failure(error);
+                        }
+                        self.history_changed();
+                    } else if let Some((session, command_id)) = id.split_once(':') {
+                        self.service.direct(
+                            session,
+                            "radio.response",
+                            json!({"command_id":command_id,"lease":lease,"payload":payload}),
+                        );
+                    }
+                }
+                ipc::FromEngine::Rejected { id, code } => {
+                    if self.store.is_some() && !id.contains(':') {
+                        let result = self.history.rejected(self.store.as_mut().unwrap(), &self.service, &id, &code);
+                        if let Err(error) = result {
+                            self.recording_failure(error);
+                        }
+                        self.history_changed();
+                    } else if let Some((session, command_id)) = id.split_once(':') {
+                        self.service.direct(
+                            session,
+                            "radio.response",
+                            json!({"command_id":command_id,"error":{"code":code,"message":"engine rejected command"}}),
+                        );
+                    }
+                }
+                ipc::FromEngine::Gap { count } => {
+                    self.service.recording_dropped.fetch_add(count, Ordering::AcqRel);
+                    self.service.broadcast("history", json!({"gap":true,"known_dropped":count}));
+                    if let Some(store) = &mut self.store
+                        && let Err(error) = self
+                            .history
+                            .gap(store, &self.service, Some(count), "bounded engine recording queue overflow")
+                    {
+                        self.recording_failure(error);
+                    }
+                }
+                ipc::FromEngine::Record { payload, observed_ms } => {
+                    if let Some(store) = &mut self.store {
+                        let result = self.history.record(store, &self.service, generation, payload, observed_ms);
+                        if let Err(error) = result {
+                            self.recording_failure(error);
+                        } else {
+                            self.history_changed();
+                        }
+                    }
+                }
+                ipc::FromEngine::Operation { payload, operation_id } => {
+                    self.service.broadcast("radio.operation",json!({
+                        "engine_generation":generation,"operation_id":operation_id.as_deref().map(|id|id.split_once(':').map_or(id,|(_,id)|id)),
+                        "outcome":payload
+                    }));
+                }
+
+                _ => {}
+            },
+        }
+    }
+
+    fn history_changed(&self) {
+        if let Some(store) = &self.store
+            && let Ok(sync) = store.sync_status()
+        {
+            self.service.broadcast("history", json!({"head":sync.head}));
+        }
+    }
+
+    fn recording_failure(&mut self, error: Error) {
+        let error = storage_error(error);
+        self.service.recording_unknown.store(true, Ordering::Release);
+        self.service.recording_dropped.fetch_add(1, Ordering::AcqRel);
+        self.service.broadcast("history", json!({"gap":true,"reason":error.message}));
+        if error.code == "store_unavailable" {
+            self.unavailable(error);
+        }
+    }
+
+    fn validation(&self, document: &StationDocument) -> Value {
+        match compile(document, &self.target) {
+            Ok(compiled) => {
+                let state = self.service.supervisor.snapshot();
+                let digest = state.active.as_ref().and_then(|active| active["engine_fingerprint"].as_str());
+                json!({"valid":true,"errors":[],"warnings":compiled.warnings,
+                    "engine_fingerprint":compiled.engine_fingerprint,
+                    "restart_required":state.state!="ready"||digest!=Some(compiled.engine_fingerprint.as_str())})
+            }
+            Err(error) => json!({"valid":false,"errors":[{"path":"$","message":storage_error(error).message}],
+                "warnings":[],"engine_fingerprint":null,"restart_required":null}),
+        }
+    }
+
+    fn stage(&mut self, session: &str, document: StationDocument, base: RevisionToken) -> ApiResult {
+        let current = self.store()?.heads().map_err(storage_error)?.saved;
+        if current != base {
+            return Err(ApiError::new("conflict", "stage base is not the current saved revision"));
+        }
+        let validation = self.validation(&document);
+        if validation["valid"] != true {
+            let mut error = ApiError::new("validation_failed", "candidate could not be compiled");
+            error.details = Some(json!({"validation":validation}));
+            return Err(error);
+        }
+        self.stages.retain(|_, stage| stage.session != session);
+        if self.stages.len() >= 16 {
+            return Err(ApiError::new("busy", "stage capacity reached"));
+        }
+        let before = self.store()?.read_revision(&base).map_err(storage_error)?;
+        let diff = changed_paths(
+            &serde_json::to_value(before).map_err(|_| ApiError::new("internal", "cannot encode diff"))?,
+            &serde_json::to_value(&document).map_err(|_| ApiError::new("internal", "cannot encode diff"))?,
+        );
+        let id = uuid::Uuid::new_v4().to_string();
+        self.stages.insert(
+            id.clone(),
+            Stage {
+                session: session.into(),
+                base: base.clone(),
+                document: document.clone(),
+                created: Instant::now(),
+            },
+        );
+        Ok(
+            json!({"stage_id":id,"base_revision":base,"restart_required":validation["restart_required"],
+            "validation":validation,"diff":{"changed_paths":diff},"document":document}),
+        )
+    }
+
+    fn config_read(&self, revision: Option<RevisionToken>) -> ApiResult {
+        let heads = self.store()?.heads().map_err(storage_error)?;
+        let revision = revision.unwrap_or(heads.saved);
+        let document = self.store()?.read_revision(&revision).map_err(storage_error)?;
+        let engine = self.service.supervisor.snapshot();
+        Ok(json!({"revision":revision,"document":document,"boot_selected":heads.boot_selected,
+            "active":engine.active,"applying":engine.applying,"last_good":heads.last_good}))
+    }
+
+    fn apply(&mut self, args: ApplyArgs) -> ApiResult {
+        let engine = self.service.supervisor.snapshot();
+        if matches!(engine.state.as_str(), "starting" | "stopping") || engine.applying.is_some() {
+            return Err(ApiError::new("busy", "an engine lifecycle operation is already in progress"));
+        }
+        if !args.allow_disruption && (!engine.calls.is_empty() || engine.pending_originations != 0) {
+            return Err(ApiError::new("busy", "active or pending call prevents nondisruptive Apply"));
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let target = self.target(&args.revision, id.clone())?;
+        let same = engine.state == "ready"
+            && engine.active.as_ref().and_then(|active| active["engine_fingerprint"].as_str()) == Some(&target.fingerprint);
+        if !same && engine.state == "ready" {
+            self.service
+                .supervisor
+                .quiesce(args.allow_disruption)
+                .map_err(|e| ApiError::new("busy", e))?;
+        }
+        let selection = self.store_mut()?.select_apply(&args.revision, &id).map_err(storage_error)?;
+        if same {
+            if let Err(reason) = self.service.supervisor.publish_metadata(target) {
+                let _ = self.store_mut()?.fail_apply(&selection);
+                return Err(ApiError::new("engine_unavailable", reason));
+            }
+            self.store_mut()?.record_initialized(&selection).map_err(storage_error)?;
+        } else {
+            self.service.revoke("configuration activation");
+            if let Err(reason) = self.service.supervisor.start(target) {
+                let _ = self.store_mut()?.fail_apply(&selection);
+                return Err(ApiError::new("engine_unavailable", reason));
+            }
+        }
+        self.refresh_storage();
+        self.service.broadcast("configuration", self.service.status());
+        Ok(json!({"revision":args.revision,"operation_id":id,"state":if same{"active"}else{"applying"}}))
+    }
+
+    fn backup_path(&self, id: &str) -> Result<PathBuf, ApiError> {
+        let uuid = uuid::Uuid::parse_str(id).map_err(|_| ApiError::new("invalid_request", "backup ID must be server-generated UUID"))?;
+        let directory = self
+            .config
+            .recovery
+            .backup_directory
+            .as_ref()
+            .ok_or_else(|| ApiError::new("unsupported", "backup directory is not configured"))?;
+        Ok(directory.join(format!("{uuid}.sqlite")))
+    }
+
+    fn request(&mut self, session: &str, op: &str, args: Value) -> ApiResult {
+        match op {
+            "config.read" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Args {
+                    revision: Option<RevisionToken>,
+                }
+                self.config_read(decode::<Args>(args)?.revision)
+            }
+            "config.validate" => Ok(self.validation(&decode::<DocumentArgs>(args)?.document)),
+            "config.stage" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Args {
+                    document: StationDocument,
+                    base_revision: RevisionToken,
+                }
+                let args: Args = decode(args)?;
+                self.stage(session, args.document, args.base_revision)
+            }
+            "config.commit" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Args {
+                    stage_id: String,
+                    expected_revision: RevisionToken,
+                }
+                let args: Args = decode(args)?;
+                let stage = self
+                    .stages
+                    .get(&args.stage_id)
+                    .ok_or_else(|| ApiError::new("not_found", "stage expired or not found"))?;
+                if stage.session != session {
+                    return Err(ApiError::new("forbidden", "stage belongs to another session"));
+                }
+                if stage.base != args.expected_revision {
+                    return Err(ApiError::new("conflict", "commit revision differs from stage base"));
+                }
+                let document = stage.document.clone();
+                let target = self.target.clone();
+                let revision = self
+                    .store_mut()?
+                    .commit(&args.expected_revision, &document, &target, &args.stage_id)
+                    .map_err(storage_error)?;
+                self.refresh_storage();
+                self.service.broadcast("configuration", json!({"saved":revision}));
+                Ok(json!({"revision":revision,"document":document}))
+            }
+            "config.apply" => self.apply(decode(args)?),
+            "config.select_startup" => {
+                let revision = decode::<RevisionArgs>(args)?.revision;
+                self.store_mut()?.select_startup(&revision).map_err(storage_error)?;
+                self.refresh_storage();
+                self.service.broadcast("configuration", self.service.status());
+                Ok(json!({"boot_selected":revision}))
+            }
+            "engine.start" => {
+                let _: Empty = decode(args)?;
+                if matches!(self.service.supervisor.snapshot().state.as_str(), "ready" | "starting" | "stopping") {
+                    return Err(ApiError::new("busy", "engine is already running or changing state"));
+                }
+                self.start_boot()
+            }
+            "engine.stop" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Args {
+                    #[serde(default)]
+                    allow_disruption: bool,
+                }
+                let args: Args = decode(args)?;
+                let engine = self.service.supervisor.snapshot();
+                if !args.allow_disruption && (!engine.calls.is_empty() || engine.pending_originations != 0) {
+                    return Err(ApiError::new("busy", "active call prevents stop"));
+                }
+                self.service.revoke("engine stop requested");
+                if engine.state == "ready" {
+                    self.service
+                        .supervisor
+                        .quiesce(args.allow_disruption)
+                        .map_err(|e| ApiError::new("busy", e))?;
+                }
+                self.service.supervisor.stop().map_err(|e| ApiError::new("engine_unavailable", e))?;
+                Ok(json!({"state":"stopping"}))
+            }
+            "store.initialize" => {
+                let document = decode::<DocumentArgs>(args)?.document;
+                if self.store.is_some() {
+                    return Err(ApiError::new("conflict", "station is already initialized"));
+                }
+                let store = Store::initialize(&self.config.storage.database, &self.config.storage.binding, &document, &self.target)
+                    .map_err(storage_error)?;
+                self.store = Some(store);
+                self.refresh_storage();
+                Ok(json!({"heads":self.store()?.heads().map_err(storage_error)?,"requires_engine_start":true}))
+            }
+            "store.finalize_initialization" | "store.adopt" => {
+                let _: Empty = decode(args)?;
+                if self.store.is_some() {
+                    return Err(ApiError::new("conflict", "station is already open"));
+                }
+                let open = if op == "store.adopt" {
+                    Store::adopt
+                } else {
+                    Store::finalize_initialization
+                };
+                self.store = Some(open(&self.config.storage.database, &self.config.storage.binding).map_err(storage_error)?);
+                self.refresh_storage();
+                Ok(json!({"heads":self.store()?.heads().map_err(storage_error)?,"requires_engine_start":true}))
+            }
+            "maintenance.export" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Args {
+                    format: String,
+                    revision: Option<RevisionToken>,
+                }
+                let args: Args = decode(args)?;
+                let revision = args.revision.unwrap_or(self.store()?.heads().map_err(storage_error)?.saved);
+                let document = self.store()?.read_revision(&revision).map_err(storage_error)?;
+                let result = match args.format.as_str() {
+                    "station_json" => serde_json::to_value(&document).map_err(|_| ApiError::new("internal", "cannot encode station"))?,
+                    "legacy_toml" => Value::String(tetra_station::compiler::export_legacy(&document).map_err(storage_error)?.toml),
+                    "codeplug_json" => serde_json::to_value(document.portable_codeplug())
+                        .map_err(|_| ApiError::new("internal", "cannot encode codeplug"))?,
+                    _ => return Err(ApiError::new("invalid_request", "format must be station_json or legacy_toml")),
+                };
+                Ok(json!({"format":args.format,"document":result,"revision":revision}))
+            }
+            "maintenance.import" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Args {
+                    format: String,
+                    document: Value,
+                    base_revision: RevisionToken,
+                }
+                let args: Args = decode(args)?;
+                let (document, warnings) = match args.format.as_str() {
+                    "station_json" => (decode::<StationDocument>(args.document)?, Vec::new()),
+                    "legacy_toml" => {
+                        let text = args
+                            .document
+                            .as_str()
+                            .ok_or_else(|| ApiError::new("invalid_request", "legacy document must be TOML string"))?;
+                        let import = tetra_station::import_legacy(text).map_err(storage_error)?;
+                        (import.document, import.warnings)
+                    }
+                    "codeplug_json" => {
+                        let portable: tetra_station::model::PortableCodeplug = decode(args.document)?;
+                        if portable.schema_version != 1 {
+                            return Err(ApiError::new("validation_failed", "unsupported portable codeplug version"));
+                        }
+                        let mut document = self.store()?.read_revision(&args.base_revision).map_err(storage_error)?;
+                        document.codeplug = portable.codeplug;
+                        (document, Vec::new())
+                    }
+                    _ => return Err(ApiError::new("invalid_request", "format must be station_json or legacy_toml")),
+                };
+                let mut result = self.stage(session, document, args.base_revision)?;
+                result["import_warnings"] = json!(warnings);
+                Ok(result)
+            }
+            "maintenance.backup" => {
+                let _: Empty = decode(args)?;
+                let id = uuid::Uuid::new_v4().to_string();
+                let path = self.backup_path(&id)?;
+                let backups = self.list_backups()?;
+                if backups["backups"].as_array().is_some_and(|backups| backups.len() >= 16) {
+                    return Err(ApiError::new("quota_exceeded", "at most 16 station backups"));
+                }
+                self.store()?.backup(&path).map_err(storage_error)?;
+                let bytes = std::fs::metadata(path).map_err(|e| storage_error(e.into()))?.len();
+                Ok(json!({"id":id,"bytes":bytes}))
+            }
+            "maintenance.list_backups" => {
+                let _: Empty = decode(args)?;
+                self.list_backups()
+            }
+            "maintenance.restore" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Args {
+                    id: String,
+                    #[serde(default)]
+                    allow_disruption: bool,
+                }
+                let args: Args = decode(args)?;
+                let path = self.backup_path(&args.id)?;
+                let engine = self.service.supervisor.snapshot();
+                if !args.allow_disruption && !matches!(engine.state.as_str(), "stopped" | "fault") {
+                    return Err(ApiError::new(
+                        "busy",
+                        "stop the engine or explicitly authorize disruption before restore",
+                    ));
+                }
+                self.service.revoke("station restore");
+                self.service.supervisor.stop().map_err(|e| ApiError::new("engine_unavailable", e))?;
+                let deadline = Instant::now() + Duration::from_secs(4);
+                while !matches!(self.service.supervisor.snapshot().state.as_str(), "stopped" | "fault") {
+                    if Instant::now() >= deadline {
+                        return Err(ApiError::new("busy", "engine did not stop before restore deadline"));
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                self.store = None;
+                self.store =
+                    Some(Store::restore(&self.config.storage.database, &self.config.storage.binding, &path).map_err(storage_error)?);
+                self.current_intent = None;
+                self.stages.clear();
+                self.refresh_storage();
+                self.service.broadcast("configuration", self.service.status());
+                Ok(json!({"restored":true,"heads":self.store()?.heads().map_err(storage_error)?,"requires_engine_start":true}))
+            }
+            _ => self.shared_request(op, args),
+        }
+    }
+
+    fn list_backups(&self) -> ApiResult {
+        let directory = self
+            .config
+            .recovery
+            .backup_directory
+            .as_ref()
+            .ok_or_else(|| ApiError::new("unsupported", "backup directory is not configured"))?;
+        let mut backups = Vec::new();
+        for item in std::fs::read_dir(directory).map_err(|e| storage_error(e.into()))?.take(256) {
+            let item = item.map_err(|e| storage_error(e.into()))?;
+            if item.file_type().map_err(|e| storage_error(e.into()))?.is_symlink() {
+                continue;
+            }
+            let path = item.path();
+            if path.extension().is_some_and(|extension| extension == "sqlite")
+                && let Some(id) = path.file_stem().and_then(|name| name.to_str())
+                && uuid::Uuid::parse_str(id).is_ok()
+            {
+                backups.push(json!({"id":id,"bytes":item.metadata().map_err(|e|storage_error(e.into()))?.len()}));
+            }
+        }
+        backups.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+        Ok(json!({"backups":backups}))
+    }
+
+    fn shared_request(&mut self, op: &str, args: Value) -> ApiResult {
+        use tetra_station::shared::*;
+        let encode = |value| Ok::<_, ApiError>(value);
+        match op {
+            "history.sync" => {
+                let _: Empty = decode(args)?;
+                encode(json!(self.store()?.sync_status().map_err(storage_error)?))
+            }
+            "history.page" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Args {
+                    entity: Entity,
+                    boundary: Option<PageBoundary>,
+                    after: Option<PageKey>,
+                    limit: Option<u16>,
+                }
+                let args: Args = decode(args)?;
+                let limit = args.limit.unwrap_or(50);
+                if limit == 0 || limit > 100 {
+                    return Err(ApiError::new("invalid_request", "history page limit must be 1..100"));
+                }
+                let request = PageRequest {
+                    boundary: args.boundary,
+                    after: args.after,
+                    limit,
+                };
+                match args.entity {
+                    Entity::Message => encode(json!(self.store()?.messages_page(&request).map_err(storage_error)?)),
+                    Entity::Call => encode(json!(self.store()?.calls_page(&request).map_err(storage_error)?)),
+                    _ => Err(ApiError::new("invalid_request", "history entity must be message or call")),
+                }
+            }
+            "history.changes" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Args {
+                    cursor: ChangeCursor,
+                    limit: Option<u16>,
+                }
+                let args: Args = decode(args)?;
+                let limit = args.limit.unwrap_or(100);
+                if limit == 0 || limit > 100 {
+                    return Err(ApiError::new("invalid_request", "change limit must be 1..100"));
+                }
+                encode(json!(self.store()?.changes(&args.cursor, limit).map_err(storage_error)?))
+            }
+            "history.get" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Args {
+                    entity: Entity,
+                    id: String,
+                }
+                let args: Args = decode(args)?;
+                match args.entity {
+                    Entity::Message => encode(json!(self.store()?.message(&args.id).map_err(storage_error)?)),
+                    Entity::Call => encode(json!(self.store()?.call(&args.id).map_err(storage_error)?)),
+                    _ => Err(ApiError::new("invalid_request", "history entity must be message or call")),
+                }
+            }
+            "history.read" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Args {
+                    id: String,
+                    expected_version: u64,
+                    is_read: bool,
+                }
+                let args: Args = decode(args)?;
+                let result = self
+                    .store_mut()?
+                    .mark_message_read(&args.id, args.expected_version, args.is_read)
+                    .map_err(storage_error)?;
+                self.history_changed();
+                encode(json!(result))
+            }
+            "history.delete" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Args {
+                    entity: Entity,
+                    id: String,
+                    expected_version: u64,
+                }
+                let args: Args = decode(args)?;
+                let result = match args.entity {
+                    Entity::Message => json!(
+                        self.store_mut()?
+                            .delete_message(&args.id, args.expected_version)
+                            .map_err(storage_error)?
+                    ),
+                    Entity::Call => json!(
+                        self.store_mut()?
+                            .delete_call(&args.id, args.expected_version)
+                            .map_err(storage_error)?
+                    ),
+                    _ => return Err(ApiError::new("invalid_request", "history entity must be message or call")),
+                };
+                self.history_changed();
+                encode(result)
+            }
+            "history.gaps" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Args {
+                    limit: Option<u16>,
+                }
+                let limit = decode::<Args>(args)?.limit.unwrap_or(100);
+                if limit == 0 || limit > 100 {
+                    return Err(ApiError::new("invalid_request", "gap limit must be 1..100"));
+                }
+                encode(json!({"gaps":self.store()?.recording_gaps(limit).map_err(storage_error)?}))
+            }
+            "messages.submit" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Args {
+                    submission_key: SubmissionKey,
+                    destination: u32,
+                    #[serde(default)]
+                    group: bool,
+                    pid: u8,
+                    payload: Vec<u8>,
+                    bit_length: u32,
+                    delivery_report_request: Option<tetra_saps::tnsds::DeliveryReportRequest>,
+                }
+                let args: Args = decode(args)?;
+                if args
+                    .delivery_report_request
+                    .is_some_and(|request| request != tetra_saps::tnsds::DeliveryReportRequest::None)
+                {
+                    return Err(ApiError::new(
+                        "unsupported",
+                        "this backend cannot safely correlate delivery/read reports across engine lifetimes; report requests are not supported",
+                    ));
+                }
+                if args.destination == 0 || args.destination > 0xff_ffff || args.bit_length > 2023 || args.pid < 128 {
+                    return Err(ApiError::new(
+                        "validation_failed",
+                        "SDS-TL requires SSI 1..16777215, PID 128..255, and at most 2023 user-data bits",
+                    ));
+                }
+                let body = MessageBody {
+                    peer: None,
+                    destination: Some(args.destination),
+                    group: args.group,
+                    mcc: None,
+                    mnc: None,
+                    pid: Some(args.pid),
+                    payload: args.payload,
+                    bit_length: args.bit_length,
+                    observed: super::history::time(&self.service, ipc::monotonic_ms()),
+                };
+                let message = self
+                    .store_mut()?
+                    .submit_outgoing(&args.submission_key, &body)
+                    .map_err(storage_error)?;
+                self.history_changed();
+                encode(json!(message))
+            }
+            "messages.cancel" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Args {
+                    id: String,
+                }
+                let args: Args = decode(args)?;
+                let observed = super::history::time(&self.service, ipc::monotonic_ms());
+                let message = self.store_mut()?.cancel_outgoing(&args.id, &observed).map_err(storage_error)?;
+                self.history_changed();
+                encode(json!(message))
+            }
+            "messages.attempts" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Args {
+                    id: String,
+                }
+                let args: Args = decode(args)?;
+                encode(json!({"attempts":self.store()?.attempts(&args.id).map_err(storage_error)?}))
+            }
+            "messages.retry" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Args {
+                    id: String,
+                    acknowledge_duplicate_risk: bool,
+                }
+                let args: Args = decode(args)?;
+                let observed = super::history::time(&self.service, ipc::monotonic_ms());
+                let message = self
+                    .store_mut()?
+                    .queue_retry(&args.id, args.acknowledge_duplicate_risk, &observed)
+                    .map_err(storage_error)?;
+                self.history_changed();
+                encode(json!(message))
+            }
+            "operator.read" => {
+                let _: Empty = decode(args)?;
+                encode(json!(self.store()?.operator_state().map_err(storage_error)?))
+            }
+            "operator.update" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Args {
+                    expected_version: u64,
+                    state: OperatorState,
+                }
+                let args: Args = decode(args)?;
+                let revision = self.store()?.heads().map_err(storage_error)?.boot_selected;
+                let document = self.store()?.read_revision(&revision).map_err(storage_error)?;
+                let intent = runtime_intent(&document, &args.state)?;
+                let record = self
+                    .store_mut()?
+                    .update_operator(args.expected_version, &args.state, &document)
+                    .map_err(storage_error)?;
+                self.current_intent = Some(args.state);
+                self.history_changed();
+                if self.service.supervisor.snapshot().state == "ready" {
+                    if let Err(reason) = self.service.supervisor.set_intent(intent) {
+                        let mut error = ApiError::new("busy", format!("operator intent saved, but radio admission failed: {reason}"));
+                        error.details = Some(json!({"operator":record,"intent_saved":true}));
+                        return Err(error);
+                    }
+                    let mut value = json!(record);
+                    value["radio_admission"] = json!({"state":"accepted","network_affiliation_confirmed":false});
+                    encode(value)
+                } else {
+                    let mut value = json!(record);
+                    value["radio_admission"] = json!({"state":"engine_off","applies_on_next_start":true});
+                    encode(value)
+                }
+            }
+            "maintenance.retain" => {
+                let policy: RetentionPolicy = decode(args)?;
+                let result = self.store_mut()?.retain(&policy).map_err(storage_error)?;
+                self.history_changed();
+                encode(json!(result))
+            }
+            _ => Err(ApiError::new(
+                "unsupported",
+                format!("operation {op} is not available in this host catalog"),
+            )),
+        }
+    }
+}
+
+fn changed_paths(before: &Value, after: &Value) -> Vec<String> {
+    fn visit(before: &Value, after: &Value, path: &str, output: &mut Vec<String>) {
+        if before == after || output.len() >= 256 {
+            return;
+        }
+        if let (Some(a), Some(b)) = (before.as_object(), after.as_object()) {
+            let keys = a.keys().chain(b.keys()).collect::<std::collections::BTreeSet<_>>();
+            for key in keys {
+                visit(
+                    a.get(key).unwrap_or(&Value::Null),
+                    b.get(key).unwrap_or(&Value::Null),
+                    &format!("{path}.{key}"),
+                    output,
+                );
+            }
+        } else {
+            output.push(path.into());
+        }
+    }
+
+    let mut output = Vec::new();
+    visit(before, after, "$", &mut output);
+    output
+}
+
+fn runtime_intent(
+    document: &StationDocument,
+    state: &tetra_station::shared::OperatorState,
+) -> Result<tetra_entities::net_control::channel::HostOperatorIntent, ApiError> {
+    tetra_station::shared::validate_operator(state, document).map_err(storage_error)?;
+    let cp = &document.codeplug;
+    let manual_groups = state
+        .manual_talkgroups
+        .iter()
+        .map(|id| {
+            cp.talkgroups
+                .iter()
+                .find(|group| &group.id == id)
+                .map(|group| group.gssi)
+                .ok_or_else(|| ApiError::new("validation_failed", "manual talkgroup no longer exists"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut groups = cp
+        .startup
+        .raw_attach_groups
+        .iter()
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>();
+    for id in cp.startup.attach_talkgroups.iter().chain(&state.manual_talkgroups) {
+        let group = cp
+            .talkgroups
+            .iter()
+            .find(|group| &group.id == id)
+            .ok_or_else(|| ApiError::new("validation_failed", "operator group no longer exists"))?;
+        groups.insert(group.gssi);
+    }
+    for id in &state.enabled_scanlists {
+        let list = cp
+            .scanlists
+            .iter()
+            .find(|list| &list.id == id)
+            .ok_or_else(|| ApiError::new("validation_failed", "operator scanlist no longer exists"))?;
+        for id in &list.talkgroups {
+            let group = cp
+                .talkgroups
+                .iter()
+                .find(|group| &group.id == id)
+                .ok_or_else(|| ApiError::new("validation_failed", "operator scanlist has a deleted group"))?;
+            groups.insert(group.gssi);
+        }
+    }
+    if groups.len() > 63 {
+        return Err(ApiError::new(
+            "validation_failed",
+            "current intent plus programmed base groups exceeds 63 affiliations",
+        ));
+    }
+    Ok(tetra_entities::net_control::channel::HostOperatorIntent {
+        enabled_scanlists: state.enabled_scanlists.clone(),
+        manual_groups,
+        manual_selection: state.selection_mode == tetra_station::shared::SelectionMode::Manual,
+    })
+}

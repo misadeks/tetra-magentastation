@@ -103,7 +103,7 @@ impl MessageRouter {
     fn interface_boundary(&mut self) {
         let Some(mut boundary) = self.interface.take() else { return };
         let gate = boundary.gate();
-        let active = gate.active.read().expect("session gate poisoned");
+        let mut active = gate.active.write().expect("session gate poisoned");
         if boundary.changed(*active) {
             for entity in self.entities.values_mut() {
                 entity.controller_lost(&mut self.msg_queue);
@@ -116,6 +116,13 @@ impl MessageRouter {
             .get(&TetraEntity::Cmce)
             .map(|entity| entity.interface_calls())
             .unwrap_or_default();
+        if boundary.admit_stop(!calls.is_empty() || pending != 0) {
+            *active = 0;
+            for entity in self.entities.values_mut() {
+                entity.controller_lost(&mut self.msg_queue);
+            }
+            self.deliver_all_messages();
+        }
         if let Some(state) = state {
             boundary.publish(state, calls, pending);
         }

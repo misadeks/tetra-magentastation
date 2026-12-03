@@ -1,0 +1,360 @@
+use super::{ipc, service::Service};
+use std::collections::HashMap;
+use tetra_entities::{
+    ms_interface::CallSnapshot,
+    net_control::{ControlCommand, ControlResponse},
+    net_telemetry::{
+        TelemetryEvent,
+        channel::{CallChange, RecordingEvent},
+    },
+};
+use tetra_station::{Result, Store, shared::*};
+
+struct Pending {
+    attempt_id: String,
+    generation: String,
+}
+
+#[derive(Default)]
+pub struct History {
+    calls: HashMap<(u64, u16), CallRecord>,
+    pending: HashMap<String, Pending>,
+    references: HashMap<u64, u16>,
+}
+
+pub fn time(service: &Service, observed: u64) -> EventTime {
+    EventTime {
+        boot_id: service.lifetime.clone(),
+        monotonic_ms: observed,
+        utc_ms: None,
+        clock_quality: ClockQuality::Unknown,
+    }
+}
+
+impl History {
+    pub fn recover(&mut self, store: &mut Store, service: &Service) -> Result<()> {
+        let observed = time(service, ipc::monotonic_ms());
+        store.quarantine_inflight(&observed)?;
+        let mut page = PageRequest {
+            limit: 100,
+            ..Default::default()
+        };
+        loop {
+            let result = store.calls_page(&page)?;
+            for record in result.records {
+                if let Some(mut body) = record.body
+                    && body.ended.is_none()
+                {
+                    body.ended = Some(observed.clone());
+                    body.interrupted = true;
+                    body.end_reason = Some("host lifetime ended without a final call observation".into());
+                    store.update_call(&record.id, record.version, &body)?;
+                }
+            }
+            let Some(next) = result.next else {
+                break;
+            };
+            page.boundary = Some(result.boundary);
+            page.after = Some(next);
+        }
+        store.record_gap(&RecordingGap {
+            started: observed,
+            ended: None,
+            known_dropped: None,
+            unknown_tail: true,
+            reason: "previous host shutdown/power-loss tail cannot be proven complete".into(),
+        })?;
+        Ok(())
+    }
+
+    pub fn gap(&mut self, store: &mut Store, service: &Service, count: Option<u64>, reason: &str) -> Result<()> {
+        let now = time(service, ipc::monotonic_ms());
+        store.record_gap(&RecordingGap {
+            started: now.clone(),
+            ended: Some(now),
+            known_dropped: count,
+            unknown_tail: count.is_none(),
+            reason: reason.into(),
+        })?;
+        Ok(())
+    }
+
+    pub fn interrupted(&mut self, store: &mut Store, service: &Service, generation: u64, reason: &str) -> Result<()> {
+        let observed = time(service, ipc::monotonic_ms());
+        store.quarantine_inflight(&observed)?;
+        let keys = self
+            .calls
+            .keys()
+            .filter(|(candidate, _)| *candidate == generation)
+            .copied()
+            .collect::<Vec<_>>();
+        for key in keys {
+            if let Some(mut record) = self.calls.remove(&key)
+                && let Some(body) = record.body.as_mut()
+            {
+                body.ended = Some(observed.clone());
+                body.interrupted = true;
+                body.end_reason = Some(reason.into());
+                store.update_call(&record.id, record.version, body)?;
+            }
+        }
+        self.pending
+            .retain(|_, attempt| attempt.generation != format!("{}:{generation}", service.lifetime));
+        self.gap(store, service, None, reason)
+    }
+
+    pub fn record(&mut self, store: &mut Store, service: &Service, generation: u64, event: RecordingEvent, observed_ms: u64) -> Result<()> {
+        let observed = time(service, observed_ms);
+        match event {
+            RecordingEvent::Telemetry { payload } => self.telemetry(store, service, generation, payload, observed),
+            RecordingEvent::Call {
+                change,
+                call_identifier,
+                new_call_identifier,
+                snapshot,
+            } => {
+                let key = (generation, call_identifier);
+                match change {
+                    CallChange::Created => {
+                        if let Some(snapshot) = snapshot {
+                            self.create_call(store, service, generation, snapshot, observed)?;
+                        } else {
+                            self.gap(store, service, None, "call creation has no semantic snapshot")?;
+                        }
+                    }
+                    CallChange::Rekeyed => {
+                        if let Some(mut record) = self.calls.remove(&key) {
+                            if let Some(body) = record.body.as_mut() {
+                                body.live_call_id = Some(new_call_identifier);
+                            }
+                            if let Some(body) = &record.body {
+                                record = store.update_call(&record.id, record.version, body)?;
+                            }
+                            self.calls.insert((generation, new_call_identifier), record);
+                        } else {
+                            self.gap(store, service, None, "call rekey missing its original history boundary")?;
+                        }
+                    }
+                    CallChange::Removed => {
+                        if let Some(mut record) = self.calls.remove(&key)
+                            && let Some(body) = record.body.as_mut()
+                        {
+                            body.ended = Some(observed);
+                            body.end_reason
+                                .get_or_insert_with(|| "call removed; no additional release cause observed".into());
+                            store.update_call(&record.id, record.version, body)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn create_call(
+        &mut self,
+        store: &mut Store,
+        service: &Service,
+        generation: u64,
+        snapshot: CallSnapshot,
+        observed: EventTime,
+    ) -> Result<()> {
+        let state = format!("{:?}", snapshot.state);
+        let outgoing = state == "MoCallSetup";
+        let group = !matches!(format!("{:?}", snapshot.kind).as_str(), "Individual");
+        let peer = if outgoing {
+            snapshot.called_party_ssi
+        } else {
+            snapshot.calling_party_ssi
+        };
+        let body = CallBody {
+            direction: if outgoing { Direction::Outgoing } else { Direction::Incoming },
+            kind: if group { CallKind::Group } else { CallKind::Private },
+            peer: if group { snapshot.calling_party_ssi } else { peer },
+            group: if group { snapshot.called_party_ssi } else { None },
+            started: observed.clone(),
+            connected: if state == "CallActive" { Some(observed) } else { None },
+            ended: None,
+            end_reason: None,
+            interrupted: false,
+            live_call_id: Some(snapshot.call_identifier),
+            engine_generation: Some(format!("{}:{generation}", service.lifetime)),
+        };
+        let record = store.append_call(&body)?;
+        self.calls.insert((generation, snapshot.call_identifier), record);
+        Ok(())
+    }
+
+    fn telemetry(
+        &mut self,
+        store: &mut Store,
+        _service: &Service,
+        generation: u64,
+        payload: TelemetryEvent,
+        observed: EventTime,
+    ) -> Result<()> {
+        let incoming = |peer, group, pid, payload, bit_length| MessageBody {
+            peer: Some(peer),
+            destination: None,
+            group,
+            mcc: None,
+            mnc: None,
+            pid,
+            payload,
+            bit_length,
+            observed: observed.clone(),
+        };
+        match payload {
+            TelemetryEvent::TnsdsMessageIndication(ind) => {
+                store.append_incoming(&incoming(
+                    ind.calling_party_ssi,
+                    ind.called_party_is_group,
+                    Some(ind.protocol_id),
+                    ind.user_data,
+                    u32::from(ind.user_data_bits),
+                ))?;
+            }
+            TelemetryEvent::TnsdsUnitdataIndication(ind) => {
+                store.append_incoming(&incoming(
+                    ind.calling_party_ssi,
+                    ind.called_party_is_group,
+                    None,
+                    ind.user_data.to_arr(),
+                    u32::from(ind.user_data.length_bits()),
+                ))?;
+            }
+            TelemetryEvent::TnsdsStatusIndication(ind) => {
+                store.append_incoming(&incoming(
+                    ind.calling_party_ssi,
+                    false,
+                    None,
+                    ind.status_number.to_be_bytes().to_vec(),
+                    16,
+                ))?;
+            }
+            TelemetryEvent::TnsdsReportIndication(ind) => {
+                // RF reports contain no host generation. A late report cannot
+                // prove which generation owned an eight-bit reference, so retain
+                // it as unmatched evidence, never turn it into a sent/read claim.
+                store.append_incoming(&incoming(
+                    ind.calling_party_ssi,
+                    false,
+                    None,
+                    vec![ind.message_reference, ind.delivery_status, u8::from(ind.short_form)],
+                    24,
+                ))?;
+            }
+            TelemetryEvent::TnccSetupConfirm { call_identifier, .. }
+            | TelemetryEvent::TnccCompleteConfirm { call_identifier, .. }
+            | TelemetryEvent::TnccCompleteIndication { call_identifier, .. } => {
+                if let Some(record) = self.calls.get_mut(&(generation, call_identifier))
+                    && let Some(body) = record.body.as_mut()
+                    && body.connected.is_none()
+                {
+                    body.connected = Some(observed);
+                    *record = store.update_call(&record.id, record.version, body)?;
+                }
+            }
+            TelemetryEvent::TnccReleaseIndication {
+                call_identifier,
+                indication,
+            } => {
+                if let Some(record) = self.calls.get_mut(&(generation, call_identifier))
+                    && let Some(body) = record.body.as_mut()
+                {
+                    body.end_reason = Some(format!("TnccReleaseIndication: {indication:?}"));
+                    *record = store.update_call(&record.id, record.version, body)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub fn dispatch(&mut self, store: &mut Store, service: &Service) -> Result<()> {
+        let engine = service.supervisor.snapshot();
+        if engine.state != "ready" {
+            return Ok(());
+        }
+        for message in store.queued_outgoing(4)? {
+            let next = self.references.entry(engine.generation).or_default();
+            let reference = *next as u8;
+            *next = (*next + 1) % 256;
+            let Some(body) = message.body else {
+                continue;
+            };
+            let generation = format!("{}:{}", service.lifetime, engine.generation);
+            let observed = time(service, ipc::monotonic_ms());
+            let attempt = store.begin_dispatch(&message.id, &observed, &generation)?;
+            let payload = ControlCommand::TnsdsSendMessage {
+                handle: 0,
+                request: tetra_saps::tnsds::TnsdsMessageRequest {
+                    called_party_ssi: body
+                        .destination
+                        .or(body.peer)
+                        .ok_or_else(|| tetra_station::Error::Validation("outgoing message has no destination".into()))?,
+                    called_party_is_group: body.group,
+                    protocol_id: body.pid.unwrap_or(130),
+                    delivery_report_request: tetra_saps::tnsds::DeliveryReportRequest::None,
+                    message_reference: reference,
+                    user_data: body.payload,
+                    user_data_bits: body.bit_length as u16,
+                },
+            };
+            self.pending.insert(
+                attempt.id.clone(),
+                Pending {
+                    attempt_id: attempt.id.clone(),
+                    generation: generation.clone(),
+                },
+            );
+            if let Err(reason) = service.supervisor.send(ipc::ToEngine::Submit {
+                id: attempt.id.clone(),
+                payload,
+            }) {
+                store.record_dispatch_unknown(&attempt.id, &reason, &observed)?;
+                self.pending.remove(&attempt.id);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn response(&mut self, store: &mut Store, service: &Service, id: &str, payload: ControlResponse) -> Result<bool> {
+        let Some(pending) = self.pending.remove(id) else {
+            return Ok(false);
+        };
+        let observed = time(service, ipc::monotonic_ms());
+        match payload {
+            ControlResponse::TnsdsAck {
+                handle, accepted: true, ..
+            } => {
+                store.record_admitted(&pending.attempt_id, &pending.generation, u64::from(handle), None, &observed)?;
+            }
+            ControlResponse::TnsdsAck {
+                handle,
+                accepted: false,
+                detail,
+            } => {
+                store.record_admission_rejected(
+                    &pending.attempt_id,
+                    &pending.generation,
+                    u64::from(handle),
+                    detail.as_deref().unwrap_or("radio rejected local admission"),
+                    &observed,
+                )?;
+            }
+            _ => {
+                store.record_dispatch_unknown(&pending.attempt_id, "unexpected response to SDS admission", &observed)?;
+            }
+        }
+        Ok(true)
+    }
+
+    pub fn rejected(&mut self, store: &mut Store, service: &Service, id: &str, reason: &str) -> Result<bool> {
+        let Some(pending) = self.pending.remove(id) else {
+            return Ok(false);
+        };
+        store.record_dispatch_unknown(&pending.attempt_id, reason, &time(service, ipc::monotonic_ms()))?;
+        Ok(true)
+    }
+}
