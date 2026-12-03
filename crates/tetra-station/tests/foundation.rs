@@ -127,6 +127,35 @@ fn saved_boot_and_last_good_are_distinct_and_apply_pins_exact_target() {
 }
 
 #[test]
+fn initialized_engine_ack_preserves_a_different_future_boot_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("station.db");
+    let binding = dir.path().join("station.binding");
+    let mut doc = document();
+    let mut store = Store::initialize(&db, &binding, &doc, &TargetProfile::default()).unwrap();
+    let active = store.heads().unwrap().saved;
+    let observed = store.select_apply(&active, "active-engine").unwrap();
+    store.record_initialized(&observed).unwrap();
+    doc.subscriber.issi += 1;
+    let future = store
+        .commit(&active, &doc, &TargetProfile::default(), "future-programming")
+        .unwrap();
+    store.select_startup(&future).unwrap();
+
+    let mut wrong = observed.clone();
+    wrong.engine_fingerprint = "not-the-observed-fingerprint".into();
+    assert!(matches!(store.record_initialized(&wrong), Err(Error::Conflict)));
+    store.record_initialized(&observed).unwrap();
+    let heads = store.heads().unwrap();
+    assert_eq!(heads.boot_selected, future);
+    assert_eq!(heads.saved, future);
+    assert_eq!(heads.last_good, Some(active));
+    assert!(store.applying().unwrap().is_none());
+    drop(store);
+    assert_eq!(Store::open(&db, &binding).unwrap().heads().unwrap().boot_selected, future);
+}
+
+#[test]
 fn missing_corrupt_and_newer_stores_never_initialize_implicitly() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("station.db");

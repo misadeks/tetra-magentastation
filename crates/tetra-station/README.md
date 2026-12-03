@@ -77,6 +77,8 @@ it. `record_initialized` records historical last-good only. The host must verify
 matching fresh engine generation/initialization evidence before calling it, and
 keep live active readiness in RAM. Metadata-only Apply still requires that live
 evidence. Restart reads **boot-selected**, not latest saved.
+Historical initialization acknowledgement updates last-good for that exact known
+selection/fingerprint without changing or requiring a matching future boot head.
 
 ## Backup and recovery
 

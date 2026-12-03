@@ -531,7 +531,8 @@ impl Store {
         Ok(())
     }
 
-    /// Historical last-good evidence only. Host must first verify a fresh matching engine ACK.
+    /// Historical last-good evidence only, independent of future boot selection.
+    /// Host must first verify a fresh matching engine ACK.
     pub fn record_initialized(&mut self, selection: &ApplySelection) -> Result<()> {
         self.check_token(&selection.revision)?;
         let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -543,8 +544,8 @@ impl Store {
             return Err(Error::Conflict);
         }
         if tx.execute(
-            "UPDATE station_head SET last_good=? WHERE boot_selected=?",
-            params![selection.revision.revision_id, selection.revision.revision_id],
+            "UPDATE station_head SET last_good=? WHERE singleton=1",
+            [&selection.revision.revision_id],
         )? != 1
         {
             return Err(Error::Conflict);
