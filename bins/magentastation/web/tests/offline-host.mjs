@@ -20,16 +20,17 @@ async function ready(revision) {
 }
 try {
   await api.connect(credential);
+  const initialStatus = await api.request("host.status");
+  assert.equal(initialStatus.hardware?.device?.backend || initialStatus.engine?.backend, "None", "Refusing an unverified or non-offline host hardware profile");
   let saved;
   try { saved = await api.request("config.read"); }
   catch (error) {
     if (error.code !== "store_unavailable" || process.env.MS_ALLOW_DISPOSABLE_INIT !== "1") throw error;
     const document = fixtureDocument();
-    assert.equal(document.device.backend, "None");
     await api.request("store.initialize", { document });
     saved = await api.request("config.read");
   }
-  assert.equal(saved.document.device.backend, "None", "Refusing to operate a real radio backend");
+  assert.equal(saved.document.schema_version, 2, "This test requires the explicit v2 migration first");
   let status = await api.request("host.status");
   if (status.engine.backend && status.engine.backend !== "None") throw new Error("Refusing non-offline engine state.");
   if (status.engine.state === "stopped") await api.request("engine.start");

@@ -140,3 +140,24 @@ test("restart cancellation, invalid validation and stale CAS never proceed to Ap
     assert.ok(calls.filter((op) => op === "config.commit").length <= 1);
   }
 });
+
+test("full, read-only and I/O commit failures never acknowledge Save or dispatch Apply", async () => {
+  for (const message of ["database or disk is full", "attempt to write a readonly database", "disk I/O error", "durable commit failed"]) {
+    let acknowledged = 0;
+    const calls = [];
+    const progress = [];
+    const api = { request: async (op) => {
+      calls.push(op);
+      if (op === "config.stage") return { stage_id: "s", base_revision: token(1), validation: { valid: true }, restart_required: false };
+      if (op === "config.commit") throw new StationError("store_unavailable", message);
+      throw new Error("Must not Apply an unacknowledged revision");
+    } };
+    await assert.rejects(writeConfiguration(api, {
+      document: fixtureDocument(), baseRevision: token(1), dirty: true,
+      onSaved: () => { acknowledged++; }, onProgress: (value) => progress.push(value),
+    }), (error) => error.phase === "commit" && error.message === message && !error.savedRevision);
+    assert.equal(acknowledged, 0);
+    assert.deepEqual(calls, ["config.stage", "config.commit"]);
+    assert.equal(progress.some((value) => value.startsWith("Saved.")), false);
+  }
+});

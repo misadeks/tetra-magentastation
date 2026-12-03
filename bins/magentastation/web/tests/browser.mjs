@@ -244,11 +244,96 @@ try {
       await page.getByLabel("Open codeplug file", { exact: true }).setInputFiles({
         name: "test-station.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(importedDocument)),
       });
-      await page.getByRole("button", { name: "Open into draft", exact: true }).click();
       await page.getByText("File opened into the local draft only.", { exact: false }).waitFor();
       assert.equal(fixture.requests.filter((r) => r.op === "config.commit").length, beforeImport);
       assert.equal(fixture.requests.find((r) => r.op === "maintenance.import").args.format, "station_json");
       await page.getByRole("button", { name: "Undo", exact: true }).click();
+      const readLatest = async () => {
+        if (!await page.locator(".station-details").evaluate((details) => details.open)) await page.locator(".station-details > summary").click();
+        await page.getByRole("button", { name: "Read latest saved", exact: true }).click();
+        if (await page.locator("#confirmation").evaluate((dialog) => dialog.open)) await page.getByRole("button", { name: "Discard and reload", exact: true }).click();
+        await page.getByText("Loaded the latest saved revision.", { exact: true }).waitFor();
+      };
+      const exportDraft = async () => {
+        await domain("Talkgroups");
+        const download = page.waitForEvent("download");
+        await page.locator(".small-menu summary").filter({ hasText: "File" }).click();
+        await page.getByRole("button", { name: "Export local draft", exact: true }).click();
+        return JSON.parse(await readFile(await (await download).path(), "utf8"));
+      };
+      await domain("Networks & home");
+      await page.getByPlaceholder("Index 0–7", { exact: true }).fill("8");
+      await page.getByLabel("New duplex spacing (Hz)", { exact: true }).fill("9400000");
+      await page.getByRole("button", { name: "Add override", exact: true }).click();
+      assert.equal(await write().isEnabled(), false);
+      await page.getByRole("button", { name: "Clear new override", exact: true }).click();
+      await page.getByPlaceholder("Index 0–7", { exact: true }).fill("7");
+      await page.getByRole("button", { name: "Add override", exact: true }).click();
+      await page.getByText("Enter a number.", { exact: false }).first().waitFor();
+      await page.getByLabel("New duplex spacing (Hz)", { exact: true }).fill("9400000");
+      await page.getByRole("button", { name: "Add override", exact: true }).click();
+      await page.getByRole("button", { name: "Add network", exact: true }).click();
+      await page.getByLabel("Network name", { exact: true }).fill("Roaming test");
+      await page.getByLabel("MCC", { exact: true }).fill("902");
+      await page.getByLabel("MNC", { exact: true }).fill("10001");
+      await page.getByPlaceholder("Index 0–7", { exact: true }).fill("7");
+      await page.getByLabel("New duplex spacing (Hz)", { exact: true }).fill("10000000");
+      await page.getByRole("button", { name: "Add override", exact: true }).click();
+      await page.getByRole("button", { name: "Test network", exact: true }).click();
+      assert.equal(await page.getByLabel("Duplex index 7 spacing (Hz)", { exact: true }).inputValue(), "9400000");
+      await page.getByRole("button", { name: "Roaming test", exact: true }).click();
+      assert.equal(await page.getByLabel("Duplex index 7 spacing (Hz)", { exact: true }).inputValue(), "10000000");
+      const duplexDocument = await exportDraft();
+      assert.equal(duplexDocument.schema_version, 2);
+      assert.equal(Object.hasOwn(duplexDocument, "device"), false);
+      assert.equal(Object.hasOwn(duplexDocument.codeplug, "duplex"), false);
+      assert.deepEqual(duplexDocument.codeplug.networks.map((network) => network.duplex), [{ 7: 9400000 }, { 7: 10000000 }]);
+      await readLatest();
+      await domain("Subscriber");
+      await page.getByLabel("Own ISSI", { exact: true }).fill("100011");
+      await domain("Talkgroups");
+      const oldPortable = { schema_version: 1, codeplug: structuredClone(fixture.saved.codeplug) };
+      oldPortable.codeplug.duplex = { 7: 9400000 };
+      for (const network of oldPortable.codeplug.networks) delete network.duplex;
+      delete oldPortable.codeplug.startup.choice;
+      await page.getByLabel("Open codeplug file", { exact: true }).setInputFiles({
+        name: "old-portable.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(oldPortable)),
+      });
+      await page.getByText("File opened into the local draft only.", { exact: false }).waitFor();
+      const portableImports = fixture.requests.filter((r) => r.op === "maintenance.import").slice(-2);
+      assert.deepEqual(portableImports.map((r) => r.args.format), ["codeplug_v1_json", "station_json"]);
+      assert.equal(portableImports[1].args.document.subscriber.issi, 100011, "portable migration must preserve pending local subscriber edits");
+      const migrated = await exportDraft();
+      assert.equal(migrated.subscriber.issi, 100011);
+      assert.deepEqual(migrated.codeplug.networks[0].duplex, { 7: 9400000 });
+      assert.equal(Object.hasOwn(migrated, "device"), false);
+      await readLatest();
+      const oldStation = {
+        ...structuredClone(fixture.saved), schema_version: 1, codeplug: structuredClone(oldPortable.codeplug),
+        device: { backend: "SoapySdr", soapysdr: { selector: "test-import-selector-not-host-hardware", sample_rate: 2000000,
+          ppm_error: 0, rx_channel: null, tx_channel: null, rx_antenna: null, tx_antenna: null, rx_gains: {}, tx_gains: {} } },
+      };
+      await page.getByLabel("Open codeplug file", { exact: true }).setInputFiles({
+        name: "old-station.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(oldStation)),
+      });
+      await page.getByText("Old hardware settings are migration data only", { exact: false }).waitFor();
+      assert.equal(fixture.requests.filter((r) => r.op === "maintenance.import").at(-1).args.format, "station_v1_json");
+      assert.equal((await page.locator("#content").innerText()).includes("test-import-selector-not-host-hardware"), false);
+      const migratedStation = await exportDraft();
+      assert.equal(migratedStation.schema_version, 2);
+      assert.equal(Object.hasOwn(migratedStation, "device"), false);
+      await readLatest();
+      await domain("Startup policy");
+      await page.getByLabel("Home folder", { exact: true }).selectOption("work");
+      await page.getByLabel("Home scanlist", { exact: true }).selectOption("scan");
+      assert.equal(await page.getByLabel("Home talkgroup", { exact: true }).locator("option").count(), 1, "scope has no intersection after the original group moved away");
+      await page.getByLabel("Home folder", { exact: true }).selectOption("");
+      await page.getByLabel("Home talkgroup", { exact: true }).selectOption("group");
+      await page.getByLabel("At power-on", { exact: true }).selectOption("last_valid");
+      await page.getByRole("heading", { name: "Fallback home selection", exact: true }).waitFor();
+      assert.equal(await page.getByLabel("Home talkgroup", { exact: true }).inputValue(), "group");
+      assert.equal(fixture.requests.some((r) => r.op === "operator.update"), false, "editing cold-start policy must not rewrite current operator state");
+      await domain("Talkgroups");
 
       const readsBeforeEvent = fixture.requests.filter((r) => r.op === "config.read").length;
       fixture.notify();
@@ -261,6 +346,7 @@ try {
       await write().click();
       await page.getByText("Saved, not active.", { exact: false }).waitFor();
       const acknowledged = structuredClone(fixture.revision);
+      assert.deepEqual(fixture.saved.codeplug.startup.choice, { mode: "last_valid", fallback: { folder: null, scanlist: "scan", talkgroup: "group" } });
       const commits = fixture.requests.filter((r) => r.op === "config.commit").length;
       fixture.saved = structuredClone(fixture.saved);
       fixture.saved.codeplug.contacts[0].name = "Another editor";
@@ -319,8 +405,10 @@ try {
       fixture.conflict = false;
       assert.equal(fixture.requests.some((r) => r.roles?.includes("controller")), false);
     } else if (process.env.MS_TEST_WRITES === "1" && name === "desktop") {
-      const document = received.findLast((frame) => frame.result?.document?.device)?.result.document;
-      assert.equal(document?.device.backend, "None", "Refusing UI writes to a real radio backend");
+      const document = received.findLast((frame) => frame.result?.document)?.result.document;
+      const status = received.findLast((frame) => frame.result?.engine)?.result;
+      assert.equal(document?.schema_version, 2);
+      assert.equal(status?.hardware?.device?.backend || status?.engine?.backend, "None", "Refusing UI writes to a real radio backend");
       await domain("Networks & home");
       const networkName = () => page.getByLabel("Network name", { exact: true });
       const originalName = await networkName().inputValue();
@@ -387,6 +475,12 @@ try {
       await page.getByRole("button", { name: "Create device backup", exact: true }).click();
       await page.getByRole("button", { name: "Restore this backup", exact: true }).waitFor();
       assert.equal(fixture.backups.length, 1);
+      fixture.storageFault = true;
+      await page.getByRole("button", { name: "Refresh diagnostics", exact: true }).click();
+      await page.getByText("An unavailable database is not proof of a first installation.", { exact: false }).waitFor();
+      assert.equal(await page.getByRole("button", { name: "Initialize from document", exact: true }).count(), 0);
+      assert.equal(fixture.requests.some((r) => r.op === "store.initialize"), false);
+      fixture.storageFault = false;
     }
     await capture("maintenance");
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, `${name}/maintenance page-wide overflow`);

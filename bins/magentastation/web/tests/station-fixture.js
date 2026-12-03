@@ -2,25 +2,25 @@
 export const token = (id = 1) => ({ store_id: "test-store", recovery_epoch: "test-epoch", revision_id: `test-revision-${id}` });
 export function fixtureDocument() {
   return {
-    schema_version: 1,
+    schema_version: 2,
     subscriber: {
       issi: 100001, subscriber_class: 1,
       registration: { class_of_ms: 1572960, initial_class_of_ms: false, initial_ssi: false, initial_mni: false, initial_groups: false, request_to_append_la: false, energy_saving_mode: null },
     },
-    device: { backend: "None", soapysdr: null },
     legacy_seeds: { initial_downlink_hz: null, initial_uplink_hz: null, cell: { main_carrier: 0, band: 0, offset_hz: 0, duplex_index: 0, custom_duplex_spacing: null, reverse_operation: false, location_area: 0, colour_code: 0 } },
     codeplug: {
       id: "test-codeplug", home_network: "home",
-      networks: [{ id: "home", name: "Test network", order: 0, mcc: 901, mnc: 9999, priority_hint: 0 }],
+      networks: [{ id: "home", name: "Test network", order: 0, mcc: 901, mnc: 9999, priority_hint: 0, duplex: {} }],
       folders: [{ id: "work", name: "Test folder", order: 0 }],
       talkgroups: [{ id: "group", name: "Test group", order: 0, gssi: 101, folder: "work", class_of_usage_hint: null }],
       frequency_lists: [{ id: "primary", name: "Test frequencies", order: 0, dwell_ms_hint: 1000, source: { kind: "list", frequencies_hz: [439825000, 439850000] } }],
       acquisition: ["primary"],
       scanlists: [{ id: "scan", name: "Test scan", order: 0, talkgroups: ["group"] }],
-      startup: { attach_talkgroups: [], raw_attach_groups: [], enabled_scanlists: [] },
+      startup: { attach_talkgroups: [], raw_attach_groups: [], enabled_scanlists: [],
+        choice: { mode: "programmed", home: { talkgroup: null, folder: null, scanlist: null } } },
       gateways: [{ id: "gateway", name: "Test gateway", order: 0, gateway_issi: 8000002, prefix: null }],
       contacts: [{ id: "contact", name: "Test contact", order: 0, callsign: null, target: { kind: "issi", issi: 100002 } }],
-      duplex: {}, features: { home_display: { enabled: false, pid: 130 } }, legacy: { carrier_hints: [] },
+      features: { home_display: { enabled: false, pid: 130 } }, legacy: { carrier_hints: [] },
     },
   };
 }
@@ -44,6 +44,7 @@ export function fixtureStatus() {
     storage: { state: "ready", reason: null, heads: {} },
     engine: { state: "ready", generation: 1, reason: null, backend: "None", active: null, applying: null, runtime: null, calls: [], pending_originations: 0, restarts: 0 },
     controller: { held: true }, capabilities: {},
+    hardware: { configured: true, device: { backend: "None", soapysdr: null }, reason: null },
   };
 }
 export function fixtureHealth() {
@@ -57,7 +58,7 @@ export function fixtureHealth() {
   };
 }
 export function fixtureOperator() {
-  return { version: 1, state: { selected_talkgroup: null, selected_contact: null, selected_folder: null, enabled_scanlists: [], manual_talkgroups: [], selection_mode: "automatic", resume_on_cold_boot: false } };
+  return { version: 1, state: { selected_talkgroup: null, selected_contact: null, selected_folder: null, enabled_scanlists: [], manual_talkgroups: [], selection_mode: "automatic" } };
 }
 export const fixtureTime = { boot_id: "fixture-boot", monotonic_ms: 120, utc_ms: null, clock_quality: "unknown" };
 export function fixtureMessages() {
@@ -75,10 +76,11 @@ export async function installStationFixture(page, name) {
   const document = largeFixtureDocument();
   const fixture = {
     requests: [], saved: document, revision: token(1), revisionNumber: 1, boot: token(1),
-    staged: null, active: { revision: token(1), engine_loaded_revision: token(1), engine_fingerprint: "test-fingerprint", engine_generation: 1, initialized_ms: 10 },
+    staged: null, active: { revision: token(1), operation_id: "fixture-boot", engine_generation: 1 },
     conflict: false, restart: false, busyApply: false, socket: null, expiredCursor: false, backups: [],
     messages: fixtureMessages(), calls: fixtureCalls(),
     sequence: 0,
+    storageFault: false, engineWarnings: [],
   };
   fixture.messages.push({
     id: "fixture-unmatched-report", sequence: 3, version: 1, direction: "incoming", is_read: false, deleted: false, outbox: null,
@@ -94,7 +96,14 @@ export async function installStationFixture(page, name) {
       const request = JSON.parse(raw);
       fixture.requests.push(request);
       const send = (value) => socket.send(JSON.stringify(value));
-      const status = () => { const result = fixtureStatus(); result.engine.active = fixture.active; return result; };
+      const status = () => {
+        const result = fixtureStatus(); result.engine.active = fixture.active; result.engine.warnings = fixture.engineWarnings;
+        if (fixture.storageFault) {
+          result.storage = { state: "unavailable", reason: "Test store failed integrity validation", heads: null };
+          result.engine.state = "stopped"; result.engine.active = null; result.engine.reason = "Storage unavailable";
+        }
+        return result;
+      };
       if (request.type === "hello") {
         if (request.token !== "fixture-only-credential") { send({ type: "error", code: "unauthorized", message: "Synthetic rejected credential" }); return; }
         send({ type: "welcome", version: 1, session: `fixture-${name}`, host_lifetime: "TEST_FIXTURE_NOT_RADIO", roles: ["management"], capabilities: {}, max_message_bytes: 1048576, heartbeat_seconds: 5, timeout_seconds: 15 });
@@ -104,14 +113,17 @@ export async function installStationFixture(page, name) {
       const error = (code, message, details) => send({ type: "response", id: request.id, error: { code, message, details } });
       switch (request.op) {
         case "host.status": result = status(); break;
-        case "host.health": result = fixtureHealth(); break;
+        case "host.health": result = fixtureHealth(); result.storage = status().storage; result.engine = status().engine; break;
+        case "host.bootstrap": result = { schema_version: 1, bind: "127.0.0.1", port: 9100, editor_enabled: true, authentication_configured: true, tls_configured: false, hardware: fixtureStatus().hardware }; break;
         case "operator.read": result = fixtureOperator(); break;
-        case "config.read": result = { revision: fixture.revision, document: fixture.saved, boot_selected: fixture.boot, active: fixture.active, applying: null, last_good: token(1) }; break;
-        case "config.validate": result = { valid: true, errors: [], warnings: [], engine_fingerprint: "test-fingerprint", restart_required: fixture.restart }; break;
+        case "config.read":
+          if (fixture.storageFault) { error("store_unavailable", "Test store failed integrity validation"); return; }
+          result = { revision: fixture.revision, document: fixture.saved, boot_selected: fixture.boot, active: fixture.active, applying: null, last_good: token(1) }; break;
+        case "config.validate": result = { valid: true, errors: [], warnings: [], restart_required: fixture.restart }; break;
         case "config.stage":
           if (fixture.conflict || !same(request.args.base_revision, fixture.revision)) { error("conflict", "Another test editor saved."); return; }
           fixture.staged = structuredClone(request.args.document);
-          result = { stage_id: "fixture-stage", base_revision: request.args.base_revision, validation: { valid: true, errors: [], warnings: [], engine_fingerprint: "test-fingerprint", restart_required: fixture.restart }, diff: { changed_paths: ["codeplug.talkgroups"] }, restart_required: fixture.restart }; break;
+          result = { stage_id: "fixture-stage", base_revision: request.args.base_revision, validation: { valid: true, errors: [], warnings: [], restart_required: fixture.restart }, diff: { changed_paths: ["codeplug.talkgroups"] }, restart_required: fixture.restart }; break;
         case "config.commit":
           if (!same(request.args.expected_revision, fixture.revision)) { error("conflict", "Saved head changed."); return; }
           fixture.saved = structuredClone(fixture.staged); fixture.revision = token(++fixture.revisionNumber);
@@ -144,8 +156,23 @@ export async function installStationFixture(page, name) {
         case "maintenance.export": result = { format: request.args.format, document: fixture.saved, revision: fixture.revision }; break;
         case "maintenance.import":
           if (!same(request.args.base_revision, fixture.revision)) { error("conflict", "Saved head changed."); return; }
-          result = { stage_id: "fixture-import", base_revision: request.args.base_revision, document: request.args.document,
-            validation: { valid: true, errors: [], warnings: [] }, diff: { changed_paths: ["codeplug.contacts"] }, restart_required: false, import_warnings: [] }; break;
+          {
+            const old = request.args.document;
+            const migrated = request.args.format === "station_v1_json" || request.args.format === "codeplug_v1_json";
+            let imported = structuredClone(old);
+            if (migrated) {
+              const cp = structuredClone(old.codeplug);
+              for (const network of cp.networks) network.duplex = structuredClone(cp.duplex || {});
+              delete cp.duplex;
+              cp.startup.choice = { mode: "programmed", home: { talkgroup: null, folder: null, scanlist: null } };
+              imported = { schema_version: 2, subscriber: old.subscriber || fixture.saved.subscriber,
+                legacy_seeds: old.legacy_seeds || fixture.saved.legacy_seeds, codeplug: cp };
+            }
+            result = { stage_id: "fixture-import", base_revision: request.args.base_revision, document: imported,
+              validation: { valid: true, errors: [], warnings: [] }, diff: { changed_paths: ["codeplug.contacts"] }, restart_required: false,
+              import_warnings: migrated ? ["Test migration: global duplex copied to each network; hardware not installed."] : [],
+              host_device: migrated ? old.device || null : null };
+          } break;
         case "maintenance.backup":
           fixture.backups.push({ id: "test-backup", bytes: 102400 }); result = fixture.backups[0]; break;
         case "maintenance.list_backups": result = { backups: fixture.backups }; break;

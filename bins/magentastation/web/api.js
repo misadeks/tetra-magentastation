@@ -46,12 +46,12 @@ export async function writeConfiguration(api, {
     if (!sameRevision(stage.base_revision, baseRevision) || dirty && typeof stage.stage_id !== "string") {
       throw new StationError("protocol", "The station returned a plan for a different revision.");
     }
-    if (!dirty) stage.restart_required = stage.validation.restart_required !== false;
+    if (!dirty) stage.restart_required = stage.validation.restart_required ?? null;
     onStage(stage);
     if (!stage.validation?.valid) {
       throw new StationError("validation_failed", "Correct the indicated fields.", { validation: stage.validation });
     }
-    if (apply && stage.restart_required && !await confirmRestart(stage)) return { cancelled: true };
+    if (apply && stage.restart_required === true && !await confirmRestart(stage)) return { cancelled: true };
     if (dirty) {
       phase = "commit";
       onProgress("Saving revision…");

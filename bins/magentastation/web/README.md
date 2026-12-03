@@ -14,10 +14,15 @@ it does not acquire or release the native frontend's radio-control lease.
 Certificate trust must be established through the operating system/browser.
 JavaScript cannot override an untrusted device certificate.
 
-## Programming
+## Codeplug editing
 
 The editor opens **saved**, not active, programming. Structured forms edit a
 local draft with immutable object IDs, explicit ordering, and reference checks.
+The logical document is version **2**, independently of WebSocket version 1.
+SDR backend, selector, rates, channels, antennas, gains and correction belong to
+host TOML and cannot be changed through this document or its migration APIs.
+Hardware observations are read-only; selectors are reported only as configured
+or not configured, never as selector strings.
 Talkgroups is the default section. Its independently scrollable, searchable
 folder navigator supports large codeplugs without expanding a tree. Folder
 search and talkgroup search are separate; filtering never changes membership
@@ -39,6 +44,20 @@ pane beyond its work area.
 Startup affiliation defaults are separate from remembered operator intent and
 actual radio affiliations.
 
+Each network has its own duplex override map (indices 0–7, spacing in Hz).
+Unlisted indices retain the standard band defaults. Editing a network does not
+change another network's table; there is no editable global duplex table.
+
+Startup policy chooses a programmed HOME or the last valid desired setting
+with an explicit fallback. Folder-only HOME chooses the first matching group
+by radio order; scanlist-only HOME chooses its first member. An explicit group
+must match selected scopes. HOME seeds a desired group and a selected home
+scanlist enables its members; this is not confirmed network attachment.
+LAST restores valid remembered desired intent, not calls, PTT or queued
+transmissions. Actual fallback warnings come from host initialization, not
+from guessing what a future boot will do. Future cold-start policy does not
+replace the current same-host selection merely because it was written.
+
 **Write to station** is one explicit operator command. It validates/stages the
 complete draft, commits with the original full `RevisionToken` as a CAS
 precondition, and applies the exact acknowledged saved revision. Ordinary
@@ -59,6 +78,10 @@ remain available in the state disclosure and Status workspace.
 The File menu provides explicit read/open/export and an advanced
 **Save revision only (no Apply)** operation. File export never activates radio
 settings. Import replaces only the local draft until Write.
+Native JSON is v2. Old full v1 JSON and old portable v1 JSON use explicit
+server migration formats (`station_v1_json` and `codeplug_v1_json`), never
+silent client conversion. Portable imports preserve local subscriber edits.
+Migration warnings are displayed; extracted old hardware is not installed.
 
 Conflicts never overwrite another frontend's changes. Export the local draft,
 reload the latest saved document, and reapply changes deliberately. Drafts
@@ -78,15 +101,20 @@ bit length are preserved without guessing a text encoding.
 
 Portable codeplug export omits subscriber identity, hardware, host settings, and
 history. Full station JSON and legacy TOML exports are radio-configuration
-snapshots, not database backups. Full device backups include shared user data.
+snapshots, not database backups. Database backups include shared user data.
 Restoring one rolls that data back, invalidates old cursors, and requires
 separate engine start. Protect exported files and backups appropriately.
 Deletion is not secure erasure of flash or old backups.
+Host TOML, hardware setup, credentials and certificates need separate
+administrator-protected backups; restoring the database does not restore them.
 
 Host listener/authentication/logging/database-location settings remain
 administrator-managed TOML, outside radio revisions. The recovery controls use
 actual host operations; no empty replacement store is created automatically.
-Never use first-install initialization to hide loss of an existing database.
+An unavailable database cannot prove a first installation. The browser does not
+offer initialization, factory reset, guessed defaults or writable-directory
+creation for that state. Preserve the DB, journals, backups and external binding;
+use verified local provisioning/recovery coordinated with the deployed image.
 
 ## Development checks
 
@@ -102,8 +130,11 @@ npm run test:browser
 `tests/station-fixture.js` and the intercepted WebSocket in `tests/browser.mjs`
 are explicitly synthetic test fixtures. Production code never imports them.
 The browser check covers desktop/mobile, authentication, typed forms, local
-validation, no autosave, staged CAS Save, explicit Apply, conflicts, shared
-history read/delete/paging/cursor reset, backup controls, and keyboard navigation.
+validation, no autosave, one revision-safe Write, pinned Apply retries, conflicts,
+network-scoped duplex, HOME/LAST policy, explicit v1 migration, shared
+history read/delete/paging/cursor reset, backup/recovery safety and keyboard
+navigation. It also checks real independent pane wheel scrolling at 1014×985
+with an actual 200-folder fixture and that contacts expose no raw order field.
 
 Set `MS_SCREENSHOT_DIR` to an **outside-repository** directory to capture the
 rendered desktop/mobile pages. Screenshots are not checked into Git.
@@ -120,6 +151,11 @@ npm run test:browser
 
 This mode reads the actual host's forms, health, saved document, and history.
 Do not point test runs at hardware or a production operator dataset.
+`MS_OVERLAY_ASSETS=1` substitutes only the candidate's same-origin static
+assets while keeping the real WebSocket/backend untouched.
+`MS_TEST_WRITES=1` additionally exercises a network-label write and restoration,
+only after verifying the host reports backend None. Never use these flags on
+the user's interactive sandbox; it may contain unsaved work.
 
 `npm run test:host` exercises real typed stage/CAS Save, stale-base rejection,
 saved/boot/active separation, and metadata Apply, then restores the original

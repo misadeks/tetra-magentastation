@@ -3,6 +3,7 @@ import {
   Draft, clone, domains, getPath, setPath, recordFields, singletonFields,
   newRecord, ordered, referencesTo, parseField, sameRevision, revisionLabel, revisionDetail,
   sameDocument, folderMembers, moveTalkgroups, reorderTalkgroups, removeFolderKeepingTalkgroups,
+  DOCUMENT_VERSION, startupHome, setStartupMode, referenceOptions,
 } from "./model.js";
 
 const $ = (selector) => document.querySelector(selector);
@@ -23,6 +24,7 @@ const state = {
   acknowledgedWrite: null, folderInitialized: false,
   registrationOpen: false,
   lastWrittenRevision: null,
+  bootstrap: null,
 };
 let fieldId = 0;
 let refreshTimer = null;
@@ -276,6 +278,7 @@ function updateActions() {
 function changed() {
   draft.changed();
   state.serverErrors = [];
+  state.lastPlan = null;
   updateActions();
 }
 function remember() {
@@ -298,6 +301,7 @@ async function readSaved({ replace = false } = {}) {
   state.saved = result;
   if (!replace && draft.base && (draft.base.store_id !== result.revision.store_id || draft.base.recovery_epoch !== result.revision.recovery_epoch)) {
     draft.conflict = true; draft.stage = null; state.acknowledgedWrite = null;
+    state.lastPlan = null;
     state.historyInvalid = true; state.historyStale = true;
     setNotice("The station store was replaced or restored. Your draft is preserved. Export it, then explicitly reload the saved configuration and reset history.", "warning");
     return result;
@@ -312,6 +316,7 @@ async function readSaved({ replace = false } = {}) {
     state.undo = [];
     state.writeUncertain = false;
     if (replace) state.acknowledgedWrite = null;
+    if (replace) state.lastPlan = null;
     if (recoveredSave) state.acknowledgedWrite = { revision: clone(result.revision), document: clone(result.document) };
     if (!state.folderInitialized) {
       state.folderId = ordered(result.document.codeplug.folders)[0]?.id ?? null; state.folderInitialized = true;
@@ -322,14 +327,15 @@ async function readSaved({ replace = false } = {}) {
   }
   return result;
 }
-async function refreshStation({ config = true } = {}) {
+async function refreshStation({ config = true, operator = true } = {}) {
   if (!state.connected || refreshInFlight) return;
   refreshInFlight = true;
   const reads = [
     api.request("host.status").then((value) => { state.status = value; state.statusObservedAt = Date.now(); }),
     api.request("host.health").then((value) => { state.health = value; state.healthObservedAt = Date.now(); }),
-    api.request("operator.read").then((value) => { state.operator = value; }),
+    api.request("host.bootstrap").then((value) => { state.bootstrap = value; }),
   ];
+  if (operator) reads.push(api.request("operator.read").then((value) => { state.operator = value; }));
   if (config) reads.push(readSaved());
   const results = await Promise.allSettled(reads);
   refreshInFlight = false;
@@ -409,6 +415,7 @@ function renderOverview() {
     ["Configured backend", engine?.backend, engine?.backend === "None" ? "Offline management. No RF or simulated coverage." : null],
     ["Engine generation", engine?.generation],
     ["Engine restarts", engine?.restarts],
+    ["Initialization warnings", Array.isArray(engine?.warnings) ? engine.warnings.join(" ") || "None reported" : "Unavailable", "Actual host materialization warnings, not inferred from a future policy."],
     ["Receive sync", ...sync],
     ["Received level", ...rssi],
     ["Native controller", status?.controller ? status.controller.held ? "Lease held" : "No lease held" : null, "This browser does not request or release the RF-control lease."],
@@ -423,8 +430,9 @@ function renderOverview() {
     facts([
       ["Saved revision", revisionLabel(state.saved?.revision)],
       ["Boot-selected revision", revisionLabel(state.saved?.boot_selected)],
-      ["Active revision", revisionLabel(active?.revision), active ? `Generation ${active.engine_generation}; initialized at host time ${active.initialized_ms} ms` : "No live acknowledgement reported"],
-      ["Engine-loaded revision", revisionLabel(active?.engine_loaded_revision)],
+      ["Active revision", revisionLabel(active?.revision), active
+        ? `Generation ${display(active.engine_generation)}${Number.isFinite(active.initialized_ms) ? `; initialized at host time ${active.initialized_ms} ms` : ""}`
+        : "No live acknowledgement reported"],
       ["Applying target", state.saved?.applying ? revisionLabel(state.saved.applying.revision) : "None reported", state.saved?.applying?.state],
       ["Last known good", revisionLabel(state.saved?.last_good)],
     ]))));
@@ -438,7 +446,6 @@ function renderOverview() {
       ["Remembered scanlists", operator ? operator.enabled_scanlists.join(", ") || "None" : null],
       ["Manual group intent", operator ? operator.manual_talkgroups.join(", ") || "None" : null],
       ["Selection mode", operator ? labelize(operator.selection_mode) : null],
-      ["Resume on cold boot", operator?.resume_on_cold_boot, "PTT, grants, pending calls, and uncertain sends are never resumed."],
     ])), [], "wide"));
   result.append(grid);
   return result;
@@ -504,8 +511,8 @@ function fieldControl(field, object, prefix = "", stablePrefix = null) {
           store(next); render();
         };
         choice.append(el("div", { className: "record-tools" },
-          button("Move up", () => move(-1), { disabled: index === 0, "aria-label": `Move ${option.name} up in acquisition order` }),
-          button("Move down", () => move(1), { disabled: index === current.length - 1, "aria-label": `Move ${option.name} down in acquisition order` })));
+          button("Move up", () => move(-1), { disabled: index === 0, "aria-label": `Move ${option.name} up in ${field.orderLabel || "list order"}` }),
+          button("Move down", () => move(1), { disabled: index === current.length - 1, "aria-label": `Move ${option.name} down in ${field.orderLabel || "list order"}` })));
       }
       choices.append(choice);
     }
@@ -540,44 +547,58 @@ function fieldControl(field, object, prefix = "", stablePrefix = null) {
           state.fieldErrors.delete(mapKey); state.rawValues.delete(mapKey); mapError.hidden = true; event.target.removeAttribute("aria-invalid");
           store({ ...getPath(object, field.path), [key]: parsed.value });
         } });
-      entries.append(el("div", {}, el("label", { for: mapId }, key), numberInput, mapError,
+      entries.append(el("div", {}, el("label", { for: mapId }, field.keyKind === "duplex" ? `Duplex index ${key} spacing (Hz)` : key), numberInput, mapError,
         button("Remove", () => {
           remember(); state.fieldErrors.delete(mapKey); state.rawValues.delete(mapKey);
           const next = { ...getPath(object, field.path) }; delete next[key]; store(next); render();
         }, { className: "quiet", "aria-label": `Remove ${field.label} ${key}` })));
     }
-    const keyInput = el("input", { type: "text", placeholder: field.path === "codeplug.duplex" ? "Index 0–7" : "Gain element name", "aria-label": `New ${field.label} key` });
-    wrapper.append(entries, el("div", { className: "actions" }, keyInput,
-      button("Add element", () => {
+    const keyInput = el("input", { type: "text", placeholder: field.keyKind === "duplex" ? "Index 0–7" : "Element name", "aria-label": `New ${field.label} key` });
+    const spacingInput = el("input", { type: "number", min: field.min, max: field.max, step: "1",
+      placeholder: "Spacing (Hz)", "aria-label": "New duplex spacing (Hz)" });
+    wrapper.append(entries, el("div", { className: "actions" }, keyInput, field.keyKind === "duplex" ? spacingInput : null,
+      button(field.keyKind === "duplex" ? "Add override" : "Add element", () => {
         const key = keyInput.value.trim();
         if (!key || ["__proto__", "constructor", "prototype"].includes(key) ||
-            field.path === "codeplug.duplex" && !/^[0-7]$/.test(key) ||
-            Object.hasOwn(getPath(object, field.path), key)) {
-          invalid("Use a new valid element name (duplex index 0–7)."); return;
+            field.keyKind === "duplex" && !/^[0-7]$/.test(key) ||
+            Object.hasOwn(getPath(object, field.path) || {}, key)) {
+          invalid(field.keyKind === "duplex" ? "Choose an unused duplex index from 0 to 7." : "Use a new valid element name."); return;
         }
-        remember(); store({ ...getPath(object, field.path), [key]: 0 }); render();
-      })));
+        const parsed = field.keyKind === "duplex" ? parseField({ type: "number", min: field.min, max: field.max }, spacingInput.value) : { value: 0 };
+        if (parsed.error) { invalid(parsed.error); return; }
+        remember(); store({ ...getPath(object, field.path), [key]: parsed.value }); render();
+      }),
+      field.keyKind === "duplex" ? button("Clear new override", () => {
+        keyInput.value = ""; spacingInput.value = ""; state.fieldErrors.delete(statePath); error.hidden = true; updateActions();
+      }, { className: "quiet" }) : null));
   } else {
     let control;
     if (field.type === "ref" || field.type === "select") {
       control = el("select", { id, "data-path": fullPath, "aria-describedby": description, onFocus: remember, onChange: (event) => {
         remember();
-        if (field.path === "device.backend" && event.target.value === "SoapySdr" && !draft.document.device.soapysdr) {
-          draft.document.device.soapysdr = {
-            selector: null, sample_rate: null, ppm_error: 0, rx_channel: null, tx_channel: null,
-            rx_antenna: null, tx_antenna: null, rx_gains: {}, tx_gains: {},
-          };
-          store(event.target.value); render();
-          return;
-        }
         store(event.target.value === "" && field.nullable ? null : event.target.value);
+        if (field.path.startsWith("codeplug.startup.choice.")) render();
       } });
       const options = field.type === "select" ? field.options.map((entry) => ({ id: entry, name: entry }))
-        : ordered(draft.document.codeplug[field.source]);
-      if (field.nullable || !value) control.append(el("option", { value: "" }, field.nullable ? "None" : "Choose…"));
-      for (const option of options) control.append(el("option", { value: option.id }, option.name || option.id));
-      if (value && !options.some((option) => option.id === value)) control.append(el("option", { value }, `Missing: ${value}`));
-      control.value = value ?? "";
+        : referenceOptions(draft.document, field);
+      const optionLabel = (option) => `${option.name || (option.mcc !== undefined ? `${option.mcc}/${option.mnc}` : option.id)}${option.gssi ? ` · GSSI ${option.gssi}` : ""}`;
+      const populate = (query = "") => {
+        const selected = getPath(object, field.path);
+        control.replaceChildren();
+        if (field.nullable || !selected) control.append(el("option", { value: "" }, field.nullable ? field.emptyLabel || "None" : "Choose…"));
+        for (const option of options.filter((item) => item.id === selected || optionLabel(item).toLocaleLowerCase().includes(query))) {
+          control.append(el("option", { value: option.id }, optionLabel(option)));
+        }
+        if (selected && !options.some((option) => option.id === selected)) {
+          const known = field.source ? draft.document.codeplug[field.source].find((item) => item.id === selected) : null;
+          control.append(el("option", { value: selected }, `Missing or outside selected scope: ${known ? optionLabel(known) : selected}`));
+        }
+        control.value = selected ?? "";
+      };
+      if (options.length > 12) wrapper.append(el("label", { className: "sr-only", for: `${id}-search` }, `Find ${field.label.toLocaleLowerCase()}`),
+        el("input", { id: `${id}-search`, type: "search", placeholder: "Find a reference…", "aria-label": `Find ${field.label.toLocaleLowerCase()}`,
+          onInput: (event) => populate(event.target.value.trim().toLocaleLowerCase()) }));
+      populate();
     } else {
       control = el(field.type === "numbers" ? "textarea" : "input", {
         id, type: field.type === "number" ? "number" : "text",
@@ -671,6 +692,10 @@ function renameFolder() {
 async function deleteFolder() {
   const id = state.folderId;
   const name = folderTitle(id);
+  if (startupHome(draft.document).folder === id) {
+    setNotice("This folder is used by the startup home or fallback. Change that selection explicitly before deleting the folder.", "error");
+    return;
+  }
   const count = folderMembers(draft.document, id).length;
   if (!await confirmAction(`Delete ${name}?`, `Keep all ${count} talkgroups in Unfiled. Their stable identities, startup and scanlist references will not be deleted. This changes only the local draft until Write.`, "Delete folder, keep talkgroups", true)) return;
   remember(); removeFolderKeepingTalkgroups(draft.document, id);
@@ -945,7 +970,8 @@ function renderRecords(domain) {
   if (domain.id === "networks") body.append(el("div", { className: "surface-body" },
     fieldControl({ path: "codeplug.home_network", label: "Home network", type: "ref", source: "networks" }, draft.document)));
   if (domain.id === "frequency_lists") body.append(el("div", { className: "surface-body" },
-    el("p", { className: "help" }, "Select and order acquisition lists in Startup policy. Adding a list here does not silently activate it.")));
+    fieldControl({ path: "codeplug.acquisition", label: "Acquisition order", type: "refs", source: "frequency_lists", ordered: true,
+      orderLabel: "acquisition order", help: "Only selected lists are used for acquisition, in this order. Adding a list does not silently activate it." }, draft.document)));
   if (!rows.length) body.append(empty(`No ${domain.id.replaceAll("_", " ")} programmed`,
     `Add a ${domain.singular} to the local draft. Validate and save when ready.`));
   const sorted = ordered(rows);
@@ -977,7 +1003,7 @@ function renderRecords(domain) {
     };
     const record = el("section", { className: "record", "aria-label": `${domain.singular} ${row.name || position + 1}` },
       el("div", { className: "record-heading" },
-        el("div", {}, el("h3", { id: "selected-record-title", tabindex: "-1" }, row.name || `New ${domain.singular}`),
+        el("div", {}, el("h3", { id: "selected-record-title", tabindex: "-1" }, row.name || (domain.id === "networks" ? `Network ${row.mcc}/${row.mnc}` : `New ${domain.singular}`)),
           el("p", { className: "help" }, `${recordSummary(domain.id, row)} · position ${position + 1} of ${sorted.length}`),
           el("details", { className: "object-identity" }, el("summary", {}, "Object identity"),
             el("code", {}, row.id))),
@@ -1073,15 +1099,31 @@ function recordSummary(domain, row) {
 function renderSingleton(domain) {
   const body = el("div", { className: "surface-body" });
   if (domain.id === "advanced") {
-    body.append(notice("Legacy seeds are authored diagnostics, not the current serving cell. Stored carrier hints do not enforce receive-only operation or duplex overrides.", "warning"));
+    body.append(el("p", { className: "help" }, "Configure duplex overrides on the relevant network. Imported diagnostic seeds are preserved read-only below; they are not current serving-cell settings."));
     if (!draft.document.codeplug.features.home_display) body.append(button("Configure home display", () => {
       remember();
       draft.document.codeplug.features.home_display = { enabled: false, pid: 130 }; changed(); render();
     }));
   }
-  if (domain.id === "startup") body.append(notice("Startup defaults, remembered operator intent, and current affiliations are different. Saving these defaults does not attach groups now."));
   const fields = singletonFields(domain.id, draft.document);
-  if (domain.id === "subscriber") {
+  if (domain.id === "startup") {
+    const choice = draft.document.codeplug.startup.choice;
+    const mode = el("select", { id: "startup-mode", onChange: (event) => {
+      remember(); setStartupMode(draft.document, event.target.value);
+      clearRecordIssues("codeplug.startup.choice"); changed(); render(); $("#startup-mode")?.focus();
+    } }, el("option", { value: "programmed" }, "Use a home selection"),
+      el("option", { value: "last_valid" }, "Use the last valid setting"));
+    mode.value = choice.mode;
+    body.append(el("div", { className: "field startup-mode" }, el("label", { for: "startup-mode" }, "At power-on"), mode),
+      el("p", { className: "help" }, choice.mode === "last_valid"
+        ? "Restore valid remembered desired selection and memberships. If they are no longer valid, use the explicit fallback below and report a warning. Calls and PTT never resume."
+        : "A folder chooses its first matching talkgroup by radio order; a scanlist alone chooses its first member. HOME seeds a desired group, and a home scanlist enables its members. Network attachment is still a separate outcome."),
+      el("h2", { className: "parameter-subheading" }, choice.mode === "last_valid" ? "Fallback home selection" : "Home selection"),
+      el("div", { className: "form-grid" }, fields.filter((field) => field.path.startsWith("codeplug.startup.choice.")).map((field) => fieldControl(field, draft.document))),
+      el("p", { className: "help" }, "Leaving all home choices empty preserves an empty home selection. This is future cold-start policy; writing it does not replace the current same-host radio selection."),
+      el("details", { className: "parameter-details" }, el("summary", {}, "Additional startup affiliations"),
+        el("div", { className: "form-grid" }, fields.filter((field) => !field.path.startsWith("codeplug.startup.choice.")).map((field) => fieldControl(field, draft.document)))));
+  } else if (domain.id === "subscriber") {
     body.append(el("div", { className: "form-grid" }, fields.slice(0, 2).map((field) => fieldControl(field, draft.document))),
       el("details", { className: "parameter-details",
         open: state.registrationOpen || state.serverErrors.some((error) => error.path.startsWith("subscriber.registration")) ||
@@ -1092,15 +1134,42 @@ function renderSingleton(domain) {
   } else body.append(el("div", { className: "form-grid" }, fields.map((field) => fieldControl(field, draft.document))));
   if (domain.id === "advanced") {
     const hints = draft.document.codeplug.legacy?.carrier_hints || [];
-    const details = el("details", { className: "subsection" }, el("summary", {}, `Preserved legacy carrier hints (${hints.length})`),
-      el("p", {}, "Read-only here; retained unchanged during typed editing. These hints do not imply implemented RF behavior."),
-      el("pre", { className: "json-view" }, JSON.stringify(hints, null, 2)));
+    const details = el("details", { className: "parameter-details" }, el("summary", {}, "Preserved legacy diagnostics (read-only)"),
+      el("p", { className: "help" }, "Authored legacy seeds and stored-only carrier hints are retained unchanged. They do not describe the current cell or enforce receive-only radio behavior."),
+      el("pre", { className: "json-view" }, JSON.stringify({ legacy_seeds: draft.document.legacy_seeds, carrier_hints: hints }, null, 2)));
     body.append(details);
   }
   return el("section", { className: "surface parameter-surface", "aria-label": domain.title }, body);
 }
+function renderHardwareSetup() {
+  const hardware = state.status?.hardware || state.bootstrap?.hardware;
+  const device = hardware?.device;
+  const soapy = device?.soapysdr;
+  const configValue = (value) => value === undefined ? "Unavailable" : value === null ? "Platform default" : String(value);
+  const configured = hardware?.configured;
+  const settings = [
+    ["Host hardware setup", typeof configured === "boolean" ? configured ? "Configured" : "Not configured" : "Unavailable", hardware?.reason || "Read-only host observation"],
+    ["Configured backend", device?.backend, hardware?.reason],
+  ];
+  if (soapy) settings.push(
+    ["Device selector", typeof soapy.selector_configured === "boolean" ? soapy.selector_configured ? "Configured (not disclosed)" : "Not configured" : "Unavailable"],
+    ["Sample rate", configValue(soapy.sample_rate)],
+    ["Frequency correction (ppm)", soapy.ppm_error],
+    ["RX / TX channel", `${configValue(soapy.rx_channel)} / ${configValue(soapy.tx_channel)}`],
+    ["RX / TX antenna", `${configValue(soapy.rx_antenna)} / ${configValue(soapy.tx_antenna)}`],
+    ["RX gain overrides", soapy.rx_gains ? Object.entries(soapy.rx_gains).map(([name, value]) => `${name}: ${value}`).join(", ") || "No explicit overrides" : "Unavailable"],
+    ["TX gain overrides", soapy.tx_gains ? Object.entries(soapy.tx_gains).map(([name, value]) => `${name}: ${value}`).join(", ") || "No explicit overrides" : "Unavailable"],
+  );
+  return el("div", {},
+    heading("Hardware setup", "Hardware is owned by host TOML, not the codeplug.", [
+      button("Refresh status", () => operation(async () => { await refreshStation({ config: false, operator: false }); render(); }), { "data-online": true }),
+    ]),
+    notice("Use the station’s supported local host setup for SDR selection, sample rate, channels, antennas, gains and frequency correction. This browser cannot write hardware settings or install hardware extracted from an old codeplug."),
+    surface("Host configuration", "Reported settings, not live RF measurements. Device selectors and secrets are not disclosed.",
+      el("div", { className: "surface-body" }, facts(settings))));
+}
 function renderValidation() {
-  const validation = draft.validation;
+  const validation = draft.validation || (!draft.dirty ? state.lastPlan?.validation : null);
   if (!validation) return null;
   const errors = validation.errors || [];
   const warnings = validation.warnings || [];
@@ -1124,7 +1193,9 @@ function jumpToField(path) {
       }
     }
   } else {
-    state.domain = path.startsWith("subscriber.") ? "subscriber" : path.startsWith("device.") ? "device" : "advanced";
+    if (!path || path === "document") { focusMainContent(); return; }
+    state.domain = path.startsWith("subscriber.") ? "subscriber" : path.startsWith("device.") ? "device"
+      : path.startsWith("codeplug.startup.") ? "startup" : path === "codeplug.acquisition" ? "frequency_lists" : "advanced";
     if (path.startsWith("subscriber.registration")) state.registrationOpen = true;
   }
   state.area = "programming"; render();
@@ -1171,13 +1242,7 @@ async function reloadDraft() {
 }
 function renderProgramming() {
   const domain = domains.find((item) => item.id === state.domain);
-  if (domain.id === "device") return el("div", {},
-    heading("Hardware setup", "Hardware is outside the editable codeplug.", [
-      button("Refresh status", () => operation(async () => { await refreshStation({ config: false }); render(); }), { "data-online": true }),
-    ]),
-    notice("Use the station’s supported local host setup for SDR selection, sample rate, channels, antennas, gains and frequency correction. This page provides no hardware-edit or hardware-write controls."),
-    surface("Station observation", "Read-only information reported by the host.", el("div", { className: "surface-body" },
-      facts([["Engine backend", state.status?.engine?.backend, state.status?.engine?.reason || "No hardware configuration is changed by viewing this page."]]))));
+  if (domain.id === "device") return renderHardwareSetup();
   const result = el("div", {}, heading(domain.title, domain.id === "talkgroups"
     ? "Manage folders and talkgroups. Edit names and identities directly." : domain.description,
   [el("span", { className: "draft-state", "data-draft-state": true, role: "status" }),
@@ -1221,7 +1286,8 @@ function renderProgramming() {
     state.acknowledgedWrite ? el("p", { className: "help" }, "A retry with no local edits applies this exact acknowledged saved target, even if another frontend has since saved a newer revision.") : null,
     button("Read latest saved", reloadDraft, { "data-online": true }),
     state.lastPlan ? el("details", { className: "write-details" }, el("summary", {}, "Last write plan"),
-      el("p", { className: "help" }, state.lastPlan.restart_required ? "Engine start/restart required" : "No engine-effective change reported"),
+      el("p", { className: "help" }, state.lastPlan.restart_required === true ? "Engine start/restart required"
+        : state.lastPlan.restart_required === false ? "No engine-effective change reported" : "Restart impact unavailable until host hardware is configured."),
       el("ul", {}, (state.lastPlan.diff?.changed_paths || []).map((path) => el("li", { className: "mono" }, path)))) : null));
   return result;
 }
@@ -1232,25 +1298,37 @@ async function importJsonFile(selected) {
   let document;
   try { document = JSON.parse(await selected.text()); }
   catch { setNotice("The selected file is not valid JSON.", "error"); return; }
-  if (document?.schema_version !== 1 || !document.codeplug) {
-    setNotice("This is not a supported version 1 codeplug or StationDocument.", "error"); return;
+  if (![1, DOCUMENT_VERSION].includes(document?.schema_version) || !document.codeplug) {
+    setNotice("This is not a supported codeplug or station document.", "error"); return;
   }
   const portable = Object.keys(document).every((key) => ["schema_version", "codeplug"].includes(key));
-  if (portable) document = { ...clone(draft.document), codeplug: document.codeplug };
-  if (!await confirmAction("Replace local draft?", portable
-    ? "Replace the local codeplug draft, preserving subscriber identity, hardware, legacy seeds, and shared history? Save and Apply remain separate."
-    : "Replace all local draft radio settings, including subscriber identity and hardware? Shared history is not included. Save and Apply remain separate.", "Open into draft", true)) return;
+  const legacy = document.schema_version === 1;
+  const current = clone(draft.document);
+  const retainedRaw = portable ? new Map([...state.rawValues].filter(([key]) => key.startsWith("subscriber.") || key.startsWith("legacy_seeds."))) : new Map();
+  const retainedErrors = portable ? new Map([...state.fieldErrors].filter(([key]) => key.startsWith("subscriber.") || key.startsWith("legacy_seeds."))) : new Map();
+  if (portable && !legacy) document = { ...current, codeplug: document.codeplug };
   await operation(async () => {
-    const imported = await api.request("maintenance.import", { format: "station_json", document, base_revision: clone(draft.base) });
+    const format = legacy ? portable ? "codeplug_v1_json" : "station_v1_json" : "station_json";
+    let imported = await api.request("maintenance.import", { format, document, base_revision: clone(draft.base) });
+    const migrationWarnings = [...(imported.import_warnings || [])];
+    if (portable && legacy && imported.document?.schema_version === DOCUMENT_VERSION) {
+      imported = await api.request("maintenance.import", {
+        format: "station_json", document: { ...current, codeplug: imported.document.codeplug }, base_revision: clone(draft.base),
+      });
+    }
     const validation = imported.validation;
     if (!validation?.valid) {
       draft.validation = validation; state.serverErrors = validation?.errors || [];
       setNotice("File rejected by station validation. Your existing draft is preserved.", "error"); render(); return;
     }
-    if (imported.document?.schema_version !== 1) throw new StationError("protocol", "The station did not return a normalized document for this import.");
-    remember(); draft.document = clone(imported.document); changed(); state.rawValues.clear(); state.fieldErrors.clear();
+    if (imported.document?.schema_version !== DOCUMENT_VERSION) throw new StationError("protocol", "The station did not return a normalized version 2 document for this import.");
+    remember(); draft.document = clone(imported.document); changed(); state.rawValues = retainedRaw; state.fieldErrors = retainedErrors;
+    if (typeof state.folderId === "string" && !draft.document.codeplug.folders.some((folder) => folder.id === state.folderId)) state.folderId = undefined;
+    state.groupSelection.clear(); state.groupSearch = ""; state.editingGroup = null;
     location.hash = "talkgroups"; render();
-    setNotice("File opened into the local draft only. Write to station when ready.", "warning");
+    setNotice([...new Set(["File opened into the local draft only. Undo restores the previous draft; Write to station when ready.",
+      ...migrationWarnings, ...(imported.import_warnings || []),
+      legacy && !portable ? "Old hardware settings are migration data only and were not installed in host TOML." : ""].filter(Boolean))].join(" "), "warning");
   }, { draftWrite: true });
 }
 
@@ -1422,9 +1500,18 @@ function renderMaintenance() {
   const grid = el("div", { className: "maintenance-grid" });
   grid.append(surface("Host configuration", "One authority for listener, authentication, and database location.", el("div", { className: "surface-body" },
     el("p", {}, "Host TOML settings are managed locally by the device administrator. Radio Apply does not edit listener addresses, origins, TLS, credentials, logging, or the database location."),
-    el("p", { className: "help" }, "There is no raw filesystem editor or second SQLite settings authority in this browser."))));
+    el("p", { className: "help" }, "There is no raw filesystem editor or second SQLite settings authority in this browser."),
+    facts([
+      ["Host schema", state.bootstrap?.schema_version],
+      ["Listener address", state.bootstrap?.bind],
+      ["Listener port", state.bootstrap?.port],
+      ["Editor enabled", state.bootstrap?.editor_enabled],
+      ["Authentication configured", state.bootstrap?.authentication_configured],
+      ["TLS configured", state.bootstrap?.tls_configured],
+    ]),
+    el("div", { className: "actions" }, button("Hardware details (read-only)", () => { location.hash = "device"; })))));
   const exportBody = el("div", { className: "surface-body" },
-    el("p", {}, "Download the complete typed saved revision or local draft. Full radio documents contain device-local identity and hardware configuration; handle them as sensitive programming data, not a portable codeplug."),
+    el("p", {}, "Download the complete typed saved revision or local draft. Full version 2 documents include subscriber identity but no host hardware. Portable exports omit subscriber identity. Protect all exports appropriately."),
     el("div", { className: "actions" },
       button("Export portable codeplug", () => operation(async () => {
         const exported = await api.request("maintenance.export", { format: "codeplug_json" });
@@ -1442,7 +1529,7 @@ function renderMaintenance() {
       button("Export local draft", exportLocalDraft, { disabled: !draft.document })));
   const file = el("input", { type: "file", accept: ".json,application/json", className: "file-input", id: "aggregate-import" });
   exportBody.append(el("div", { className: "subsection" }, el("label", { for: "aggregate-import" }, "Load portable codeplug or full station JSON into the local draft"),
-    file, el("p", { className: "help" }, "Portable codeplug files preserve this station's subscriber, hardware, and legacy seeds. Full station files replace those draft domains too. Neither replaces shared history or takes effect without Save and Apply."),
+    file, el("p", { className: "help" }, "Portable imports preserve local subscriber edits and diagnostic seeds. Full station imports replace those radio domains. Version 1 JSON uses explicit migration; extracted hardware never changes host TOML. History is not replaced, and nothing takes effect until Write."),
     el("div", { className: "actions" }, button("Load into draft", () => importJsonFile(file.files[0]), { "data-online": true }))));
   const legacyFile = el("input", { id: "legacy-import", type: "file", accept: ".toml,text/plain,application/toml", className: "file-input" });
   exportBody.append(el("div", { className: "subsection" },
@@ -1496,7 +1583,7 @@ function renderMaintenance() {
 
 function renderBackups() {
   const body = el("div", { className: "surface-body" },
-    el("p", {}, "Full station backups include shared history, outbox, read state, and portable preferences. They remain on the device under host-managed backup policy; this page never accepts filesystem paths."),
+    el("p", {}, "Database backups include radio configuration, shared history, outbox, read state, and portable preferences. Host TOML, hardware setup, credentials and certificates need separate protected backups. This page never accepts filesystem paths."),
     el("div", { className: "actions" },
       button("Create device backup", () => operation(async () => {
         const backup = await api.request("maintenance.backup");
@@ -1512,7 +1599,7 @@ function renderBackups() {
       body.append(el("div", { className: "subsection" }, el("h3", { className: "mono" }, backup.id),
         el("p", { className: "help" }, readableBytes(backup.bytes)),
         el("div", { className: "actions" }, button("Restore this backup", () => operation(async () => {
-          if (!await confirmAction("Restore full station backup?", `Restore device backup ${backup.id}? All configuration, messages, call history, outbox, and preferences roll back to the backup point. Old sync cursors become invalid. Restored pending sends require explicit resolution, not automatic retry. The engine must be safely stopped and will not start automatically. Unsaved drafts remain local and must not be blindly saved into the restored store.`, "Restore full backup", true)) return;
+          if (!await confirmAction("Restore station database backup?", `Restore backup ${backup.id}? Database radio configuration, messages, call history, outbox and preferences roll back to the backup point. Host TOML and hardware are not restored. Old cursors become invalid; pending sends require explicit resolution, not automatic retry. The engine must be safely stopped and will not start automatically.`, "Restore full backup", true)) return;
           await api.request("maintenance.restore", { id: backup.id, allow_disruption: false });
           draft.stage = null; draft.conflict = !!draft.document;
           state.historyInvalid = true; state.historyStale = true;
@@ -1528,20 +1615,7 @@ function renderRecovery() {
     el("p", {}, "A missing, corrupt, or mismatched store must inhibit radio startup. Preserve the existing database and external binding. No recovery action below runs automatically."),
     facts([["Store state", state.status?.storage?.state, state.status?.storage?.reason]]));
   if (state.status?.storage?.state !== "ready") {
-    body.append(notice("Use initialization only for an intentional first installation with an explicit programming document, never to hide loss of an existing database. Recovery operations are enforced by the host.", "warning"));
-    const file = el("input", { id: "initialize-document", type: "file", accept: ".json,application/json", className: "file-input" });
-    body.append(el("label", { for: "initialize-document" }, "Explicit initial station document (JSON)"), file,
-      el("div", { className: "actions" }, button("Initialize from document", () => operation(async () => {
-        const selected = file.files[0];
-        if (!selected || selected.size > 768 * 1024) throw new StationError("invalid_request", "Choose a complete station JSON document no larger than 768 KiB.");
-        let document;
-        try { document = JSON.parse(await selected.text()); }
-        catch { throw new StationError("invalid_request", "The selected file is not valid JSON."); }
-        if (!await confirmAction("Initialize a new station store?", "Create a new bound store from this explicit document only if this is an intentional new installation. Do not initialize over a missing or lost existing store; restore or adopt it instead. No engine starts automatically.", "Initialize new store", true)) return;
-        await api.request("store.initialize", { document });
-        await refreshStation(); render();
-        setNotice("The station reports initialization complete. Review saved and boot-selected programming; engine start is separate.", "success");
-      }), { className: "danger", "data-online": true })));
+    body.append(notice("An unavailable database is not proof of a first installation. Preserve the database, journals, backups and external binding. Initialization and filesystem provisioning require a verified local setup workflow; no reset, default replacement or initialization is offered here.", "warning"));
     for (const [title, op, description] of [
       ["Finalize interrupted initialization", "store.finalize_initialization", "Finalize only a pending database/binding provisioning operation that the host can validate. This does not authorize creation of an empty replacement store."],
       ["Adopt existing store", "store.adopt", "Validate and bind an existing unbound database. Do not adopt an unexpected or untrusted database. The host checks identity, schema, and recovery preconditions."],
@@ -1552,7 +1626,7 @@ function renderRecovery() {
         setNotice("The station completed the recovery operation. Inspect current status before starting the engine.", "warning");
       }), { className: "danger", "data-online": true }))));
   }
-  return surface("Database recovery", "Explicit initialization, adoption, and interrupted-setup recovery.", body);
+  return surface("Database recovery", "Preserve data; use supported explicit recovery rather than reset or guessed defaults.", body);
 }
 
 function render() {

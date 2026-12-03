@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   Draft, clone, sameRevision, newRecord, referencesTo, parseField, ordered, sameDocument,
   folderMembers, moveTalkgroups, reorderTalkgroups, removeFolderKeepingTalkgroups, recordFields,
+  DOCUMENT_VERSION, singletonFields, startupHome, setStartupMode, referenceOptions,
 } from "../model.js";
 import { fixtureDocument, token } from "./station-fixture.js";
 
@@ -119,4 +120,37 @@ test("removing a folder explicitly keeps all talkgroups in Unfiled without delet
 test("document equality ignores object key order, not ordered list changes", () => {
   assert.equal(sameDocument({ a: 1, b: [2, 3] }, { b: [2, 3], a: 1 }), true);
   assert.equal(sameDocument({ b: [2, 3] }, { b: [3, 2] }), false);
+});
+
+test("v2 has network-scoped duplex and no editable host hardware or global table", () => {
+  const document = fixtureDocument();
+  assert.equal(document.schema_version, DOCUMENT_VERSION);
+  assert.equal(Object.hasOwn(document, "device"), false);
+  assert.equal(Object.hasOwn(document.codeplug, "duplex"), false);
+  const network = newRecord("networks", document);
+  assert.deepEqual(network.duplex, {});
+  const field = recordFields("networks", document.codeplug.networks[0]).find((item) => item.path === "duplex");
+  assert.equal(field.keyKind, "duplex");
+  assert.deepEqual(singletonFields("device", document), []);
+  assert.equal(singletonFields("advanced", document).some((item) => item.path === "codeplug.duplex" || item.path.startsWith("legacy_seeds.")), false);
+  const draft = new Draft();
+  assert.throws(() => draft.load({ document: { ...document, schema_version: 1 }, revision: token(1) }), /explicit migration/);
+});
+
+test("HOME/LAST conversion preserves explicit fallback references and filters scope without inventing a group", () => {
+  const document = fixtureDocument();
+  document.codeplug.talkgroups.push({ ...clone(document.codeplug.talkgroups[0]), id: "other", name: "Other", gssi: 102, order: 10 });
+  document.codeplug.startup.choice.home = { folder: "work", scanlist: "scan", talkgroup: null };
+  const fields = singletonFields("startup", document);
+  const talkgroup = fields.find((field) => field.path.endsWith(".talkgroup"));
+  assert.deepEqual(referenceOptions(document, talkgroup).map((group) => group.id), ["group"]);
+  assert.equal(startupHome(document).talkgroup, null, "materialization belongs to the backend");
+  setStartupMode(document, "last_valid");
+  assert.deepEqual(document.codeplug.startup.choice, { mode: "last_valid", fallback: { folder: "work", scanlist: "scan", talkgroup: null } });
+  assert.equal(Object.hasOwn(document.codeplug.startup.choice, "home"), false);
+  assert.deepEqual(referencesTo(document, "folders", "work"), ["Talkgroup Test group", "Talkgroup Other", "Startup fallback"]);
+  assert.throws(() => removeFolderKeepingTalkgroups(document, "work"), /startup home or fallback/);
+  assert.equal(document.codeplug.folders.length, 1);
+  setStartupMode(document, "programmed");
+  assert.deepEqual(startupHome(document), { folder: "work", scanlist: "scan", talkgroup: null });
 });

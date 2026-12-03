@@ -383,6 +383,8 @@ h1 { font-size: 1.8rem; }
 .parameter-details > summary { cursor: pointer; font-size: .875rem; font-weight: 500; color: #475b73; }
 .parameter-details > .form-grid { margin-top: 22px; }
 .parameter-surface { max-width: 1120px; }
+.startup-mode { max-width: 520px; }
+.parameter-subheading { font-size: 1.05rem; margin: 26px 0 16px; }
 .form-grid label, .form-grid legend { font-size: .875rem; }
 .record-browser { grid-template-columns: minmax(240px,.9fr) minmax(0,1.5fr); }
 .record-heading h3 { font-size: 1.0625rem; }
