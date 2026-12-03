@@ -153,6 +153,28 @@ Software regression and cross-compilation do not establish live RF
 interoperability. Driver/sample timing, RF performance and embedded stack
 watermarks must be measured on the target setup.
 
+### Transport and encoding
+
+WebSocket with versioned JSON is the current browser/native baseline: one
+served interface supports authenticated bidirectional commands, observations
+and coded speech without a browser-only proxy or a second API. Typed
+validation, explicit identities, bounded queues and outcome semantics matter
+more here than changing the serializer.
+
+Protobuf could reduce some payload sizes, but adds schema/code-generation
+coordination and does not remove TCP head-of-line blocking or make uncertain
+RF outcomes exactly-once. JSON speech carries coded bits, not PCM; it is still
+less compact than a binary representation. This is a practical baseline, not
+a claim of hard real-time performance on every USB/LAN link.
+
+One port does not require bulk programming and live speech to share a TCP
+connection. Keep large management transfers on a separate authenticated
+management session when operating live audio. Both sessions use the same
+listener and contract; only the RF session owns the controller lease.
+Expired speech is discarded, not replayed after a stalled transfer. Consider a
+negotiated binary speech representation only if target measurements justify
+it, without replacing the management protocol speculatively.
+
 ## Source map
 
 Adapter paths below are relative to `crates/tetra-entities/src`; portable paths
