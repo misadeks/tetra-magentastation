@@ -59,6 +59,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libsoapysdr-dev pkg-config clang libclang-dev
       - run: cargo test --workspace --locked
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Check browser model and API behavior
+        working-directory: bins/magentastation/web
+        run: npm test
       - name: Check the reference interface client
         run: |
           python -m pip install "websockets>=15"
