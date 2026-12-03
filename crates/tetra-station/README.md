@@ -50,6 +50,10 @@ intersection. Explicit talkgroup selection must match the specified scope.
 The selected HOME group seeds TX selection and desired manual affiliation.
 The complete base/home/list union must fit the target group limit. None of this
 proves network acceptance or initiates a call/PTT.
+Materialized TOML retains only programmed base affiliations in `ms.attach_groups`;
+HOME/current manual contributions stay in `startup_operator` and `initial_groups`
+so the host can install and later remove them through the normal intent path.
+Install that intent and the initial identity filter before starting radio timing.
 
 LAST uses complete valid remembered operator intent, otherwise the declared
 fallback with a warning. A remembered preferred TX target does not invent an

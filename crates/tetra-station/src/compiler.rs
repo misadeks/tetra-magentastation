@@ -776,6 +776,18 @@ pub fn materialize_with_intent(
     }
     let compiled = compile(&resolved, target)?;
     let mut cfg = compiled.stack_config()?;
+    // Operator contributions must remain removable; MM owns this field as permanent base policy.
+    let ms = cfg.ms.as_mut().ok_or_else(|| invalid("compiled subscriber is missing"))?;
+    ms.attach_groups = document.codeplug.startup.raw_attach_groups.clone();
+    for id in &document.codeplug.startup.attach_talkgroups {
+        let group = document
+            .codeplug
+            .talkgroups
+            .iter()
+            .find(|group| &group.id == id)
+            .ok_or_else(|| invalid("base affiliation references missing talkgroup"))?;
+        ms.attach_groups.push(group.gssi);
+    }
     let seed = &document.legacy_seeds;
     cfg.phy_io = old::CfgPhyIo {
         backend: device.backend,

@@ -202,6 +202,37 @@ fn last_valid_falls_back_explicitly_but_same_host_restart_preserves_current_inte
 }
 
 #[test]
+fn operator_home_and_manual_groups_do_not_become_permanent_engine_base_affiliations() {
+    let mut doc = document();
+    doc.codeplug.startup.raw_attach_groups = vec![42];
+    doc.codeplug.startup.choice = StartupChoice::Programmed {
+        home: HomeSelection {
+            talkgroup: Some("first".into()),
+            ..Default::default()
+        },
+    };
+    let home = materialize_engine(&doc, &TargetProfile::default(), &device(), None).unwrap();
+    assert_eq!(home.initial_groups, vec![42, 101]);
+    assert_eq!(home.stack_config().unwrap().ms.unwrap().attach_groups, vec![42]);
+    let manual = OperatorState {
+        selected_talkgroup: Some("second".into()),
+        manual_talkgroups: vec!["second".into()],
+        ..Default::default()
+    };
+    let running = materialize_with_intent(&doc, &TargetProfile::default(), &device(), &manual).unwrap();
+    assert_eq!(running.initial_groups, vec![42, 102]);
+    assert_eq!(running.stack_config().unwrap().ms.unwrap().attach_groups, vec![42]);
+    let detached = OperatorState {
+        manual_talkgroups: Vec::new(),
+        ..manual
+    };
+    let after = materialize_with_intent(&doc, &TargetProfile::default(), &device(), &detached).unwrap();
+    assert_eq!(after.initial_groups, vec![42]);
+    assert_eq!(after.stack_config().unwrap().ms.unwrap().attach_groups, vec![42]);
+    assert_eq!(running.engine_settings, after.engine_settings);
+}
+
+#[test]
 fn live_intent_and_future_startup_changes_do_not_change_immutable_radio_identity() {
     let mut doc = document();
     let initialized = materialize_engine(&doc, &TargetProfile::default(), &device(), None).unwrap();
