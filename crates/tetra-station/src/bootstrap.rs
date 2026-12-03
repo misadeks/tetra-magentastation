@@ -108,7 +108,8 @@ impl HostConfig {
         if text.len() > 64 * 1024 {
             return Err(invalid("host TOML exceeds 64 KiB"));
         }
-        let mut config: Self = toml::from_str(&text)?;
+        let mut config: Self =
+            toml::from_str(&text).map_err(|error| invalid(tetra_config::magentastation::config_error_summary(&text, &error)))?;
         config.validate()?;
         let directory = location.parent().ok_or_else(|| invalid("host TOML has no parent directory"))?;
         let resolve = |path: &mut PathBuf| {
