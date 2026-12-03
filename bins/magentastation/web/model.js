@@ -1,0 +1,218 @@
+export const clone = (value) => structuredClone(value);
+export const sameRevision = (a, b) => !!a && !!b &&
+  a.store_id === b.store_id && a.recovery_epoch === b.recovery_epoch && a.revision_id === b.revision_id;
+export const revisionLabel = (revision) => revision ? String(revision.revision_id) : "Unavailable";
+export const revisionDetail = (revision) => revision
+  ? `Store ${revision.store_id} · recovery ${revision.recovery_epoch}` : "No acknowledged revision reported";
+export const getPath = (object, path) => path.split(".").reduce((value, key) => value?.[key], object);
+export function setPath(object, path, value) {
+  const keys = path.split(".");
+  const key = keys.pop();
+  const parent = keys.reduce((item, name) => item[name], object);
+  parent[key] = value;
+}
+
+export class Draft {
+  load(result) {
+    if (!result.document || result.document.schema_version !== 1 || !result.revision) {
+      throw new Error("This station returned an unsupported programming document.");
+    }
+    this.document = clone(result.document);
+    this.original = clone(result.document);
+    this.base = clone(result.revision);
+    this.stage = null;
+    this.validation = null;
+    this.conflict = false;
+    this.generation = (this.generation || 0) + 1;
+  }
+  get dirty() { return !!this.document && JSON.stringify(this.document) !== JSON.stringify(this.original); }
+  changed() {
+    this.stage = null;
+    this.validation = null;
+    this.generation += 1;
+  }
+  staged(result, generation) {
+    if (generation !== this.generation || !sameRevision(result.base_revision, this.base)) return false;
+    this.validation = result.validation;
+    this.stage = result;
+    return true;
+  }
+}
+
+export const domains = [
+  { id: "networks", title: "Networks & home", singular: "network", description: "Allowed networks apply to the whole codeplug. Home is an explicit network reference." },
+  { id: "frequency_lists", title: "Frequencies", singular: "frequency list", description: "Program downlink acquisition lists or carrier ranges. These are not talkgroup channels." },
+  { id: "folders", title: "Folders", singular: "folder", description: "Organize talkgroups without tying them to an RF frequency." },
+  { id: "talkgroups", title: "Talkgroups", singular: "talkgroup", description: "Stable IDs preserve references when names or display order change." },
+  { id: "scanlists", title: "Scanlists", singular: "scanlist", description: "Program group membership here. Startup policy and current radio affiliations are separate." },
+  { id: "contacts", title: "Contacts", singular: "contact", description: "Individual ISSI or an external number through a programmed gateway." },
+  { id: "gateways", title: "Gateways", singular: "gateway", description: "External contacts reference these gateway subscriber identities and optional prefixes." },
+  { id: "startup", title: "Startup policy", description: "These programmed defaults do not change current affiliations when saved." },
+  { id: "subscriber", title: "Subscriber", description: "Device-local subscriber identity and supported registration policy. Not part of ordinary portable codeplug export." },
+  { id: "device", title: "Radio hardware", description: "Advanced device-local radio settings. Hardware restrictions are validated by the station." },
+  { id: "advanced", title: "Advanced", description: "Home display, duplex settings, and explicit legacy seed data. Host TOML settings are not edited here." },
+];
+
+const text = (path, label, extra = {}) => ({ path, label, type: "text", ...extra });
+const number = (path, label, min, max, extra = {}) => ({ path, label, type: "number", min, max, ...extra });
+const refs = (path, label, source, extra = {}) => ({ path, label, type: "refs", source, ...extra });
+const ref = (path, label, source, extra = {}) => ({ path, label, type: "ref", source, ...extra });
+const check = (path, label) => ({ path, label, type: "boolean" });
+const nameOrder = [text("name", "Name", { required: true }), number("order", "Display order", 0, 4294967295)];
+
+export function recordFields(domain, row) {
+  switch (domain) {
+    case "networks": return [
+      text("name", "Network name", { nullable: true }),
+      number("mcc", "MCC", 0, 1023), number("mnc", "MNC", 0, 16383),
+      number("order", "Display order", 0, 4294967295),
+      number("priority_hint", "Priority hint", 0, 4294967295, { help: "Stored only; does not rank network selection." }),
+    ];
+    case "folders": return nameOrder;
+    case "talkgroups": return [
+      ...nameOrder, number("gssi", "GSSI", 1, 16777215),
+      ref("folder", "Folder", "folders", { nullable: true }),
+      number("class_of_usage_hint", "Class-of-usage hint", 0, 7, { nullable: true, help: "Stored only; not an enforced startup affiliation class." }),
+    ];
+    case "scanlists": return [...nameOrder, refs("talkgroups", "Member talkgroups", "talkgroups")];
+    case "gateways": return [
+      ...nameOrder, number("gateway_issi", "Gateway ISSI", 1, 16777215),
+      text("prefix", "Dial prefix", { nullable: true, help: "Optional digits prepended to external contact numbers." }),
+    ];
+    case "contacts": return [
+      ...nameOrder, text("callsign", "Callsign", { nullable: true }),
+      ...(row.target.kind === "issi" ? [number("target.issi", "Individual ISSI", 1, 16777215)] : [
+        ref("target.gateway", "Gateway", "gateways"), text("target.number", "External number", { required: true }),
+      ]),
+    ];
+    case "frequency_lists": return [
+      ...nameOrder,
+      ...(row.source.kind === "list" ? [
+        { path: "source.frequencies_hz", label: "Downlink frequencies (Hz)", type: "numbers", min: 1, max: 4294967295, help: "One frequency per line, in acquisition order. No automatic range expansion in the browser." },
+      ] : [
+        number("source.band", "Band (100 MHz units)", 0, 8),
+        number("source.start_carrier", "First carrier", 0, 3999),
+        number("source.stop_carrier", "Last carrier", 0, 3999),
+        number("source.step", "Carrier step", 1, 3999),
+        { path: "source.offsets_hz", label: "Offsets (Hz)", type: "offsets", help: "Choose the permitted offsets to probe for each carrier." },
+      ]),
+      number("dwell_ms_hint", "Dwell hint (ms)", 0, 4294967295, { help: "Stored only; not a per-list PHY dwell timer." }),
+    ];
+    default: return [];
+  }
+}
+
+export function singletonFields(domain, document) {
+  if (domain === "startup") return [
+    refs("codeplug.acquisition", "Acquisition order", "frequency_lists", { ordered: true, help: "Only these lists are selected for acquisition, in this order." }),
+    refs("codeplug.startup.attach_talkgroups", "Attach these talkgroups at startup", "talkgroups"),
+    refs("codeplug.startup.enabled_scanlists", "Enable these scanlists at startup", "scanlists"),
+    { path: "codeplug.startup.raw_attach_groups", label: "Legacy raw startup GSSIs", type: "numbers", min: 0, max: 16777215, help: "Preserved legacy identities. Prefer stable talkgroup references; the station validates the total affiliation union." },
+  ];
+  if (domain === "subscriber") return [
+    number("subscriber.issi", "Own ISSI", 1, 16777215),
+    number("subscriber.subscriber_class", "Subscriber class", 1, 16),
+    number("subscriber.registration.class_of_ms", "Class of MS (integer bit field)", 0, 16777215, { help: "Only station-supported capability advertisements are accepted." }),
+    check("subscriber.registration.initial_class_of_ms", "Include class of MS in initial registration"),
+    check("subscriber.registration.initial_ssi", "Include SSI in initial registration"),
+    check("subscriber.registration.initial_mni", "Include MNI in initial registration"),
+    check("subscriber.registration.initial_groups", "Include groups in initial registration"),
+    check("subscriber.registration.request_to_append_la", "Request appended location area"),
+    number("subscriber.registration.energy_saving_mode", "Energy-saving mode", 0, 7, { nullable: true, help: "Blank uses the supported registration default. Unsupported values are rejected." }),
+  ];
+  if (domain === "device") return [
+    { path: "device.backend", label: "Radio backend", type: "select", options: ["None", "SoapySdr"], help: "None is offline management, not simulated RF." },
+    ...(document.device.soapysdr ? [
+      text("device.soapysdr.selector", "SoapySDR device selector", { required: true }),
+      number("device.soapysdr.sample_rate", "Sample rate (samples/s)", 1, 4294967295, { decimal: true }),
+      number("device.soapysdr.ppm_error", "Frequency correction (ppm)", -1000000, 1000000, { decimal: true }),
+      number("device.soapysdr.rx_channel", "RX channel", 0, 65535),
+      number("device.soapysdr.tx_channel", "TX channel", 0, 65535),
+      text("device.soapysdr.rx_antenna", "RX antenna", { nullable: true }),
+      text("device.soapysdr.tx_antenna", "TX antenna", { nullable: true }),
+      { path: "device.soapysdr.rx_gains", label: "RX gain elements", type: "map", decimal: true },
+      { path: "device.soapysdr.tx_gains", label: "TX gain elements", type: "map", decimal: true },
+    ] : []),
+  ];
+  if (domain === "advanced") return [
+    ...(document.codeplug.features.home_display ? [
+      check("codeplug.features.home_display.enabled", "Enable home display"),
+      number("codeplug.features.home_display.pid", "Home-display PID", 0, 255),
+    ] : []),
+    { path: "codeplug.duplex", label: "Duplex overrides (index → spacing in Hz)", type: "map", min: 0, max: 4294967295, help: "Global index keys 0–7. No per-network precedence is implied." },
+    number("legacy_seeds.initial_downlink_hz", "Legacy initial downlink (Hz)", 1, 4294967295, { nullable: true }),
+    number("legacy_seeds.initial_uplink_hz", "Legacy initial uplink (Hz)", 1, 4294967295, { nullable: true }),
+    number("legacy_seeds.cell.main_carrier", "Legacy main carrier", 0, 3999),
+    number("legacy_seeds.cell.band", "Legacy frequency band", 0, 8),
+    number("legacy_seeds.cell.offset_hz", "Legacy offset (Hz)", -6250, 12500),
+    number("legacy_seeds.cell.duplex_index", "Legacy duplex index", 0, 7),
+    number("legacy_seeds.cell.custom_duplex_spacing", "Legacy custom duplex spacing (Hz)", 0, 4294967295, { nullable: true }),
+    check("legacy_seeds.cell.reverse_operation", "Legacy reverse operation"),
+    number("legacy_seeds.cell.location_area", "Legacy location area", 0, 65535),
+    number("legacy_seeds.cell.colour_code", "Legacy colour code", 0, 63),
+  ];
+  return [];
+}
+
+export function newRecord(domain, document, variant = null) {
+  const rows = document.codeplug[domain];
+  const order = rows.reduce((max, row) => Math.max(max, row.order), 0);
+  const id = `${domain.replaceAll("_", "-")}-${crypto.randomUUID()}`;
+  const base = { id, name: "", order: Math.min(4294967295, order + 10) };
+  switch (domain) {
+    case "networks": return { ...base, name: null, mcc: 0, mnc: 0, priority_hint: 0 };
+    case "folders": return base;
+    case "talkgroups": return { ...base, gssi: 1, folder: null, class_of_usage_hint: null };
+    case "scanlists": return { ...base, talkgroups: [] };
+    case "gateways": return { ...base, gateway_issi: 1, prefix: null };
+    case "contacts": return { ...base, callsign: null, target: variant === "external"
+      ? { kind: "external", gateway: document.codeplug.gateways[0]?.id || "", number: "" }
+      : { kind: "issi", issi: 1 } };
+    case "frequency_lists": return { ...base, dwell_ms_hint: 1000, source: variant === "range"
+      ? { kind: "range", band: 4, start_carrier: 0, stop_carrier: 0, step: 1, offsets_hz: [0] }
+      : { kind: "list", frequencies_hz: [] } };
+    default: throw new Error("This domain does not contain records.");
+  }
+}
+
+export const ordered = (rows) => [...rows].sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+
+export function referencesTo(document, domain, id) {
+  const cp = document.codeplug;
+  const references = [];
+  const add = (condition, name) => { if (condition) references.push(name); };
+  if (domain === "networks") add(cp.home_network === id, "Home network");
+  if (domain === "folders") for (const group of cp.talkgroups) add(group.folder === id, `Talkgroup ${group.name || group.id}`);
+  if (domain === "talkgroups") {
+    for (const list of cp.scanlists) add(list.talkgroups.includes(id), `Scanlist ${list.name || list.id}`);
+    add(cp.startup.attach_talkgroups.includes(id), "Startup talkgroups");
+  }
+  if (domain === "scanlists") add(cp.startup.enabled_scanlists.includes(id), "Startup scanlists");
+  if (domain === "frequency_lists") add(cp.acquisition.includes(id), "Acquisition order");
+  if (domain === "gateways") for (const contact of cp.contacts) {
+    add(contact.target.kind === "external" && contact.target.gateway === id, `Contact ${contact.name || contact.id}`);
+  }
+  return references;
+}
+
+export function parseField(field, value) {
+  if (field.type === "number") {
+    if (value === "" && field.nullable) return { value: null };
+    if (value.trim() === "") return { error: "Enter a number." };
+    const number = Number(value);
+    if (!Number.isFinite(number) || (!field.decimal && !Number.isSafeInteger(number))) {
+      return { error: field.decimal ? "Enter a finite number." : "Enter a whole number." };
+    }
+    if (number < field.min || number > field.max) return { error: `Use a value from ${field.min} to ${field.max}.` };
+    return { value: number };
+  }
+  if (field.type === "numbers") {
+    const values = value.trim() ? value.trim().split(/[\s,]+/).map(Number) : [];
+    if (values.some((n) => !Number.isSafeInteger(n) || n < field.min || n > field.max)) {
+      return { error: `Enter whole numbers from ${field.min} to ${field.max}, separated by spaces, commas, or lines.` };
+    }
+    return { value: values };
+  }
+  if (field.required && !value.trim()) return { error: "Enter a value." };
+  return { value: value === "" && field.nullable ? null : value };
+}

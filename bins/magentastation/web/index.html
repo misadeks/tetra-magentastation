@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="referrer" content="no-referrer">
+  <title>MagentaStation · Programming &amp; status</title>
+  <link rel="icon" href="/magentastation.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="topbar">
+    <a class="brand" href="#overview" aria-label="MagentaStation overview">
+      <img src="/magentastation.svg" width="38" height="38" alt="">
+      <span>MagentaStation<small>Programming &amp; status</small></span>
+    </a>
+    <div class="connection-tools">
+      <span id="connection" class="connection" role="status">Not connected</span>
+      <button id="disconnect" class="quiet" type="button" hidden>Lock</button>
+    </div>
+  </header>
+  <div class="workspace">
+    <aside class="navigation" aria-label="Station navigation">
+      <nav id="main-nav" aria-label="Product areas">
+        <a href="#overview" aria-current="page"><span class="nav-mark" aria-hidden="true">▦</span>Overview</a>
+        <a href="#programming"><span class="nav-mark" aria-hidden="true">≡</span>Programming</a>
+        <a href="#history"><span class="nav-mark" aria-hidden="true">↔</span>Messages &amp; calls</a>
+        <a href="#maintenance"><span class="nav-mark" aria-hidden="true">⌘</span>Maintenance</a>
+      </nav>
+      <div class="navigation-note">
+        <strong>Device management</strong>
+        <p>Saving programming does not change the running radio. Apply a saved revision explicitly.</p>
+        <span>No browser voice or PTT</span>
+      </div>
+    </aside>
+    <main id="main" tabindex="-1">
+      <noscript><div class="notice error">JavaScript is required for the device editor. No configuration has been changed.</div></noscript>
+      <section id="auth" class="auth-panel" aria-labelledby="auth-title">
+        <div class="section-heading">
+          <div><h1 id="auth-title">Connect to this station</h1>
+          <p>Authenticate before viewing programming, shared messages, or diagnostics.</p></div>
+        </div>
+        <form id="auth-form">
+          <label for="credential">Management credential</label>
+          <input id="credential" name="credential" type="password" autocomplete="off" spellcheck="false" aria-describedby="credential-help" required>
+          <p id="credential-help" class="help">Use the credential provisioned on this MagentaStation. It stays in this page's memory and is cleared when you lock or reload.</p>
+          <button id="connect" class="primary" type="submit">Unlock station</button>
+        </form>
+        <div id="auth-error" class="notice error" role="alert" hidden></div>
+        <details class="setup-help">
+          <summary>First connection or certificate problem?</summary>
+          <p>Use the address and credential supplied by the device administrator. If your browser does not trust the device certificate, install the administrator-provided certificate through your operating system or browser. This page cannot bypass certificate trust.</p>
+          <p>Management access does not claim the native app's radio-control lease. Host listener, authentication, and database-location settings are managed separately in the host configuration.</p>
+        </details>
+      </section>
+      <div id="station" hidden>
+        <div id="global-notice" class="notice" role="status" hidden></div>
+        <div id="content" aria-busy="false"></div>
+      </div>
+    </main>
+  </div>
+  <dialog id="confirmation" aria-labelledby="confirmation-title" aria-describedby="confirmation-body">
+    <form method="dialog">
+      <h2 id="confirmation-title"></h2>
+      <p id="confirmation-body"></p>
+      <div class="actions dialog-actions">
+        <button value="cancel" autofocus>Cancel</button>
+        <button id="confirmation-accept" class="primary" value="confirm">Confirm</button>
+      </div>
+    </form>
+  </dialog>
+  <div id="announcer" class="sr-only" role="status" aria-live="polite"></div>
+</body>
+</html>
