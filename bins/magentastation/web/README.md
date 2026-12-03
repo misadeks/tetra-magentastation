@@ -32,6 +32,10 @@ removing to Unfiled keeps the group. Deleting a folder explicitly keeps its
 members in Unfiled. Deleting a canonical talkgroup refuses dangling
 scanlist/startup references. Undo restores local edits. Properties and the
 other codeplug/radio sections remain available on demand.
+The single Codeplug section hierarchy is in the left sidebar, with an
+accessible side drawer on smaller screens. Folder results and talkgroup rows
+have independently bounded scrolling; a long codeplug does not expand either
+pane beyond its work area.
 Startup affiliation defaults are separate from remembered operator intent and
 actual radio affiliations.
 

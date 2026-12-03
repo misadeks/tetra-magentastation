@@ -22,10 +22,36 @@ const state = {
   editingGroup: null, undo: [], writeUncertain: false, refreshQueued: false, lastPlan: null,
   acknowledgedWrite: null, folderInitialized: false,
   registrationOpen: false,
+  lastWrittenRevision: null,
 };
 let fieldId = 0;
 let refreshTimer = null;
 let refreshInFlight = false;
+const sectionMedia = window.matchMedia("(max-width: 900px)");
+let returnSectionFocus = true;
+let focusSectionContent = false;
+
+function focusMainContent() {
+  $("#main").focus({ preventScroll: true });
+  window.scrollTo(0, 0);
+}
+function closeSections(returnFocus = true) {
+  returnSectionFocus = returnFocus;
+  const drawer = $("#section-drawer");
+  if (drawer.open) drawer.close();
+  $("#section-toggle").setAttribute("aria-expanded", "false");
+}
+function syncSectionNavigation() {
+  const sidebar = $("#section-sidebar");
+  const toggle = $("#section-toggle");
+  const menu = $("#module-list");
+  sidebar.hidden = state.locked || sectionMedia.matches;
+  toggle.hidden = state.locked || !sectionMedia.matches;
+  const destination = sectionMedia.matches ? $("#section-drawer-content") : sidebar;
+  if (!sectionMedia.matches) closeSections(false);
+  if (menu.parentElement !== destination) destination.append(menu);
+  if (state.locked) closeSections(false);
+}
 
 function el(tag, attrs = {}, ...children) {
   const node = document.createElement(tag);
@@ -323,6 +349,7 @@ function scheduleRefresh(event) {
     if (state.applyWatch) {
       if (sameRevision(activeState()?.revision, state.applyWatch.revision)) {
         const target = state.applyWatch.revision;
+        state.lastWrittenRevision = target;
         state.acknowledgedWrite = null;
         state.applyWatch = null;
         state.writeUncertain = false;
@@ -336,7 +363,12 @@ function scheduleRefresh(event) {
     else {
       updateActions();
       if (draft.conflict && state.area === "programming") {
-        setNotice("Another frontend saved a different revision. Your draft is preserved. Export it, then reload saved and reapply changes deliberately; no stale overwrite is allowed.", "error");
+        const writtenTargetActive = !draft.dirty && !state.fieldErrors.size &&
+          sameRevision(draft.base, state.lastWrittenRevision) && sameRevision(activeState()?.revision, state.lastWrittenRevision) &&
+          !sameRevision(state.saved?.revision, state.lastWrittenRevision);
+        setNotice(writtenTargetActive ? activationNotice(state.lastWrittenRevision)
+          : "Another frontend saved a different revision. Your draft is preserved. Export it, then reload saved and reapply changes deliberately; no stale overwrite is allowed.",
+        writtenTargetActive ? "warning" : "error");
       }
     }
   }, 300);
@@ -1124,7 +1156,7 @@ async function writeDraft(apply = true) {
     const refreshed = await refreshStation();
     const target = outcome.saved.revision;
     const active = refreshed && sameRevision(activeState()?.revision, target);
-    if (active) { state.acknowledgedWrite = null; state.applyWatch = null; }
+    if (active) { state.lastWrittenRevision = target; state.acknowledgedWrite = null; state.applyWatch = null; }
     else if (apply) state.applyWatch = { revision: clone(target), operation_id: outcome.applied.operation_id };
     if (!draft.conflict) state.writeUncertain = false;
     render();
@@ -1139,6 +1171,13 @@ async function reloadDraft() {
 }
 function renderProgramming() {
   const domain = domains.find((item) => item.id === state.domain);
+  if (domain.id === "device") return el("div", {},
+    heading("Hardware setup", "Hardware is outside the editable codeplug.", [
+      button("Refresh status", () => operation(async () => { await refreshStation({ config: false }); render(); }), { "data-online": true }),
+    ]),
+    notice("Use the station’s supported local host setup for SDR selection, sample rate, channels, antennas, gains and frequency correction. This page provides no hardware-edit or hardware-write controls."),
+    surface("Station observation", "Read-only information reported by the host.", el("div", { className: "surface-body" },
+      facts([["Engine backend", state.status?.engine?.backend, state.status?.engine?.reason || "No hardware configuration is changed by viewing this page."]]))));
   const result = el("div", {}, heading(domain.title, domain.id === "talkgroups"
     ? "Manage folders and talkgroups. Edit names and identities directly." : domain.description,
   [el("span", { className: "draft-state", "data-draft-state": true, role: "status" }),
@@ -1518,20 +1557,26 @@ function renderRecovery() {
 
 function render() {
   $(".workspace").dataset.area = state.locked ? "locked" : state.area;
-  $("#module-menu").hidden = state.locked;
+  syncSectionNavigation();
   if (!state.locked) {
     const menu = $("#module-list");
-    const domain = domains.find((item) => item.id === state.domain);
-    $("#module-name").textContent = domain?.title || "Talkgroups";
-    menu.replaceChildren(...[
-      ["Codeplug", ["talkgroups", "scanlists", "networks", "frequency_lists", "contacts", "gateways"]],
-      ["Radio", ["subscriber", "device", "startup", "advanced"]],
-    ].map(([title, ids]) => el("section", {}, el("h2", {}, title), ids.map((id) =>
-      el("a", { href: `#${id}`, "aria-current": state.area === "programming" && state.domain === id ? "page" : null,
+    if (!menu.childElementCount) menu.append(...[
+      ["Groups & scanning", ["talkgroups", "scanlists"]],
+      ["Networks & acquisition", ["networks", "frequency_lists"]],
+      ["Contacts & services", ["contacts", "gateways"]],
+      ["General", ["subscriber", "startup", "advanced"]],
+    ].map(([title, ids]) => el("section", { className: "section-group" }, el("h3", {}, title), ids.map((id) =>
+      el("a", { href: `#${id}`,
         onClick: () => {
-          $("#module-menu").open = false;
-          if (location.hash === `#${id}`) { state.area = "programming"; state.domain = id; state.editingGroup = null; render(); }
+          closeSections(false); focusSectionContent = true;
+          if (location.hash === `#${id}`) {
+            state.area = "programming"; state.domain = id; state.editingGroup = null; render(); focusMainContent(); focusSectionContent = false;
+          }
         } }, domains.find((item) => item.id === id).title)))));
+    for (const link of menu.querySelectorAll("a")) {
+      if (state.area === "programming" && link.hash === `#${state.domain}`) link.setAttribute("aria-current", "page");
+      else link.removeAttribute("aria-current");
+    }
   }
   if (state.locked) return;
   fieldId = 0;
@@ -1554,14 +1599,17 @@ function route() {
     state.area = ["overview", "history", "maintenance"].includes(hash) ? hash : "programming";
     if (state.area === "programming") state.domain = "talkgroups";
   }
-  $("#module-menu").open = false;
+  closeSections(false);
   render();
+  if (focusSectionContent) { focusMainContent(); focusSectionContent = false; }
 }
 
 api.addEventListener("connection", ({ detail }) => {
   state.connected = detail.state === "connected";
   $("#connection").dataset.state = detail.state;
   $("#connection").textContent = detail.state === "connected" ? "Connected · management" : detail.state === "connecting" ? "Connecting…" : "Offline";
+  $("#connection").setAttribute("aria-label", $("#connection").textContent);
+  $("#connection").title = $("#connection").textContent;
   if (detail.state === "offline" && !state.locked) {
     draft.stage = null;
     setNotice("Disconnected. Your draft is preserved in this page. Re-authenticate and inspect station state; no saves or radio actions will be replayed.", "warning");
@@ -1596,10 +1644,11 @@ $("#auth-form").addEventListener("submit", async (event) => {
     setNotice(); route();
     await refreshStation();
     state.loading = false; render();
-    $("#main").focus();
+    focusMainContent();
   } catch (error) {
     api.close(); state.connected = false;
     $("#connection").textContent = "Not connected";
+    $("#connection").setAttribute("aria-label", "Not connected"); $("#connection").title = "Not connected";
     $("#auth-error").textContent = explainError(error); $("#auth-error").hidden = false;
     $("#credential").focus();
   } finally { $("#connect").disabled = false; }
@@ -1608,13 +1657,29 @@ $("#disconnect").addEventListener("click", () => {
   api.close(); state.connected = false; state.locked = true; draft.stage = null;
   $("#auth").hidden = false; $("#station").hidden = true; $("#disconnect").hidden = true;
   $("#connection").textContent = "Locked"; $("#connection").dataset.state = "offline";
+  $("#connection").setAttribute("aria-label", "Locked"); $("#connection").title = "Locked";
   render();
   $("#credential").focus();
 });
 $(".skip-link").addEventListener("click", (event) => {
-  event.preventDefault(); $("#main").focus(); $("#main").scrollIntoView({ block: "start" });
+  event.preventDefault(); focusMainContent();
 });
 window.addEventListener("hashchange", route);
+$("#section-toggle").addEventListener("click", () => {
+  if (state.locked) return;
+  returnSectionFocus = true;
+  $("#section-drawer").showModal();
+  $("#section-toggle").setAttribute("aria-expanded", "true");
+});
+$("#section-close").addEventListener("click", () => closeSections());
+$("#section-drawer").addEventListener("close", () => {
+  $("#section-toggle").setAttribute("aria-expanded", "false");
+  if (returnSectionFocus && !$("#section-toggle").hidden) $("#section-toggle").focus();
+});
+sectionMedia.addEventListener("change", syncSectionNavigation);
+new ResizeObserver(() => {
+  document.documentElement.style.setProperty("--app-header-height", `${$(".topbar").offsetHeight}px`);
+}).observe($(".topbar"));
 window.addEventListener("keydown", (event) => {
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k" && !state.locked && !$("#editor-dialog").open) {
     event.preventDefault();

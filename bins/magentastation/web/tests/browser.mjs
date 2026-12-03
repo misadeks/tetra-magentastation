@@ -49,14 +49,20 @@ try {
       });
     }
     const capture = async (label) => {
-      if (screenshots) await page.screenshot({ path: join(screenshots, `${realUrl ? "offline-host" : "fixture"}-${name}-${label}.png`), fullPage: true });
+      if (screenshots) {
+        await page.evaluate(() => window.scrollTo(0, 0));
+        const drawer = await page.locator("#section-drawer").evaluate((dialog) => dialog.open);
+        await page.screenshot({ path: join(screenshots, `${realUrl ? "offline-host" : "fixture"}-${name}-${label}.png`), fullPage: !drawer });
+      }
     };
     const login = async (credential = realCredential || "fixture-only-credential") => {
       await page.getByLabel("Management credential", { exact: true }).fill(credential);
       await page.getByRole("button", { name: "Unlock station", exact: true }).click();
     };
     const domain = async (label) => {
-      if (!await page.locator("#module-menu").evaluate((menu) => menu.open)) await page.locator("#module-name").click();
+      if (await page.locator("#section-toggle").isVisible() && !await page.locator("#section-drawer").evaluate((drawer) => drawer.open)) {
+        await page.getByRole("button", { name: "Sections", exact: true }).click();
+      }
       await page.locator("#module-list").getByRole("link", { name: label, exact: true }).click();
       await page.getByRole("heading", { name: label, exact: true, level: 1 }).waitFor();
     };
@@ -83,15 +89,56 @@ try {
     if (fixture) await firstName().waitFor();
     assert.equal(await page.locator("#credential").inputValue(), "");
     assert.deepEqual(await page.evaluate(() => [Object.keys(localStorage), Object.keys(sessionStorage)]), [[], []]);
+    if (name === "mobile") {
+      await page.getByRole("button", { name: "Sections", exact: true }).click();
+      await page.getByRole("dialog", { name: "Codeplug", exact: true }).waitFor();
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => document.querySelector("#section-toggle").getAttribute("aria-expanded") === "false" && document.activeElement.id === "section-toggle");
+      assert.equal(await page.locator("#section-drawer").evaluate((drawer) => drawer.open), false);
+      assert.equal(await page.locator("#section-toggle").getAttribute("aria-expanded"), "false");
+      assert.equal(await page.evaluate(() => document.activeElement.id), "section-toggle");
+    }
     await capture("talkgroups-initial");
     if (screenshots) {
-      await page.locator("#module-name").click();
+      if (await page.locator("#section-toggle").isVisible()) await page.getByRole("button", { name: "Sections", exact: true }).click();
       await capture("sections");
-      await page.locator("#module-name").click();
+      if (await page.locator("#section-drawer").evaluate((drawer) => drawer.open)) await page.getByRole("button", { name: "Close", exact: true }).click();
     }
 
     if (fixture) {
       assert.equal(await page.locator(".folder-result").count(), 200);
+      assert.equal(await page.locator(".module-menu").count(), 0, "section navigation must not be a top dropdown");
+      if (name === "desktop") {
+        await page.setViewportSize({ width: 1014, height: 985 });
+        const bounds = await page.evaluate(() => {
+          const shell = document.querySelector(".organize-shell").getBoundingClientRect();
+          const folder = document.querySelector(".folder-nav").getBoundingClientRect();
+          const group = document.querySelector(".folder-content").getBoundingClientRect();
+          const list = document.querySelector(".folder-list");
+          return { shellHeight: shell.height, folderHeight: folder.height, groupHeight: group.height, folderClient: list.clientHeight, folderScroll: list.scrollHeight };
+        });
+        assert.ok(bounds.folderHeight <= bounds.shellHeight + 1, JSON.stringify(bounds));
+        assert.ok(bounds.groupHeight <= bounds.shellHeight + 1, JSON.stringify(bounds));
+        assert.ok(bounds.folderClient > 0 && bounds.folderScroll > bounds.folderClient + 100);
+        await page.locator(".folder-list").hover();
+        const beforeFolderWheel = await page.evaluate(() => scrollY);
+        await page.mouse.wheel(0, 620);
+        await page.waitForFunction(() => document.querySelector(".folder-list").scrollTop > 0);
+        assert.equal(await page.evaluate(() => scrollY), beforeFolderWheel, "folder wheel must scroll the pane, not escape into the page");
+        await page.getByRole("button", { name: /^All talkgroups \(/ }).click();
+        await page.locator(".members").hover();
+        const beforeGroupWheel = await page.evaluate(() => scrollY);
+        await page.mouse.wheel(0, 620);
+        await page.waitForFunction(() => document.querySelector(".members").scrollTop > 0);
+        assert.equal(await page.evaluate(() => scrollY), beforeGroupWheel, "talkgroup wheel must scroll its bounded pane");
+        const members = await page.locator(".members").evaluate((list) => ({ client: list.clientHeight, scroll: list.scrollHeight }));
+        assert.ok(members.client > 0 && members.scroll > members.client + 100);
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+        console.log(`1014x985 bounded wheel evidence: ${JSON.stringify({ ...bounds, members })}`);
+        await capture("intermediate-panes");
+        await page.setViewportSize(viewport);
+        await chooseWork();
+      }
       const savedBeforeSearch = JSON.stringify(fixture.saved);
       await page.getByLabel("Find folders", { exact: true }).fill("District 019");
       assert.equal(await page.locator(".folder-result").count(), 1);
@@ -177,11 +224,10 @@ try {
       await page.getByLabel("First carrier", { exact: true }).waitFor();
       await page.getByRole("button", { name: "Undo", exact: true }).click();
       assert.equal(await page.getByLabel("Downlink frequencies (Hz)", { exact: true }).inputValue(), "439825000\n439850000");
-      await domain("Radio hardware");
-      await page.getByLabel("Radio backend", { exact: true }).selectOption("SoapySdr");
-      await page.getByLabel("SoapySDR device selector", { exact: true }).waitFor();
-      await page.getByRole("button", { name: "Undo", exact: true }).click();
-      assert.equal(await page.getByLabel("Radio backend", { exact: true }).inputValue(), "None");
+      await page.goto(`${baseUrl}#device`);
+      await page.getByRole("heading", { name: "Hardware setup", exact: true }).waitFor();
+      assert.equal(await page.getByLabel("Radio backend", { exact: true }).count(), 0);
+      assert.equal(await page.getByRole("button", { name: "Write to station", exact: true }).count(), 0);
       await domain("Talkgroups");
       await write().click();
       await page.getByText("Saved and active. Network registration is a separate state.", { exact: true }).waitFor();
@@ -297,11 +343,12 @@ try {
       await domain("Talkgroups");
     }
     await capture("talkgroups");
-    for (const section of ["Networks & home", "Frequencies", "Scanlists", "Contacts", "Gateways", "Startup policy", "Subscriber", "Radio hardware", "Advanced", "Talkgroups"]) {
+    for (const section of ["Networks & home", "Frequencies", "Scanlists", "Contacts", "Gateways", "Startup policy", "Subscriber", "Advanced", "Talkgroups"]) {
       await domain(section);
       await page.getByRole("heading", { name: section, exact: true }).first().waitFor();
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, `${name}/${section} page-wide overflow`);
       if (section === "Subscriber") await capture("subscriber");
+      if (section === "Contacts") assert.equal(await page.getByLabel("Display order", { exact: true }).count(), 0, "contacts must not expose internal display-order bookkeeping");
     }
     await page.getByRole("link", { name: "Status & health", exact: true }).click();
     await capture("status");

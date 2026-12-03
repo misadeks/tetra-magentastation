@@ -13,14 +13,11 @@
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
   <header class="topbar">
+    <button id="section-toggle" class="section-toggle" type="button" aria-controls="section-drawer" aria-haspopup="dialog" aria-expanded="false" hidden>Sections</button>
     <a class="brand" href="#talkgroups" aria-label="MagentaStation talkgroups">
       <img src="/magentastation.svg" width="38" height="38" alt="">
       <span>MagentaStation</span>
     </a>
-    <details id="module-menu" class="module-menu" hidden>
-      <summary id="module-name">Talkgroups</summary>
-      <nav id="module-list" class="module-list" aria-label="Codeplug and radio sections"></nav>
-    </details>
     <nav id="main-nav" class="area-nav" aria-label="Product areas">
       <a href="#overview">Status &amp; health</a>
       <a href="#history">Messages &amp; calls</a>
@@ -32,6 +29,10 @@
     </div>
   </header>
   <div class="workspace" data-area="locked">
+    <aside id="section-sidebar" class="section-sidebar" aria-label="Codeplug navigation" hidden>
+      <h2>Codeplug</h2>
+      <nav id="module-list" class="section-links" aria-label="Codeplug sections"></nav>
+    </aside>
     <main id="main" tabindex="-1">
       <noscript><div class="notice error">JavaScript is required for the device editor. No configuration has been changed.</div></noscript>
       <section id="auth" class="auth-panel" aria-labelledby="auth-title">
@@ -58,6 +59,13 @@
       </div>
     </main>
   </div>
+  <dialog id="section-drawer" class="section-drawer" aria-labelledby="section-drawer-title">
+    <div class="dialog-heading">
+      <h2 id="section-drawer-title">Codeplug</h2>
+      <button id="section-close" class="quiet" type="button">Close</button>
+    </div>
+    <div id="section-drawer-content"></div>
+  </dialog>
   <dialog id="confirmation" aria-labelledby="confirmation-title" aria-describedby="confirmation-body">
     <form method="dialog">
       <h2 id="confirmation-title"></h2>

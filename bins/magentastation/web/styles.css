@@ -471,3 +471,70 @@ h1 { font-size: 1.8rem; }
   .record-browser { display: block; }
   .record-tools { flex-wrap: wrap; justify-content: flex-end; }
 }
+
+.topbar { position: sticky; top: 0; z-index: 6; }
+html { scroll-padding-top: calc(var(--app-header-height,78px) + 10px); }
+.workspace, .workspace:not([data-area="programming"]) {
+  display: grid; grid-template-columns: 190px minmax(0,1fr); align-items: start;
+}
+.workspace[data-area="locked"] { grid-template-columns: minmax(0,1fr); }
+.section-sidebar {
+  position: sticky; top: var(--app-header-height,78px);
+  display: flex; flex-direction: column; min-height: 0;
+  height: calc(100dvh - var(--app-header-height,78px));
+  padding: 23px 10px 20px; border-right: 1px solid #d5dce4; background: #eaf0f5;
+}
+.section-sidebar > h2 { font-size: .875rem; padding: 0 12px 18px; letter-spacing: 0; }
+.section-links { display: grid; align-content: start; gap: 4px; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.section-group + .section-group { margin-top: 16px; }
+.section-group > h3 { font-size: .75rem; font-weight: 500; color: #59697b; padding: 0 12px 8px; }
+.section-links a { display: block; min-height: 39px; padding: 9px 12px; color: #40546b; font-size: .8125rem; text-decoration: none; border: 1px solid transparent; border-radius: 5px; }
+.section-links a:hover { background: #f5f8fb; color: #25384f; }
+.section-links a[aria-current="page"] { color: #98003e; border-color: #cdd7e3; background: #fff; font-weight: 600; }
+.section-toggle { min-height: 38px; font-size: .8125rem; }
+.section-drawer { position: fixed; inset: 0 auto 0 0; margin: 0; width: min(290px,85vw); max-width: 85vw; height: 100dvh; max-height: 100dvh; padding: 22px 18px; border: 0; border-right: 1px solid #c8d3df; border-radius: 0; background: #f1f5f9; }
+.section-drawer[open] { display: flex; flex-direction: column; }
+.section-drawer .dialog-heading { flex-shrink: 0; align-items: center; }
+.section-drawer .dialog-heading h2 { font-size: 1.1rem; }
+#section-drawer-content { display: flex; flex-direction: column; min-height: 0; flex: 1; }
+#section-drawer-content .section-links { flex: 1; }
+.organize-shell {
+  grid-template-columns: 240px minmax(0,1fr); grid-template-rows: minmax(0,1fr);
+  height: max(380px, min(700px, calc(100dvh - var(--app-header-height,78px) - 205px)));
+  min-height: 0; max-height: none;
+}
+.organize-shell > .folder-nav, .organize-shell > .folder-content { min-height: 0; height: 100%; max-height: 100%; overflow: hidden; }
+.folder-list, .members { flex: 1 1 0; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+@media (min-width: 901px) and (max-width: 1150px) {
+  .workspace, .workspace:not([data-area="programming"]) { grid-template-columns: 175px minmax(0,1fr); }
+  .workspace[data-area="locked"] { grid-template-columns: minmax(0,1fr); }
+  main { padding-left: 20px; padding-right: 20px; }
+  .organize-shell { grid-template-columns: 215px minmax(0,1fr); }
+  .folder-content-heading { padding-left: 20px; padding-right: 20px; }
+  .member-toolbar { padding-left: 20px; padding-right: 20px; flex-wrap: wrap; }
+  .member-toolbar > input { flex-basis: 100%; max-width: none; }
+  .member-toolbar > input + button { margin-left: 0; }
+  .members { padding-left: 20px; padding-right: 20px; }
+  .talkgroup-row { grid-template-columns: 18px 12px minmax(95px,1fr) 80px 75px; gap: 6px; }
+  .column-headings { grid-template-columns: minmax(95px,1fr) 80px 75px; gap: 6px; padding-left: 64px; padding-right: 20px; }
+  .edit-button { padding-left: 2px; padding-right: 2px; font-size: .75rem; }
+}
+@media (max-width: 900px) {
+  .workspace, .workspace:not([data-area="programming"]) { grid-template-columns: minmax(0,1fr); }
+  .section-sidebar { display: none; }
+  .topbar { gap: 13px; }
+  .section-toggle { order: -1; }
+}
+@media (max-width: 760px) {
+  .topbar { gap: 10px; }
+  .brand { font-size: 1rem; }
+  .connection { width: 8px; max-width: 8px; gap: 0; font-size: 0; }
+  .connection::before { width: 7px; height: 7px; }
+  .section-toggle { min-height: 37px; padding: 7px 9px; font-size: .75rem; }
+  .area-nav { min-height: 39px; }
+  .organize-shell { display: grid; grid-template-columns: minmax(0,1fr); grid-template-rows: 300px 540px; height: auto; min-height: 0; }
+  .organize-shell > .folder-nav { height: 300px; max-height: 300px; }
+  .organize-shell > .folder-content { height: 540px; max-height: 540px; }
+  .members { overflow-y: auto; }
+  .section-links a { font-size: .875rem; min-height: 42px; }
+}
