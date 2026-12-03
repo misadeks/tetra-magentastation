@@ -175,6 +175,11 @@ Expired speech is discarded, not replayed after a stalled transfer. Consider a
 negotiated binary speech representation only if target measurements justify
 it, without replacing the management protocol speculatively.
 
+The [executable offline regression](../bins/magentastation/tests/persistent_host.rs)
+measures 30 control round trips while two management clients repeatedly read
+programming with 500 additional contacts. It records latency and checks a
+software budget; it is not a live speech, RF or target-storage qualification.
+
 ## Source map
 
 Adapter paths below are relative to `crates/tetra-entities/src`; portable paths

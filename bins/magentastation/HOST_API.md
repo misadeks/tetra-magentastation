@@ -71,12 +71,16 @@ JSON enum payloads retain Rust's externally tagged spelling, for example
 `{"Management":{"GetState":{"handle":1}}}`. These payload types do not change
 the outer host protocol into the legacy protocol. The host/engine IPC in
 `host/ipc.rs` is private and is not another native-client endpoint.
+`capabilities.primitive_catalog` identifies the reused radio payload catalog
+(`bluestation-ms-interface-6`); it is not the host protocol version or a
+`hello.schema` field. `capabilities.document_schema` versions programming.
 
 | Access | Operations |
 | --- | --- |
 | Any authenticated granted role | `host.status`, `host.health` |
 | Controller authorization | `radio.acquire` |
-| Current owning session and fresh engine/lease | `radio.command`, `radio.release`, uplink speech |
+| Current owning session | `radio.release` (empty arguments) |
+| Current owning session and fresh engine/lease | `radio.command`, uplink speech |
 | Management authorization | Configuration, engine lifecycle, operator state, history, messages, maintenance and store recovery |
 
 `welcome` has `type:"welcome"`, `version:1`, `session` and `host_lifetime`
