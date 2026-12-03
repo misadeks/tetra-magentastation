@@ -17,6 +17,7 @@ pub enum RecordingEvent {
         change: CallChange,
         call_identifier: u16,
         new_call_identifier: u16,
+        outgoing: bool,
         snapshot: Option<crate::ms_interface::CallSnapshot>,
     },
 }
