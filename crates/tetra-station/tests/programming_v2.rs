@@ -191,6 +191,7 @@ fn last_valid_falls_back_explicitly_but_same_host_restart_preserves_current_inte
     let carry = materialize_with_intent(&doc, &TargetProfile::default(), &device(), &remembered).unwrap();
     assert_eq!(carry.startup_operator, remembered);
     assert_eq!(carry.engine_fingerprint, chosen.engine_fingerprint);
+    assert_eq!(carry.initialization_fingerprint, chosen.initialization_fingerprint);
     let metadata = OperatorState {
         selected_talkgroup: Some("first".into()),
         ..remembered
@@ -198,6 +199,78 @@ fn last_valid_falls_back_explicitly_but_same_host_restart_preserves_current_inte
     let metadata_only = materialize_with_intent(&doc, &TargetProfile::default(), &device(), &metadata).unwrap();
     assert_eq!(carry.engine_fingerprint, metadata_only.engine_fingerprint);
     assert_eq!(metadata_only.startup_operator.selected_talkgroup.as_deref(), Some("first"));
+}
+
+#[test]
+fn live_intent_and_future_startup_changes_do_not_change_immutable_radio_identity() {
+    let mut doc = document();
+    let initialized = materialize_engine(&doc, &TargetProfile::default(), &device(), None).unwrap();
+    let current = OperatorState {
+        selected_talkgroup: Some("second".into()),
+        enabled_scanlists: vec!["monitor".into()],
+        manual_talkgroups: vec!["second".into()],
+        ..Default::default()
+    };
+    let with_live_intent = materialize_with_intent(&doc, &TargetProfile::default(), &device(), &current).unwrap();
+    assert_eq!(with_live_intent.engine_fingerprint, initialized.engine_fingerprint);
+    assert_ne!(with_live_intent.initialization_fingerprint, initialized.initialization_fingerprint);
+    doc.codeplug.folders[0].name = "Renamed while active".into();
+    doc.codeplug.startup.choice = StartupChoice::Programmed {
+        home: HomeSelection {
+            talkgroup: Some("first".into()),
+            ..Default::default()
+        },
+    };
+    let metadata_apply = materialize_with_intent(&doc, &TargetProfile::default(), &device(), &current).unwrap();
+    assert_eq!(metadata_apply.engine_fingerprint, initialized.engine_fingerprint);
+    assert_eq!(metadata_apply.startup_operator, current);
+    assert_eq!(
+        metadata_apply.initialization_fingerprint,
+        with_live_intent.initialization_fingerprint
+    );
+    let cold = materialize_engine(&doc, &TargetProfile::default(), &device(), Some(&current)).unwrap();
+    assert_eq!(cold.startup_operator.selected_talkgroup.as_deref(), Some("first"));
+    assert_eq!(cold.engine_fingerprint, metadata_apply.engine_fingerprint);
+    assert_ne!(cold.initialization_fingerprint, metadata_apply.initialization_fingerprint);
+    doc.codeplug.startup.enabled_scanlists = vec!["monitor".into()];
+    assert_ne!(
+        materialize_with_intent(&doc, &TargetProfile::default(), &device(), &current)
+            .unwrap()
+            .engine_fingerprint,
+        initialized.engine_fingerprint
+    );
+    doc.codeplug.startup.enabled_scanlists.clear();
+    doc.codeplug.networks[1].duplex.insert(7, 12_000_000);
+    assert_ne!(
+        materialize_with_intent(&doc, &TargetProfile::default(), &device(), &current)
+            .unwrap()
+            .engine_fingerprint,
+        initialized.engine_fingerprint
+    );
+}
+
+#[test]
+fn legacy_offline_home_network_and_contacts_are_authored_not_invented() {
+    let source = format!(
+        "{}\n[[contact]]\nname='Dispatcher'\nissi=42\n",
+        include_str!("../../../example_config/config-offline.toml")
+    );
+    let imported = import_legacy(&source).unwrap();
+    assert_eq!(imported.host_device, Some(device()));
+    assert_eq!(imported.document.codeplug.networks.len(), 1);
+    let home = &imported.document.codeplug.networks[0];
+    assert_eq!((home.mcc, home.mnc), (901, 9999));
+    assert_eq!(home.id, imported.document.codeplug.home_network);
+    assert_eq!(imported.document.codeplug.contacts.len(), 1);
+    assert_eq!(imported.document.codeplug.contacts[0].target, ContactTarget::Issi { issi: 42 });
+    let mut older = serde_json::to_value(imported.document).unwrap();
+    older["schema_version"] = 1.into();
+    older["device"] = serde_json::to_value(device()).unwrap();
+    older["codeplug"]["networks"] = serde_json::json!([]);
+    older["codeplug"]["home_network"] = "".into();
+    older["codeplug"]["duplex"] = serde_json::json!({});
+    assert!(matches!(migrate_document_v1(&older.to_string()),Err(Error::Validation(message)) if message.contains("explicit home network")));
+    assert_eq!(older["codeplug"]["contacts"].as_array().unwrap().len(), 1);
 }
 
 #[test]
@@ -231,6 +304,33 @@ fn startup_home_references_and_affiliation_capacity_fail_before_save() {
     };
     doc.codeplug.startup.raw_attach_groups = (1..=62).collect();
     assert!(compile(&doc, &TargetProfile::default()).is_err());
+}
+
+#[test]
+fn home_folder_affiliates_only_one_group_even_when_the_folder_exceeds_mm_capacity() {
+    let mut doc = document();
+    doc.codeplug.talkgroups.clear();
+    for gssi in 1..=200 {
+        doc.codeplug.talkgroups.push(Talkgroup {
+            id: format!("tg-{gssi}"),
+            name: format!("Group {gssi}"),
+            order: gssi,
+            gssi,
+            folder: Some("home".into()),
+            class_of_usage_hint: None,
+        });
+    }
+    doc.codeplug.scanlists.clear();
+    doc.codeplug.startup.choice = StartupChoice::Programmed {
+        home: HomeSelection {
+            folder: Some("home".into()),
+            ..Default::default()
+        },
+    };
+    let effective = materialize_engine(&doc, &TargetProfile::default(), &device(), None).unwrap();
+    assert_eq!(effective.initial_groups, vec![1]);
+    assert_eq!(effective.startup_operator.selected_talkgroup.as_deref(), Some("tg-1"));
+    assert_eq!(effective.startup_operator.manual_talkgroups, vec!["tg-1"]);
 }
 
 #[test]

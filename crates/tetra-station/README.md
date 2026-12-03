@@ -60,9 +60,18 @@ For Apply/fault restart in the same host lifetime, use
 it preserves validated current intent rather than re-running cold-boot defaults.
 Invalid carryover fails visibly. Both return `EffectiveStation` with actual host
 hardware, resolved initial groups/operator projection, per-network duplex mapping
-and an **effective** engine fingerprint. Host device changes affect this fingerprint
-without changing immutable programming. Preferred TX/folder metadata alone does
-not alter effective engine initialization semantics.
+and an **effective immutable RF** fingerprint. Host device changes affect this
+fingerprint without changing immutable programming. HOME/LAST choices and
+resolved/current operator intent do not enter the RF restart classifier.
+Legacy base raw/group attachment and explicit startup-enabled scanlist policy
+remain part of immutable radio policy, separate from HOME resolution and current
+operator selection. A separate `initialization_fingerprint` identifies the actual initialized
+groups, scanlist/manual intent and selection mode against that RF fingerprint.
+The host must fence both identities in Ready evidence, retain the engine-loaded
+revision, and never describe a metadata-only publication as fresh initialization.
+Live intent admission is a separate operation; changed intent must not be claimed
+applied merely because immutable RF fingerprints match. Preferred TX/folder
+metadata alone changes neither radio initialization nor RF identity.
 
 ## Host bootstrap
 

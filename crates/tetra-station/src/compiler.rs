@@ -86,6 +86,8 @@ pub struct EffectiveStation {
     pub engine_toml: String,
     /// Ready/init evidence must match this fingerprint, not programming-only compile output.
     pub engine_fingerprint: String,
+    /// Separate identity for initialized desired radio intent; never a restart classifier.
+    pub initialization_fingerprint: String,
     pub programming_fingerprint: String,
     pub network_duplex: Vec<NetworkDuplex>,
     pub startup_operator: crate::shared::OperatorState,
@@ -122,6 +124,11 @@ pub struct LegacyExport {
 pub fn export_legacy(document: &StationDocument) -> Result<LegacyExport> {
     let compiled = compile(document, &TargetProfile::default())?;
     let cp = &document.codeplug;
+    if document.legacy_seeds.initial_downlink_hz.is_some() || document.legacy_seeds.initial_uplink_hz.is_some() {
+        return Err(invalid(
+            "legacy export cannot preserve authored frequency seeds without host hardware; use native StationDocument export",
+        ));
+    }
     if cp.networks.iter().any(|network| network.duplex != cp.networks[0].duplex) {
         return Err(invalid(
             "legacy 0.7 cannot represent network-specific duplex differences; use native StationDocument export",
@@ -539,13 +546,21 @@ pub fn compile(document: &StationDocument, target: &TargetProfile) -> Result<Com
     // Effective projection is explicit: presentation and stored-only hints never enter it.
     let networks: BTreeSet<_> = cp.networks.iter().map(|n| (n.mcc, n.mnc)).collect();
     let groups: BTreeMap<_, _> = cp.talkgroups.iter().map(|g| (&g.id, g.gssi)).collect();
-    let scanlists: Vec<_> = cfg.codeplug.scanlists.iter().map(|s| (&s.name, &s.talkgroups, s.active)).collect();
+    let base_policy: BTreeSet<_> = cp
+        .startup
+        .raw_attach_groups
+        .iter()
+        .copied()
+        .chain(cp.startup.attach_talkgroups.iter().map(|id| tg[id.as_str()]))
+        .collect();
+    let scanlists: Vec<_> = cfg.codeplug.scanlists.iter().map(|s| (&s.name, &s.talkgroups)).collect();
     let semantics = serde_json::json!({
         "compiler":COMPILER_VERSION,"target":target,"subscriber":document.subscriber,
         "seeds":seed,"duplex":network_duplex(document),
         "home":[home.mcc,home.mnc],"networks":networks,"candidates":candidates,
-        "groups":groups,"scanlists":scanlists,"base_groups":cfg.ms.as_ref().map(|m| &m.attach_groups),
-        "startup_choice":cp.startup.choice
+        "groups":groups,"scanlists":scanlists,
+        "base_groups":base_policy,
+        "base_enabled_scanlists":cp.startup.enabled_scanlists.iter().collect::<BTreeSet<_>>()
     });
     let engine_fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(&semantics)?));
     let mut warnings = Vec::new();
@@ -784,11 +799,19 @@ pub fn materialize_with_intent(
         }),
     };
     cfg.validate().map_err(invalid)?;
-    let semantics = serde_json::json!({"compiler":COMPILER_VERSION,"programming":compiled.engine_fingerprint,"host_device":device});
+    let semantics = serde_json::json!({"compiler":COMPILER_VERSION,"programming":programming.engine_fingerprint,"host_device":device});
     let fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(&semantics)?));
+    let initialization = serde_json::json!({
+    "radio":fingerprint,"initial_groups":compiled.initial_groups,
+    "enabled_scanlists":startup_operator.enabled_scanlists.iter().collect::<BTreeSet<_>>(),
+    "manual_talkgroups":startup_operator.manual_talkgroups.iter().collect::<BTreeSet<_>>(),
+    "selection_mode":startup_operator.selection_mode,
+    });
+    let initialization_fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(&initialization)?));
     Ok(EffectiveStation {
         engine_toml: old::to_toml_string(&cfg).map_err(invalid)?,
         engine_fingerprint: fingerprint,
+        initialization_fingerprint,
         programming_fingerprint: programming.engine_fingerprint,
         network_duplex: network_duplex(document),
         startup_operator,
