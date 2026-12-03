@@ -225,7 +225,11 @@ pub(crate) fn build_ms_stack(
         mm
     };
     let sndcp = Sndcp::new(cfg.clone());
-    let cmce = CmceMs::new(cfg.clone(), tsink.clone(), c_e.remove(&TetraEntity::Cmce));
+    let mut cmce = CmceMs::new(cfg.clone(), tsink.clone(), c_e.remove(&TetraEntity::Cmce));
+    if persistent_host {
+        // Generation zero has no controller transition to arm fresh TX intent.
+        tetra_entities::TetraEntityTrait::controller_lost(&mut cmce, &mut tetra_entities::MessageQueue::new());
+    }
     router.register_entity(Box::new(lmac));
     router.register_entity(Box::new(umac));
     router.register_entity(Box::new(llc));
