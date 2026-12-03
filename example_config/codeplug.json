@@ -51,14 +51,6 @@
         "talkgroups": ["dispatch"]
       }
     ],
-    "contacts": [
-      {
-        "id": "control",
-        "name": "Control room",
-        "order": 0,
-        "target": { "kind": "issi", "issi": 1000002 }
-      }
-    ],
     "startup": {
       "choice": {
         "mode": "programmed",

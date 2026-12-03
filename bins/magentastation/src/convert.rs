@@ -5,7 +5,7 @@ use std::{
 };
 
 /// Convert programming only. This never opens a station database or radio.
-pub fn legacy(input: &Path, output: Option<&Path>, hardware_output: Option<&Path>) -> Result<(), String> {
+pub fn legacy(input: &Path, output: Option<&Path>, hardware_output: Option<&Path>, contacts_output: Option<&Path>) -> Result<(), String> {
     let mut source = String::new();
     File::open(input)
         .and_then(|file| file.take((1 << 20) + 1).read_to_string(&mut source))
@@ -25,7 +25,18 @@ pub fn legacy(input: &Path, output: Option<&Path>, hardware_output: Option<&Path
     } else {
         None
     };
-    for path in [output, hardware_output].into_iter().flatten() {
+    let contacts = if contacts_output.is_some() {
+        let book = tetra_station::address_book::AddressBookDocument {
+            schema_version: 1,
+            contacts: imported.contacts.clone(),
+        };
+        let mut bytes = serde_json::to_vec_pretty(&book).map_err(|_| "cannot encode shared contacts")?;
+        bytes.push(b'\n');
+        Some(bytes)
+    } else {
+        None
+    };
+    for path in [output, hardware_output, contacts_output].into_iter().flatten() {
         if path
             .try_exists()
             .map_err(|error| format!("cannot inspect export destination: {:?}", error.kind()))?
@@ -36,6 +47,15 @@ pub fn legacy(input: &Path, output: Option<&Path>, hardware_output: Option<&Path
     if let (Some(path), Some(hardware)) = (hardware_output, hardware) {
         write_new(path, hardware.as_bytes())?;
     }
+    if let (Some(path), Some(contacts)) = (contacts_output, contacts) {
+        write_new(path, &contacts).map_err(|error| {
+            if hardware_output.is_some() {
+                format!("{error}; the hardware export was already created")
+            } else {
+                error
+            }
+        })?;
+    }
     let result = if let Some(output) = output {
         write_new(output, &encoded)
     } else {
@@ -45,8 +65,8 @@ pub fn legacy(input: &Path, output: Option<&Path>, hardware_output: Option<&Path
             .map_err(|error| format!("cannot write converted programming: {:?}", error.kind()))
     };
     result.map_err(|error| {
-        if hardware_output.is_some() {
-            format!("{error}; the separate hardware export was already created")
+        if hardware_output.is_some() || contacts_output.is_some() {
+            format!("{error}; the separate requested exports were already created")
         } else {
             error
         }
@@ -54,6 +74,11 @@ pub fn legacy(input: &Path, output: Option<&Path>, hardware_output: Option<&Path
     if hardware_output.is_none() && imported.host_device.is_some() {
         eprintln!(
             "Conversion warning: SDR hardware is not part of codeplug JSON; use --hardware-output to extract its host [device] TOML configuration"
+        );
+    }
+    if contacts_output.is_none() && !imported.contacts.is_empty() {
+        eprintln!(
+            "Conversion warning: contacts are not part of codeplug JSON; use --contacts-output to export the address book separately"
         );
     }
     for warning in imported.warnings {

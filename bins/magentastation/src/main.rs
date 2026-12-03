@@ -21,6 +21,9 @@ struct Args {
     /// Extract host-owned SDR hardware as a new protected [device] TOML fragment.
     #[arg(long, value_name = "HOST_DEVICE_TOML", requires = "convert_legacy")]
     hardware_output: Option<PathBuf>,
+    /// Export shared contacts to a new address-book JSON file.
+    #[arg(long, value_name = "CONTACTS_JSON", requires = "convert_legacy")]
+    contacts_output: Option<PathBuf>,
     /// Migrate a version-1 station store offline, preserving a protected backup and receipt.
     #[arg(long, value_name = "HOST_TOML", conflicts_with_all = ["config", "engine", "convert_legacy"])]
     migrate_store: Option<PathBuf>,
@@ -29,7 +32,12 @@ struct Args {
 fn main() {
     let args = Args::parse();
     let result = if let Some(input) = args.convert_legacy {
-        convert::legacy(&input, args.output.as_deref(), args.hardware_output.as_deref())
+        convert::legacy(
+            &input,
+            args.output.as_deref(),
+            args.hardware_output.as_deref(),
+            args.contacts_output.as_deref(),
+        )
     } else if let Some(path) = args.migrate_store {
         host::migrate_store(&path)
     } else if args.engine {

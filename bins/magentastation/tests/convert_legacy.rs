@@ -12,7 +12,7 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        for name in ["legacy.toml", "station.json", "hardware.toml"] {
+        for name in ["legacy.toml", "station.json", "hardware.toml", "contacts.json"] {
             let _ = fs::remove_file(self.0.join(name));
         }
         let _ = fs::remove_dir(&self.0);
@@ -38,19 +38,25 @@ fn conversion_is_offline_utf8_and_never_overwrites_an_existing_export() {
     let fixture = Fixture::new();
     let input = fixture.0.join("legacy.toml");
     let output = fixture.0.join("station.json");
+    let contacts = fixture.0.join("contacts.json");
     fs::write(&input, format!("{OFFLINE}\n[[contact]]\nname = \"Dispatch\"\nissi = 123\n")).unwrap();
     let result = Command::new(env!("CARGO_BIN_EXE_magentastation"))
         .arg("--convert-legacy")
         .arg(&input)
         .arg("--output")
         .arg(&output)
+        .arg("--contacts-output")
+        .arg(&contacts)
         .output()
         .unwrap();
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     let original = fs::read(&output).unwrap();
     let document: tetra_station::StationDocument = serde_json::from_slice(&original).unwrap();
     assert_eq!(document.subscriber.issi, 1_000_001);
-    assert_eq!(document.codeplug.contacts[0].name, "Dispatch");
+    let book: tetra_station::address_book::AddressBookDocument = serde_json::from_slice(&fs::read(contacts).unwrap()).unwrap();
+    assert_eq!(book.contacts[0].name, "Dispatch");
+    let value: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    assert!(value["codeplug"].get("contacts").is_none());
     let result = Command::new(env!("CARGO_BIN_EXE_magentastation"))
         .arg("--convert-legacy")
         .arg(&input)
@@ -138,4 +144,30 @@ fn existing_hardware_export_is_never_replaced_or_followed_by_partial_codeplug_ex
     assert!(!result.status.success());
     assert_eq!(fs::read_to_string(hardware).unwrap(), "existing host settings");
     assert!(!output.exists());
+}
+
+#[test]
+fn existing_address_book_is_not_overwritten_or_followed_by_other_exports() {
+    let fixture = Fixture::new();
+    let input = fixture.0.join("legacy.toml");
+    let output = fixture.0.join("station.json");
+    let hardware = fixture.0.join("hardware.toml");
+    let contacts = fixture.0.join("contacts.json");
+    fs::write(&input, OFFLINE).unwrap();
+    fs::write(&contacts, "existing contacts").unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_magentastation"))
+        .arg("--convert-legacy")
+        .arg(input)
+        .arg("--output")
+        .arg(&output)
+        .arg("--hardware-output")
+        .arg(&hardware)
+        .arg("--contacts-output")
+        .arg(&contacts)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert_eq!(fs::read_to_string(contacts).unwrap(), "existing contacts");
+    assert!(!output.exists());
+    assert!(!hardware.exists());
 }
