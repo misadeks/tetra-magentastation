@@ -336,12 +336,30 @@ fn http(stream: &mut Transport, status: &str, content_type: &str, body: &[u8]) -
 
 fn asset(path: &str) -> Option<(&'static str, &'static [u8])> {
     Some(match path {
-        "/" | "/index.html" => ("text/html; charset=utf-8", include_bytes!("..\\..\\web\\index.html")),
-        "/styles.css" => ("text/css; charset=utf-8", include_bytes!("..\\..\\web\\styles.css")),
-        "/app.js" => ("text/javascript; charset=utf-8", include_bytes!("..\\..\\web\\app.js")),
-        "/api.js" => ("text/javascript; charset=utf-8", include_bytes!("..\\..\\web\\api.js")),
-        "/model.js" => ("text/javascript; charset=utf-8", include_bytes!("..\\..\\web\\model.js")),
-        "/magentastation.svg" => ("image/svg+xml", include_bytes!("..\\..\\..\\..\\contrib\\logo\\magentastation.svg")),
+        "/" | "/index.html" => (
+            "text/html; charset=utf-8",
+            include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/index.html")),
+        ),
+        "/styles.css" => (
+            "text/css; charset=utf-8",
+            include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/styles.css")),
+        ),
+        "/app.js" => (
+            "text/javascript; charset=utf-8",
+            include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/app.js")),
+        ),
+        "/api.js" => (
+            "text/javascript; charset=utf-8",
+            include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/api.js")),
+        ),
+        "/model.js" => (
+            "text/javascript; charset=utf-8",
+            include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/model.js")),
+        ),
+        "/magentastation.svg" => (
+            "image/svg+xml",
+            include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../contrib/logo/magentastation.svg")),
+        ),
         _ => return None,
     })
 }
@@ -466,15 +484,7 @@ fn connection(
     let (speech_tx, speech) = bounded(2);
     let closed = Arc::new(AtomicBool::new(false));
     service
-        .add(
-            session.clone(),
-            Peer {
-                roles: roles.clone(),
-                output: output_tx,
-                speech: speech_tx,
-                closed: closed.clone(),
-            },
-        )
+        .add(session.clone(), Peer::new(roles.clone(), output_tx, speech_tx, closed.clone()))
         .map_err(|e| e.message)?;
     struct SessionGuard(Service, String);
     impl Drop for SessionGuard {
@@ -496,12 +506,9 @@ fn connection(
             "heartbeat_seconds":5,"timeout_seconds":15
         }),
     )?;
-    send(
-        &mut socket,
-        &json!({"type":"snapshot","sequence":service.sequence.load(Ordering::Acquire),"status":service.status(),"health":service.health()}),
-    )?;
+    send(&mut socket, &service.bootstrap(&session).map_err(|error| error.message)?)?;
     let mut pending = Vec::<(String, Receiver<ApiResult>)>::new();
-    let mut ids = HashSet::new();
+    let mut last_id = 0u64;
     let mut ping_at = Instant::now();
     let mut outstanding: Option<(Vec<u8>, Instant)> = None;
     while running.load(Ordering::Acquire) && !closed.load(Ordering::Acquire) {
@@ -525,10 +532,13 @@ fn connection(
                     id,
                     op,
                     args,
-                }) if owner == session && id.len() <= 128 && !id.is_empty() && op.len() <= 80 && args.is_object() => {
-                    if !ids.insert(id.clone()) || ids.len() > 4096 {
-                        return Err("duplicate request ID or session request limit".into());
-                    }
+                }) if owner == session && id.len() <= 20 && !id.is_empty() && op.len() <= 80 && args.is_object() => {
+                    let next = id
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|next| *next > last_id && id == next.to_string())
+                        .ok_or("request IDs must be strictly increasing canonical decimal u64 strings")?;
+                    last_id = next;
                     if pending.len() >= 8 {
                         response(&mut socket, &id, Err(ApiError::new("busy", "per-session request limit")))?;
                     } else {

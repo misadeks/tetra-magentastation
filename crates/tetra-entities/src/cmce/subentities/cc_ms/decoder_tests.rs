@@ -134,8 +134,55 @@ fn tx_interrupt_retains_independently_present_address_fields() {
 }
 
 #[test]
+fn semantic_outgoing_direct_connect_has_origin_and_parties_before_publication() {
+    use crate::net_telemetry::channel::{CallChange, RecordingEvent, recorded_telemetry_channel};
+    let (sink, _, recording) = recorded_telemetry_channel();
+    let mut cc = CcMsSubentity::new(Some(sink));
+    let mut queue = MessageQueue::new();
+    cc.own_issi = Some(123);
+    let basic = BasicServiceInformation {
+        circuit_mode_type: CircuitModeType::TchS,
+        encryption_flag: false,
+        communication_type: CommunicationType::P2p,
+        slots_per_frame: None,
+        speech_service: Some(0),
+    };
+    assert!(cc.originate_individual_call(&mut queue, 91, basic, false, false));
+    let connect = minimum(2);
+    assert!(cc.dispatch(
+        &mut queue,
+        tetra_ms_core::cmce::CmceEvent::Downlink {
+            sdu: connect.view(),
+            route: CallRoute {
+                main_address: TetraAddress::new(123, SsiType::Issi),
+                handle: 1,
+                endpoint_id: 2,
+                link_id: 0
+            }
+        }
+    ));
+    let created = std::iter::from_fn(|| recording.try_recv())
+        .find_map(|(_, event)| match event {
+            RecordingEvent::Call {
+                change: CallChange::Created,
+                outgoing,
+                snapshot: Some(snapshot),
+                ..
+            } => Some((outgoing, snapshot)),
+            _ => None,
+        })
+        .unwrap();
+    assert!(created.0, "direct D-CONNECT must retain explicit MO origination evidence");
+    assert_eq!(created.1.state, MsCcState::CallActive);
+    assert_eq!(created.1.called_party_ssi, Some(91));
+    assert_eq!(created.1.calling_party_ssi, Some(123));
+}
+
+#[test]
 fn desktop_audio_sidecar_follows_portable_rekey_and_cleanup_actions() {
-    let mut cc = CcMsSubentity::new(None);
+    use crate::net_telemetry::channel::{CallChange, RecordingEvent, recorded_telemetry_channel};
+    let (sink, _, recording) = recorded_telemetry_channel();
+    let mut cc = CcMsSubentity::new(Some(sink));
     let mut queue = MessageQueue::new();
     cc.own_issi = Some(123);
     let setup = minimum(7);
@@ -155,6 +202,19 @@ fn desktop_audio_sidecar_follows_portable_rekey_and_cleanup_actions() {
     cc.push_uplink_speech(0x1234, 274, &[1; 274]);
     assert_eq!(cc.audio.get(&0x1234).unwrap().frames.len(), 1);
     assert_eq!(cc.interface_calls().0[0].called_party_ssi, Some(91));
+    let created = std::iter::from_fn(|| recording.try_recv())
+        .find_map(|(_, event)| match event {
+            RecordingEvent::Call {
+                change: CallChange::Created,
+                outgoing,
+                snapshot: Some(snapshot),
+                ..
+            } => Some((outgoing, snapshot)),
+            _ => None,
+        })
+        .unwrap();
+    assert!(!created.0);
+    assert_eq!(created.1.called_party_ssi, Some(91));
     let pdu = DInfo {
         call_identifier: 0x1234,
         reset_call_time_out_timer_t310_: false,
@@ -191,6 +251,19 @@ fn desktop_audio_sidecar_follows_portable_rekey_and_cleanup_actions() {
         Some(91),
         "snapshot identity follows rekey"
     );
+    let rekeyed = std::iter::from_fn(|| recording.try_recv())
+        .find_map(|(_, event)| match event {
+            RecordingEvent::Call {
+                change: CallChange::Rekeyed,
+                outgoing,
+                snapshot: Some(snapshot),
+                ..
+            } => Some((outgoing, snapshot)),
+            _ => None,
+        })
+        .unwrap();
+    assert!(!rekeyed.0);
+    assert_eq!(rekeyed.1.called_party_ssi, Some(91));
     let mut replacement = minimum(7);
     replacement.view_mut().write(5, 14, 0x2345).unwrap();
     replacement.view_mut().write(29, 2, 0).unwrap();

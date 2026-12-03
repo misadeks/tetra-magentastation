@@ -2,6 +2,8 @@ mod api;
 pub mod engine;
 mod history;
 mod ipc;
+mod logging;
+mod metrics;
 mod server;
 mod service;
 mod supervisor;
@@ -11,7 +13,8 @@ pub fn run(path: &std::path::Path) -> Result<(), String> {
         Arc,
         atomic::{AtomicBool, Ordering},
     };
-    let config = tetra_station::bootstrap::HostConfig::load(path).map_err(|e| format!("invalid host configuration: {e}"))?;
+    let config = tetra_station::bootstrap::HostConfig::load(path).map_err(|error| format!("invalid host configuration: {error}"))?;
+    let _log_guard = logging::initialize(&config.logging, "host.log")?;
     let running = Arc::new(AtomicBool::new(true));
     let signal = running.clone();
     ctrlc::set_handler(move || {
@@ -25,10 +28,27 @@ pub fn run(path: &std::path::Path) -> Result<(), String> {
         config.supervisor.max_fault_restarts,
         config.supervisor.restart_delay_ms,
         config.supervisor.init_timeout_ms,
+        config.logging.clone(),
     );
     let (requests, request_rx) = crossbeam_channel::bounded(32);
-    let service = service::Service::new(lifetime, supervisor, requests);
+    let service = service::Service::new(lifetime, supervisor, requests, &config.storage.database);
     let server = server::Server::bind(&config, service.clone(), running.clone())?;
+    let monitor_service = service.clone();
+    let monitor_running = running.clone();
+    let database = config.storage.database.clone();
+    let monitor = std::thread::spawn(move || {
+        while monitor_running.load(Ordering::Acquire) {
+            let sample = metrics::Resources::collect(&database);
+            *monitor_service.resources.lock().unwrap() = sample;
+            monitor_service.broadcast("health", monitor_service.health());
+            for _ in 0..100 {
+                if !monitor_running.load(Ordering::Acquire) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    });
     let worker = api::Worker::spawn(config, service.clone(), request_rx, notices, running.clone());
     let voice_running = running.clone();
     let voice_thread = std::thread::spawn(move || {
@@ -43,5 +63,6 @@ pub fn run(path: &std::path::Path) -> Result<(), String> {
     supervisor_thread.join().map_err(|_| "radio supervisor panicked")?;
     worker.join().map_err(|_| "station store worker panicked")?;
     voice_thread.join().map_err(|_| "speech router panicked")?;
+    monitor.join().map_err(|_| "host resource monitor panicked")?;
     result
 }

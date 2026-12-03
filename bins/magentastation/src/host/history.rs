@@ -35,28 +35,7 @@ impl History {
     pub fn recover(&mut self, store: &mut Store, service: &Service) -> Result<()> {
         let observed = time(service, ipc::monotonic_ms());
         store.quarantine_inflight(&observed)?;
-        let mut page = PageRequest {
-            limit: 100,
-            ..Default::default()
-        };
-        loop {
-            let result = store.calls_page(&page)?;
-            for record in result.records {
-                if let Some(mut body) = record.body
-                    && body.ended.is_none()
-                {
-                    body.ended = Some(observed.clone());
-                    body.interrupted = true;
-                    body.end_reason = Some("host lifetime ended without a final call observation".into());
-                    store.update_call(&record.id, record.version, &body)?;
-                }
-            }
-            let Some(next) = result.next else {
-                break;
-            };
-            page.boundary = Some(result.boundary);
-            page.after = Some(next);
-        }
+        store.interrupt_open_calls(&observed)?;
         store.record_gap(&RecordingGap {
             started: observed,
             ended: None,
@@ -111,13 +90,14 @@ impl History {
                 change,
                 call_identifier,
                 new_call_identifier,
+                outgoing,
                 snapshot,
             } => {
                 let key = (generation, call_identifier);
                 match change {
                     CallChange::Created => {
                         if let Some(snapshot) = snapshot {
-                            self.create_call(store, service, generation, snapshot, observed)?;
+                            self.create_call(store, service, generation, snapshot, observed, outgoing)?;
                         } else {
                             self.gap(store, service, None, "call creation has no semantic snapshot")?;
                         }
@@ -158,9 +138,9 @@ impl History {
         generation: u64,
         snapshot: CallSnapshot,
         observed: EventTime,
+        outgoing: bool,
     ) -> Result<()> {
         let state = format!("{:?}", snapshot.state);
-        let outgoing = state == "MoCallSetup";
         let group = !matches!(format!("{:?}", snapshot.kind).as_str(), "Individual");
         let peer = if outgoing {
             snapshot.called_party_ssi
@@ -194,6 +174,9 @@ impl History {
         observed: EventTime,
     ) -> Result<()> {
         let incoming = |peer, group, pid, payload, bit_length| MessageBody {
+            kind: MessageKind::Unitdata,
+            sds_reference: None,
+            report_status: None,
             peer: Some(peer),
             destination: None,
             group,
@@ -206,13 +189,16 @@ impl History {
         };
         match payload {
             TelemetryEvent::TnsdsMessageIndication(ind) => {
-                store.append_incoming(&incoming(
+                let mut body = incoming(
                     ind.calling_party_ssi,
                     ind.called_party_is_group,
                     Some(ind.protocol_id),
                     ind.user_data,
                     u32::from(ind.user_data_bits),
-                ))?;
+                );
+                body.kind = MessageKind::SdsTl;
+                body.sds_reference = Some(ind.message_reference);
+                store.append_incoming(&body)?;
             }
             TelemetryEvent::TnsdsUnitdataIndication(ind) => {
                 store.append_incoming(&incoming(
@@ -224,25 +210,25 @@ impl History {
                 ))?;
             }
             TelemetryEvent::TnsdsStatusIndication(ind) => {
-                store.append_incoming(&incoming(
-                    ind.calling_party_ssi,
-                    false,
-                    None,
-                    ind.status_number.to_be_bytes().to_vec(),
-                    16,
-                ))?;
+                let mut body = incoming(ind.calling_party_ssi, false, None, ind.status_number.to_be_bytes().to_vec(), 16);
+                body.kind = MessageKind::Status;
+                store.append_incoming(&body)?;
             }
             TelemetryEvent::TnsdsReportIndication(ind) => {
                 // RF reports contain no host generation. A late report cannot
                 // prove which generation owned an eight-bit reference, so retain
                 // it as unmatched evidence, never turn it into a sent/read claim.
-                store.append_incoming(&incoming(
+                let mut body = incoming(
                     ind.calling_party_ssi,
                     false,
                     None,
                     vec![ind.message_reference, ind.delivery_status, u8::from(ind.short_form)],
                     24,
-                ))?;
+                );
+                body.kind = MessageKind::UnmatchedTlsdsReport;
+                body.sds_reference = Some(ind.message_reference);
+                body.report_status = Some(ind.delivery_status);
+                store.append_incoming(&body)?;
             }
             TelemetryEvent::TnccSetupConfirm { call_identifier, .. }
             | TelemetryEvent::TnccCompleteConfirm { call_identifier, .. }
@@ -280,12 +266,46 @@ impl History {
             let next = self.references.entry(engine.generation).or_default();
             let reference = *next as u8;
             *next = (*next + 1) % 256;
-            let Some(body) = message.body else {
-                continue;
-            };
             let generation = format!("{}:{}", service.lifetime, engine.generation);
             let observed = time(service, ipc::monotonic_ms());
-            let attempt = store.begin_dispatch(&message.id, &observed, &generation)?;
+            let body = match message.body {
+                Some(body)
+                    if body.destination.or(body.peer).is_some()
+                        && body.kind == MessageKind::SdsTl
+                        && body.bit_length <= 2023
+                        && body.pid.is_some_and(|pid| pid >= 128) =>
+                {
+                    body
+                }
+                _ => {
+                    let reason = "queued work does not contain a supported complete SDS-TL submission";
+                    store.reject_queued(&message.id, reason, &observed)?;
+                    service.broadcast(
+                        "messages.rejected",
+                        serde_json::json!({"id":message.id,"reason":reason,"state":"admission_rejected"}),
+                    );
+                    continue;
+                }
+            };
+            let attempt = match store.begin_dispatch(&message.id, &observed, &generation) {
+                Ok(attempt) => attempt,
+                Err(tetra_station::Error::TooLate) => continue,
+                Err(error @ (tetra_station::Error::Quota(_) | tetra_station::Error::Validation(_))) => {
+                    let reason = error
+                        .to_string()
+                        .chars()
+                        .filter(|ch| !ch.is_control())
+                        .take(480)
+                        .collect::<String>();
+                    store.reject_queued(&message.id, &reason, &observed)?;
+                    service.broadcast(
+                        "messages.rejected",
+                        serde_json::json!({"id":message.id,"reason":reason,"state":"admission_rejected"}),
+                    );
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             let payload = ControlCommand::TnsdsSendMessage {
                 handle: 0,
                 request: tetra_saps::tnsds::TnsdsMessageRequest {
@@ -294,7 +314,9 @@ impl History {
                         .or(body.peer)
                         .ok_or_else(|| tetra_station::Error::Validation("outgoing message has no destination".into()))?,
                     called_party_is_group: body.group,
-                    protocol_id: body.pid.unwrap_or(130),
+                    protocol_id: body
+                        .pid
+                        .ok_or_else(|| tetra_station::Error::Validation("queued SDS-TL protocol identifier is unavailable".into()))?,
                     delivery_report_request: tetra_saps::tnsds::DeliveryReportRequest::None,
                     message_reference: reference,
                     user_data: body.payload,
@@ -308,12 +330,16 @@ impl History {
                     generation: generation.clone(),
                 },
             );
-            if let Err(reason) = service.supervisor.send(ipc::ToEngine::Submit {
-                id: attempt.id.clone(),
-                payload,
-            }) {
+            if let Err(reason) = service.supervisor.send_for(
+                engine.generation,
+                ipc::ToEngine::Submit {
+                    id: attempt.id.clone(),
+                    payload,
+                },
+            ) {
                 store.record_dispatch_unknown(&attempt.id, &reason, &observed)?;
                 self.pending.remove(&attempt.id);
+                break;
             }
         }
         Ok(())

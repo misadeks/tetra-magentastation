@@ -3,7 +3,7 @@ mod server;
 pub use server::InterfaceServer;
 
 use std::sync::{
-    Arc, RwLock,
+    Arc, Mutex, RwLock,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Instant;
@@ -161,6 +161,7 @@ pub struct Boundary {
     sequence: u64,
     ready: bool,
     stop_requests: Receiver<StopRequest>,
+    host_observer: Arc<HostObserver>,
 }
 
 pub struct NetworkSide {
@@ -169,6 +170,13 @@ pub struct NetworkSide {
     output: Receiver<ServerFrame>,
     speech: Receiver<(Instant, ServerFrame)>,
     stop_requests: Sender<StopRequest>,
+    host_observer: Arc<HostObserver>,
+}
+
+#[derive(Default)]
+struct HostObserver {
+    enabled: AtomicBool,
+    snapshot: Mutex<Option<(u64, String)>>,
 }
 
 struct StopRequest {
@@ -184,6 +192,7 @@ pub fn interface_channel(telemetry: TelemetrySource) -> (Boundary, NetworkSide) 
     let (out_tx, out_rx) = bounded(256);
     let (speech_tx, speech_rx) = bounded(2);
     let (stop_tx, stop_rx) = bounded(8);
+    let host_observer = Arc::new(HostObserver::default());
     (
         Boundary {
             gate: gate.clone(),
@@ -196,6 +205,7 @@ pub fn interface_channel(telemetry: TelemetrySource) -> (Boundary, NetworkSide) 
             sequence: 0,
             ready: false,
             stop_requests: stop_rx,
+            host_observer: host_observer.clone(),
         },
         NetworkSide {
             gate,
@@ -203,11 +213,16 @@ pub fn interface_channel(telemetry: TelemetrySource) -> (Boundary, NetworkSide) 
             output: out_rx,
             speech: speech_rx,
             stop_requests: stop_tx,
+            host_observer,
         },
     )
 }
 
 impl NetworkSide {
+    pub fn enable_host_observer(&self) {
+        self.host_observer.enabled.store(true, Ordering::Release);
+    }
+
     pub fn request_stop(&self, allow_disruption: bool, running: Arc<AtomicBool>) -> Result<Receiver<Result<(), String>>, String> {
         let (response, receiver) = bounded(1);
         self.stop_requests
@@ -227,6 +242,11 @@ impl NetworkSide {
     }
 
     pub fn request_snapshot(&self, observer: String) -> Result<(), String> {
+        if self.host_observer.enabled.load(Ordering::Acquire) {
+            let generation = self.gate.current();
+            *self.host_observer.snapshot.lock().expect("host observer poisoned") = Some((generation, observer));
+            return Ok(());
+        }
         self.snapshots
             .try_send((self.gate.current(), observer))
             .map_err(|_| "snapshot queue full or closed".to_string())
@@ -276,7 +296,9 @@ impl Boundary {
             return false;
         }
         self.generation = current;
-        self.ready = false;
+        if !self.host_observer.enabled.load(Ordering::Acquire) {
+            self.ready = false;
+        }
         true
     }
 }
@@ -318,7 +340,8 @@ impl Boundary {
                 }
             }
         }
-        if let Ok((generation, session)) = self.snapshots.try_recv()
+        let host_snapshot = self.host_observer.snapshot.lock().expect("host observer poisoned").take();
+        if let Some((generation, session)) = host_snapshot.or_else(|| self.snapshots.try_recv().ok())
             && generation == self.generation
         {
             self.session = session;

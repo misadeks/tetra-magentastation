@@ -414,11 +414,12 @@ impl MmMs {
         let attached = self.attached_gssis.iter().copied().collect::<BTreeSet<_>>();
         let attach = desired.difference(&attached).copied().collect::<Vec<_>>();
         let detach = attached.difference(&desired).copied().collect::<Vec<_>>();
-        if self.reg_state == RegState::Registered && !mode_changed && (!attach.is_empty() || !detach.is_empty()) {
+        let detach_for_manual = mode_changed && intent.manual_selection && self.reg_state == RegState::Registered;
+        if self.reg_state == RegState::Registered && !detach_for_manual && (!attach.is_empty() || !detach.is_empty()) {
             self.begin_group_amendment(queue, &attach, &detach, 0)?;
-        } else if self.reg_state != RegState::Registered || mode_changed {
-            if mode_changed && intent.manual_selection && self.reg_state == RegState::Registered {
-                self.begin_deregistration(queue);
+        } else if self.reg_state != RegState::Registered || detach_for_manual {
+            if detach_for_manual && !self.begin_deregistration(queue) {
+                return Err("could not deregister before changing host selection intent".into());
             }
             self.core
                 .configure_groups(&desired.iter().copied().collect::<Vec<_>>())

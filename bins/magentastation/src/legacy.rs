@@ -191,6 +191,9 @@ pub(crate) fn build_ms_stack(
     };
     let network = if unified {
         let (boundary, network) = interface_channel(tsource.take().expect("unified telemetry"));
+        if persistent_host {
+            network.enable_host_observer();
+        }
         let gate = boundary.gate();
         for endpoint in c_e.values_mut() {
             endpoint.set_session_gate(gate.clone());

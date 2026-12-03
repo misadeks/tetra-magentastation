@@ -177,7 +177,10 @@ impl ControlEndpoint {
 
     /// Blocking receive.  Returns `None` when the dispatcher has been dropped.
     pub fn recv(&self) -> Option<ControlCommand> {
-        self.cmd_rx.recv().ok().map(|queued| queued.command)
+        crossbeam_channel::select_biased! {
+            recv(self.cmd_rx)->queued=>queued.ok().map(|queued|queued.command),
+            recv(self.speech_rx)->queued=>queued.ok().map(|queued|queued.command),
+        }
     }
 
     /// Send a response with bounded backpressure; report an unavailable worker.

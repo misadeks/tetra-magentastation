@@ -49,13 +49,18 @@ to one per editor. Ping interval is five seconds; an unanswered ping expires
 after 15 seconds. Initial HTTP/hello deadlines are two seconds.
 
 ```json
-{"type":"request","session":"welcome-session","id":"unique-string","op":"config.read","args":{}}
+{"type":"request","session":"welcome-session","id":"1","op":"config.read","args":{}}
 ```
 
 Replies are `{type:"response",id,result}` or
-`{type:"response",id,error:{code,message,details?}}`. Request IDs cannot be
-reused in a session. Events are `{type:"event",sequence,event,payload}`.
-The ephemeral event sequence is not a durable history cursor.
+`{type:"response",id,error:{code,message,details?}}`. Request IDs are canonical
+decimal `u64` strings, strictly increasing within a session (no leading zero,
+reuse, or 4096-request lifetime cap). Events are
+`{type:"event",sequence,event,payload}`. Each authenticated session has its own
+consecutive event sequence, starting after its snapshot boundary. Assignment
+and enqueue are ordered together; a private event for one client creates no
+gap for another. Pre-snapshot events are superseded, not replayed backward.
+This ephemeral session sequence is not a durable history cursor.
 
 ## Programming and lifecycle
 
@@ -89,6 +94,9 @@ explicitly selected. PTT, grants, pending call requests and uncertain sends
 never resume. `operator.read` returns `{version,state}`; `operator.update`
 takes `{expected_version,state}`. Its durable intent is distinct from observed
 network affiliation; radio admission failures are explicit.
+Use stable-ID `operator.update` for scanlist activation, manual affiliations
+and persistent selection mode. Direct legacy wrappers for those changes are
+rejected in this host catalog so they cannot bypass station-owned intent.
 
 ## Native radio lane
 
@@ -97,8 +105,13 @@ may request management and controller roles together. `radio.command` takes
 `{engine_generation,lease,payload:ControlCommand}` and returns a queued
 `command_id`, not radio success. `radio.response` and `radio.operation` events
 provide local admission and correlated scan/camp outcomes. Reconnect status
-includes the radio operator/survey state. Camp's legacy `register` flag means
+includes the radio operator/survey state plus bounded pending/recent operation
+identities. Responses carry the engine generation and controller lease;
+discard outcomes from an obsolete engine/lease. Camp's legacy `register` flag means
 force registration versus normal policy; `false` is not receive-only.
+The host allocates per-engine SAP handles; correlate by the outer `command_id`,
+not the supplied legacy payload handle. Raw `GetConfig` is an engine-loaded
+diagnostic export, not the saved or metadata-published programming head.
 
 Unversioned `SetConfig`/`ApplyConfig` cannot write this store. Use the typed CAS
 operations. SDS submissions use the durable messages API rather than a
@@ -135,6 +148,9 @@ admission is not transmission. Local transfer results remain unavailable.
 Delivery/read requests other than `None` are rejected explicitly by this
 durable submission API. Received TLSDS reports remain unmatched history
 evidence: their eight-bit reference does not prove a host/engine epoch.
+Records label `body.kind` (`sds_tl`, `unitdata`, `status`, or
+`unmatched_tlsds_report`) and retain optional `sds_reference`/`report_status`.
+An unmatched received report is not promoted into outgoing delivery evidence.
 
 `maintenance.export {format,revision?}` supports `station_json`,
 `codeplug_json`, and explicit `legacy_toml`. Import takes
@@ -150,6 +166,17 @@ is used; full restore quarantines pending sends and requires explicit start.
 
 `store.initialize {document}`, `store.finalize_initialization {}`, and
 `store.adopt {}` are authenticated explicit provisioning/recovery operations.
+`store.initialize_legacy {document}` explicitly imports a legacy TOML into a
+new store, returning the typed document and warnings. Interrupted provisioning
+has explicit `store.resume_initialization {document}`,
+`store.resume_adoption {}`, and `store.resume_restore {id,allow_disruption}`.
 They never open RF automatically in that same initialization request.
 OS ownership must protect the DB, binding, credential files, journals,
 backups and logs. SQLite is not encryption or secure erasure.
+
+Host and engine logging both consume the host logging filter/directory through
+bounded nonblocking writers (`host.log` / `radio.log`, daily rotation).
+Health caches real disk-free and host RSS observations off the RF/network
+lanes; unavailable measurements retain reasons and ages. Recording reports its
+250 ms software deadline, measured queue-to-commit delay/commit duration and
+overruns, not a claim of qualified flash power-loss survival.

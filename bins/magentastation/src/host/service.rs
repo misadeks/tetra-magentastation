@@ -16,6 +16,10 @@ use std::{
 };
 use tetra_entities::net_control::ControlCommand;
 
+#[cfg(test)]
+#[path = "service_tests.rs"]
+mod tests;
+
 pub const PROTOCOL: &str = "magentastation-host-v1";
 pub const MAX_MESSAGE_BYTES: usize = 1 << 20;
 
@@ -58,12 +62,45 @@ pub struct Peer {
     pub output: Sender<Value>,
     pub speech: Sender<(u64, Value)>,
     pub closed: Arc<AtomicBool>,
+    sequence: u64,
+    ready: bool,
+}
+
+impl Peer {
+    pub fn new(roles: HashSet<Role>, output: Sender<Value>, speech: Sender<(u64, Value)>, closed: Arc<AtomicBool>) -> Self {
+        Self {
+            roles,
+            output,
+            speech,
+            closed,
+            sequence: 0,
+            ready: false,
+        }
+    }
+
+    fn event(&mut self, event: &str, payload: Value) {
+        if !self.ready {
+            return;
+        }
+        let Some(sequence) = self.sequence.checked_add(1) else {
+            self.closed.store(true, Ordering::Release);
+            return;
+        };
+        self.sequence = sequence;
+        if self
+            .output
+            .try_send(json!({"type":"event","sequence":sequence,"event":event,"payload":payload}))
+            .is_err()
+        {
+            self.closed.store(true, Ordering::Release);
+        }
+    }
 }
 
 #[derive(Default)]
 struct Hub {
     peers: HashMap<String, Peer>,
-    owner: Option<(String, u64)>,
+    owner: Option<(String, u64, u64)>,
     next_lease: u64,
 }
 
@@ -74,44 +111,65 @@ pub struct Service {
     pub storage: Arc<Mutex<Value>>,
     pub requests: Sender<ApiRequest>,
     hub: Arc<Mutex<Hub>>,
-    pub sequence: Arc<AtomicU64>,
     started: Instant,
     pub recording_dropped: Arc<AtomicU64>,
     pub recording_unknown: Arc<AtomicBool>,
+    pub resources: Arc<Mutex<super::metrics::Resources>>,
+    pub recording_max_delay_ms: Arc<AtomicU64>,
+    pub recording_commit_ms: Arc<AtomicU64>,
+    pub recording_deadline_overruns: Arc<AtomicU64>,
 }
 
 impl Service {
-    pub fn new(lifetime: String, supervisor: Supervisor, requests: Sender<ApiRequest>) -> Self {
+    pub fn new(lifetime: String, supervisor: Supervisor, requests: Sender<ApiRequest>, database: &std::path::Path) -> Self {
         Self {
             lifetime,
             supervisor,
             requests,
             storage: Arc::new(Mutex::new(json!({"state":"unavailable","reason":"storage opening","heads":null}))),
             hub: Arc::new(Mutex::new(Hub::default())),
-            sequence: Arc::default(),
             started: Instant::now(),
             recording_dropped: Arc::default(),
             recording_unknown: Arc::new(AtomicBool::new(true)),
+            resources: Arc::new(Mutex::new(super::metrics::Resources::collect(database))),
+            recording_max_delay_ms: Arc::default(),
+            recording_commit_ms: Arc::default(),
+            recording_deadline_overruns: Arc::default(),
         }
     }
 
     pub fn capabilities(&self) -> Value {
         json!({
             "protocol":PROTOCOL,"document_schema":1,"management":true,"controller_lease":true,
+            "primitive_catalog":tetra_entities::management::MS_INTERFACE_SCHEMA_VERSION,
             "configuration_cas":true,"durable_history":true,"durable_outbox":true,
             "standard_sds_transfer_result":false,
+            "sds_remote_report_correlation":false,
             "sds_transfer_result_reason":"backend has no handle-correlated lower-layer transfer evidence",
             "speech_max_age_ms":120,"speech_queue_frames":2,
             "history_recording":"bounded_nonblocking","radio_clock":"received_downlink_only",
+            "event_sequence_scope":"session","request_id_format":"increasing_decimal_u64",
             "roles":["management","controller"],
             "limits":{"message_bytes":MAX_MESSAGE_BYTES,"sessions":16,"stages_per_session":1,"history_page":100}
         })
     }
 
     pub fn status(&self) -> Value {
+        let engine = self.supervisor.snapshot();
+        let held = self
+            .hub
+            .lock()
+            .unwrap()
+            .owner
+            .as_ref()
+            .is_some_and(|(_, _, generation)| *generation == engine.generation && engine.state == "ready");
+        self.status_with_engine(engine, held)
+    }
+
+    fn status_with_engine(&self, engine: super::supervisor::EngineState, held: bool) -> Value {
         json!({
             "host_lifetime":self.lifetime,"storage":*self.storage.lock().unwrap(),
-            "engine":self.supervisor.snapshot(),"controller":{"held":self.hub.lock().unwrap().owner.is_some()},
+            "engine":engine,"controller":{"held":held},
             "capabilities":self.capabilities()
         })
     }
@@ -122,6 +180,7 @@ impl Service {
             .last_observation_ms
             .map(|observed| ipc::monotonic_ms().saturating_sub(observed));
         let unavailable = |reason: &str| json!({"value":null,"reason":reason,"age_ms":null});
+        let resources = self.resources.lock().unwrap().clone();
         let rssi = engine
             .runtime
             .as_ref()
@@ -133,13 +192,17 @@ impl Service {
             "host":{"state":"running","uptime_ms":self.started.elapsed().as_millis() as u64},
             "storage":*self.storage.lock().unwrap(),"engine":engine,
             "measurements":{
-                "disk_free_bytes":unavailable("platform disk-space probe unavailable"),
-                "rss_bytes":unavailable("platform resident-memory probe unavailable"),
+                "disk_free_bytes":resources.disk_free.json(),
+                "rss_bytes":resources.host_rss.json(),
                 "rx_sync":unavailable("no direct PHY synchronization measurement"),
                 "rssi_dbfs":{"value":rssi,"reason":if rssi.is_null(){Some("not measured")}else{None},"age_ms":age}
             },
             "recording":{"dropped":self.recording_dropped.load(Ordering::Acquire),
-                "unknown_tail":self.recording_unknown.load(Ordering::Acquire)},
+                "unknown_tail":self.recording_unknown.load(Ordering::Acquire),
+                "deadline_ms":250,"max_observed_delay_ms":self.recording_max_delay_ms.load(Ordering::Acquire),
+                "max_commit_ms":self.recording_commit_ms.load(Ordering::Acquire),
+                "deadline_overruns":self.recording_deadline_overruns.load(Ordering::Acquire)},
+            "resources":{"management_queue_depth":self.requests.len(),"management_queue_capacity":32,"max_sessions":16},
             "tetra":{"registration":engine.runtime.as_ref().and_then(|state| state.get("registration_state")),
                 "reason":if engine.runtime.is_none(){Some("engine state unavailable")}else{None}}
         })
@@ -154,18 +217,32 @@ impl Service {
         Ok(())
     }
 
+    pub fn bootstrap(&self, session: &str) -> ApiResult {
+        let mut hub = self.hub.lock().unwrap();
+        let engine = self.supervisor.snapshot();
+        let held = hub
+            .owner
+            .as_ref()
+            .is_some_and(|(_, _, generation)| *generation == engine.generation && engine.state == "ready");
+        let status = self.status_with_engine(engine, held);
+        let health = self.health();
+        let peer = hub
+            .peers
+            .get_mut(session)
+            .ok_or_else(|| ApiError::new("unauthorized", "session is no longer available"))?;
+        if peer.ready {
+            return Err(ApiError::new("conflict", "session snapshot was already published"));
+        }
+        peer.ready = true;
+        Ok(json!({"type":"snapshot","sequence":peer.sequence,"status":status,"health":health}))
+    }
+
     pub fn remove(&self, session: &str) {
-        let removed_owner = {
-            let mut hub = self.hub.lock().unwrap();
-            hub.peers.remove(session);
-            let owner = hub.owner.as_ref().is_some_and(|(owner, _)| owner == session);
-            if owner {
-                hub.owner = None;
-            }
-            owner
-        };
-        if removed_owner {
+        let mut hub = self.hub.lock().unwrap();
+        hub.peers.remove(session);
+        if hub.owner.as_ref().is_some_and(|(owner, _, _)| owner == session) {
             let _ = self.supervisor.controller(0);
+            hub.owner = None;
         }
     }
 
@@ -187,7 +264,21 @@ impl Service {
             return Err(ApiError::new("engine_unavailable", "a ready engine is required"));
         }
         let mut hub = self.hub.lock().unwrap();
-        if let Some((owner, lease)) = &hub.owner {
+        if hub
+            .owner
+            .as_ref()
+            .is_some_and(|(_, _, generation)| *generation != engine.generation)
+        {
+            if let Some((owner, lease, _)) = hub.owner.take()
+                && let Some(peer) = hub.peers.get_mut(&owner)
+            {
+                peer.event("controller.revoked", json!({"lease":lease,"reason":"engine generation changed"}));
+            }
+            self.supervisor
+                .controller(0)
+                .map_err(|error| ApiError::new("engine_unavailable", error))?;
+        }
+        if let Some((owner, lease, _)) = &hub.owner {
             return if owner == session {
                 Ok(json!({"lease":lease,"engine_generation":engine.generation}))
             } else {
@@ -201,18 +292,36 @@ impl Service {
             .ok_or_else(|| ApiError::new("internal", "lease generation exhausted"))?;
         let lease = hub.next_lease;
         self.supervisor
-            .controller(lease)
+            .controller_for(engine.generation, lease)
             .map_err(|error| ApiError::new("engine_unavailable", error))?;
-        hub.owner = Some((session.into(), lease));
+        hub.owner = Some((session.into(), lease, engine.generation));
         Ok(json!({"lease":lease,"engine_generation":engine.generation}))
     }
 
     pub fn revoke(&self, reason: &str) {
-        let owner = self.hub.lock().unwrap().owner.take();
-        if let Some((session, lease)) = owner {
-            self.direct(&session, "controller.revoked", json!({"lease":lease,"reason":reason}));
+        let mut hub = self.hub.lock().unwrap();
+        if let Some((session, lease, _)) = hub.owner.take()
+            && let Some(peer) = hub.peers.get_mut(&session)
+        {
+            peer.event("controller.revoked", json!({"lease":lease,"reason":reason}));
         }
         let _ = self.supervisor.controller(0);
+    }
+
+    pub fn revoke_generation(&self, generation: u64, reason: &str) {
+        let mut hub = self.hub.lock().unwrap();
+        if hub
+            .owner
+            .as_ref()
+            .is_some_and(|(_, _, owner_generation)| *owner_generation == generation)
+        {
+            if let Some((session, lease, _)) = hub.owner.take()
+                && let Some(peer) = hub.peers.get_mut(&session)
+            {
+                peer.event("controller.revoked", json!({"lease":lease,"reason":reason}));
+            }
+            let _ = self.supervisor.controller_for(generation, 0);
+        }
     }
 
     fn check_lease(&self, session: &str, generation: u64, lease: u64) -> Result<(), ApiError> {
@@ -226,7 +335,9 @@ impl Service {
             .unwrap()
             .owner
             .as_ref()
-            .is_some_and(|(owner, current)| owner == session && *current == lease && lease != 0)
+            .is_some_and(|(owner, current, owner_generation)| {
+                owner == session && *current == lease && lease != 0 && *owner_generation == generation
+            })
         {
             return Err(ApiError::new("forbidden", "fresh controller lease is required"));
         }
@@ -244,7 +355,7 @@ impl Service {
             _ => return Err(ApiError::new("invalid_request", "invalid 274-bit speech block")),
         }
         // Speech is deliberately lossy. No PTT/release command enters this lane.
-        let _ = self.supervisor.speech(lease, payload);
+        let _ = self.supervisor.speech(generation, lease, payload);
         Ok(())
     }
 
@@ -255,7 +366,14 @@ impl Service {
             "host.health" | "health" => Some(Ok(self.health())),
             "radio.acquire" => Some(self.acquire(&session)),
             "radio.release" => {
-                if self.hub.lock().unwrap().owner.as_ref().is_some_and(|(owner, _)| owner == &session) {
+                if self
+                    .hub
+                    .lock()
+                    .unwrap()
+                    .owner
+                    .as_ref()
+                    .is_some_and(|(owner, _, _)| owner == &session)
+                {
                     self.revoke("controller released lease");
                     Some(Ok(json!({"released":true})))
                 } else {
@@ -275,10 +393,10 @@ impl Service {
                     .and_then(|command| {
                         self.check_lease(&session, command.engine_generation, command.lease)?;
                         if engine::forbidden(&command.payload) {
-                            return Err(ApiError::new("forbidden","use the revision-aware config or durable messages API"));
+                            return Err(ApiError::new("forbidden","use revision-aware config, operator.update with stable IDs, or durable messages"));
                         }
                         let command_id = uuid::Uuid::new_v4().to_string();
-                        self.supervisor.send(ToEngine::Command {
+                        self.supervisor                        .send_for(command.engine_generation,ToEngine::Command {
                             lease:command.lease,id:format!("{session}:{command_id}"),payload:command.payload
                         }).map_err(|error|ApiError::new("engine_unavailable",error))?;
                         Ok(json!({"command_id":command_id,"state":"queued","engine_generation":command.engine_generation,"lease":command.lease}))
@@ -308,40 +426,47 @@ impl Service {
     }
 
     pub fn broadcast(&self, event: &str, payload: Value) {
-        let sequence = self.sequence.fetch_add(1, Ordering::AcqRel) + 1;
-        let frame = json!({"type":"event","sequence":sequence,"event":event,"payload":payload});
-        for peer in self.hub.lock().unwrap().peers.values() {
-            if peer.output.try_send(frame.clone()).is_err() {
-                peer.closed.store(true, Ordering::Release);
-            }
+        let mut hub = self.hub.lock().unwrap();
+        for peer in hub.peers.values_mut() {
+            peer.event(event, payload.clone());
         }
+        self.revoke_closed_owner(&mut hub);
     }
 
     pub fn direct(&self, session: &str, event: &str, payload: Value) {
-        let sequence = self.sequence.fetch_add(1, Ordering::AcqRel) + 1;
-        if let Some(peer) = self.hub.lock().unwrap().peers.get(session)
-            && peer
-                .output
-                .try_send(json!({"type":"event","sequence":sequence,"event":event,"payload":payload}))
-                .is_err()
+        let mut hub = self.hub.lock().unwrap();
+        if let Some(peer) = hub.peers.get_mut(session) {
+            peer.event(event, payload);
+        }
+        self.revoke_closed_owner(&mut hub);
+    }
+
+    fn revoke_closed_owner(&self, hub: &mut Hub) {
+        if hub
+            .owner
+            .as_ref()
+            .is_some_and(|(session, _, _)| hub.peers.get(session).is_none_or(|peer| peer.closed.load(Ordering::Acquire)))
         {
-            peer.closed.store(true, Ordering::Release);
+            let _ = self.supervisor.controller(0);
+            hub.owner = None;
         }
     }
 
     pub fn downlink(&self, voice: ipc::DownlinkSpeech) {
-        if !ipc::fresh(voice.created_ms) {
+        let engine = self.supervisor.snapshot();
+        if !ipc::fresh(voice.created_ms) || voice.engine_generation != engine.generation || engine.state != "ready" {
             return;
         }
         let hub = self.hub.lock().unwrap();
-        if let Some((session, lease)) = &hub.owner
+        if let Some((session, lease, generation)) = &hub.owner
             && voice.lease == *lease
+            && voice.engine_generation == *generation
             && let Some(peer) = hub.peers.get(session)
         {
             let _ = peer.speech.try_send((
                 voice.created_ms,
                 json!({
-                    "type":"speech","engine_generation":self.supervisor.snapshot().generation,"lease":lease,"payload":voice.payload
+                    "type":"speech","engine_generation":voice.engine_generation,"lease":lease,"payload":voice.payload
                 }),
             ));
         }

@@ -71,6 +71,7 @@ pub struct CcMsSubentity {
     require_tx_intent: bool,
     tx_intent: std::collections::HashSet<u16>,
     called_parties: std::collections::HashMap<u16, (u32, Option<u32>)>,
+    outgoing_calls: std::collections::HashSet<u16>,
 }
 
 #[cfg(test)]

@@ -55,6 +55,7 @@ struct BridgeIo {
     tx: Sender<FromEngine>,
     speech_stream: TcpStream,
     fence: Fence,
+    identity: ipc::EngineIdentity,
 }
 
 fn bridge(
@@ -72,7 +73,9 @@ fn bridge(
         tx,
         speech_stream,
         fence,
+        identity,
     } = io;
+    let engine_generation = fence.engine_generation;
     let (voice_tx, voice_rx) = bounded::<ipc::DownlinkSpeech>(2);
     let voice_running = running.clone();
     thread::spawn(move || {
@@ -88,13 +91,14 @@ fn bridge(
         }
         let _ = stream.shutdown(Shutdown::Both);
     });
-    let mut pending = HashMap::<u32, (String, u64)>::new();
+    let mut pending = HashMap::<u32, (String, u64, Instant)>::new();
     let mut next_handle = 0u32;
     let mut initialized = false;
     let mut snapshot_at = Instant::now() - Duration::from_secs(1);
     let mut current_lease = 0;
     let mut pending_stop: Option<(String, Receiver<Result<(), String>>)> = None;
     let mut operations = HashMap::<u32, String>::new();
+    let mut recent_operations = std::collections::VecDeque::<serde_json::Value>::new();
     let mut outcomes_dropped = 0;
     let mut pending_intents = HashMap::<String, Receiver<Result<(), String>>>::new();
     while running.load(Ordering::Acquire) || pending_stop.is_some() {
@@ -199,6 +203,23 @@ fn bridge(
                 ToEngine::Controller { lease } => {
                     current_lease = lease;
                     side.set_controller(lease);
+                    let revoked = pending
+                        .iter()
+                        .filter(|(_, (_, owner, _))| *owner != lease && *owner != tetra_entities::net_control::channel::STATION_SESSION)
+                        .map(|(handle, _)| *handle)
+                        .collect::<Vec<_>>();
+                    for handle in revoked {
+                        if let Some((id, _, _)) = pending.remove(&handle) {
+                            queue(
+                                &tx,
+                                FromEngine::Rejected {
+                                    id,
+                                    code: "controller_revoked_outcome_unknown".into(),
+                                },
+                                &running,
+                            );
+                        }
+                    }
                     if side.request_snapshot("host".into()).is_err() {
                         running.store(false, Ordering::Release);
                     }
@@ -231,7 +252,7 @@ fn bridge(
                         .get(&target)
                         .is_some_and(|dispatcher| dispatcher.try_send_session(payload, STATION_SESSION).is_ok())
                     {
-                        pending.insert(handle, (id, STATION_SESSION));
+                        pending.insert(handle, (id, STATION_SESSION, Instant::now()));
                     } else {
                         queue(
                             &tx,
@@ -260,7 +281,7 @@ fn bridge(
                         break;
                     };
                     next_handle = handle;
-                    if !replace_handle(&mut payload, handle) || pending.len() >= 128 {
+                    if !replace_handle(&mut payload, handle) || pending.len() >= 128 || operations.len() >= 128 {
                         queue(&tx, FromEngine::Rejected { id, code: "busy".into() }, &running);
                         continue;
                     }
@@ -281,7 +302,7 @@ fn bridge(
                         if operator_command {
                             operations.insert(handle, id.clone());
                         }
-                        pending.insert(handle, (id, lease));
+                        pending.insert(handle, (id, lease, Instant::now()));
                     } else {
                         queue(
                             &tx,
@@ -334,7 +355,7 @@ fn bridge(
                     break;
                 };
                 let handle = response_handle(&response);
-                if let Some((id, admitted_lease)) = handle.and_then(|handle| pending.remove(&handle)) {
+                if let Some((id, admitted_lease, _)) = handle.and_then(|handle| pending.remove(&handle)) {
                     queue(
                         &tx,
                         FromEngine::Response {
@@ -345,13 +366,7 @@ fn bridge(
                         &running,
                     );
                 } else if lease != 0 {
-                    queue(
-                        &tx,
-                        FromEngine::Fault {
-                            reason: "uncorrelated engine response".into(),
-                        },
-                        &running,
-                    );
+                    tracing::warn!(lease, ?handle, "late response after control custody expired; not replayed");
                 }
             }
         }
@@ -374,9 +389,23 @@ fn bridge(
                 &running,
             );
             outcomes_dropped = dropped;
+            for (_, id) in operations.drain() {
+                queue(
+                    &tx,
+                    FromEngine::Rejected {
+                        id,
+                        code: "operator_outcome_gap_unknown".into(),
+                    },
+                    &running,
+                );
+            }
         }
         for outcome in outcomes {
             let operation_id = operations.get(&outcome.context.handle).cloned();
+            recent_operations.push_back(serde_json::json!({"operation_id":operation_id.as_deref().map(|id|id.split_once(':').map_or(id,|(_,id)|id)),"outcome":outcome}));
+            if recent_operations.len() > 64 {
+                recent_operations.pop_front();
+            }
             if outcome.status != tetra_core::control::OperatorStatus::Running {
                 operations.remove(&outcome.context.handle);
             }
@@ -392,7 +421,14 @@ fn bridge(
         while let Some(payload) = side.try_frame() {
             if !initialized && matches!(payload, ServerFrame::Snapshot { .. }) {
                 initialized = true;
-                queue(&tx, FromEngine::Ready { backend: backend.clone() }, &running);
+                queue(
+                    &tx,
+                    FromEngine::Ready {
+                        backend: backend.clone(),
+                        identity: identity.clone(),
+                    },
+                    &running,
+                );
             }
             queue(&tx, FromEngine::Frame { payload }, &running);
         }
@@ -410,9 +446,27 @@ fn bridge(
             if created.elapsed() <= Duration::from_millis(ipc::SPEECH_MAX_AGE_MS) {
                 let _ = voice_tx.try_send(ipc::DownlinkSpeech {
                     lease: current_lease,
+                    engine_generation,
                     created_ms: ipc::monotonic_ms().saturating_sub(created.elapsed().as_millis() as u64),
                     payload,
                 });
+            }
+        }
+        let expired = pending
+            .iter()
+            .filter(|(_, (_, _, created))| created.elapsed() > Duration::from_secs(3))
+            .map(|(handle, _)| *handle)
+            .collect::<Vec<_>>();
+        for handle in expired {
+            if let Some((id, _, _)) = pending.remove(&handle) {
+                queue(
+                    &tx,
+                    FromEngine::Rejected {
+                        id,
+                        code: "response_timeout_outcome_unknown".into(),
+                    },
+                    &running,
+                );
             }
         }
         if side.failed() {
@@ -431,7 +485,16 @@ fn bridge(
             }
             snapshot_at = Instant::now();
             match serde_json::to_value(config.state_read().clone()) {
-                Ok(state) => {
+                Ok(mut state) => {
+                    state["pending_operations"] = serde_json::json!(
+                        operations
+                            .iter()
+                            .map(|(handle, id)| serde_json::json!({
+                                "handle":handle,"operation_id":id.split_once(':').map_or(id.as_str(),|(_,id)|id)
+                            }))
+                            .collect::<Vec<_>>()
+                    );
+                    state["recent_operations"] = serde_json::json!(recent_operations);
                     queue(&tx, FromEngine::OperatorSnapshot { state }, &running);
                 }
                 Err(_) => {
@@ -447,8 +510,12 @@ fn bridge(
 pub fn forbidden(command: &ControlCommand) -> bool {
     matches!(
         command,
-        ControlCommand::Management(ManagementCommand::SetConfig { .. } | ManagementCommand::ApplyConfig { .. })
-            | ControlCommand::MsUplinkSpeech { .. }
+        ControlCommand::Management(
+            ManagementCommand::SetConfig { .. }
+                | ManagementCommand::ApplyConfig { .. }
+                | ManagementCommand::ActivateScanlist { .. }
+                | ManagementCommand::SetCellSelectionMode { .. }
+        ) | ControlCommand::MsUplinkSpeech { .. }
             | ControlCommand::CommandA { .. }
             | ControlCommand::TestCmdB { .. }
             | ControlCommand::SendSds { .. }
@@ -456,6 +523,7 @@ pub fn forbidden(command: &ControlCommand) -> bool {
             | ControlCommand::TnsdsUnitdata { .. }
             | ControlCommand::TnsdsStatus { .. }
             | ControlCommand::TnsdsSendReport { .. }
+            | ControlCommand::TnmmAttachDetachGroupIdentity { .. }
     )
 }
 
@@ -516,7 +584,13 @@ pub fn run() -> Result<(), String> {
     let mut stream = connect("control", &fence, &token)?;
     let speech_stream = connect("speech", &fence, &token)?;
     stream.set_read_timeout(Some(Duration::from_secs(10))).map_err(|e| e.to_string())?;
-    let ToEngine::Initialize { engine_toml, intent } = ipc::read(&mut stream, &fence).map_err(|e| e.to_string())? else {
+    let ToEngine::Initialize {
+        engine_toml,
+        intent,
+        identity,
+        logging,
+    } = ipc::read(&mut stream, &fence).map_err(|e| e.to_string())?
+    else {
         return Err("engine initialization required".into());
     };
     stream.set_read_timeout(None).map_err(|e| e.to_string())?;
@@ -526,7 +600,7 @@ pub fn run() -> Result<(), String> {
     config.control = None;
     let backend = format!("{:?}", config.phy_io.backend);
     let mut config = SharedConfig::from_parts(config, None);
-    let _logs = tetra_core::debug::setup_logging_default(config.config().debug_log.clone());
+    let _logs = super::logging::initialize(&logging, "radio.log")?;
     let running = Arc::new(AtomicBool::new(true));
     let signal = running.clone();
     ctrlc::set_handler(move || {
@@ -584,6 +658,7 @@ pub fn run() -> Result<(), String> {
                 tx: event_tx,
                 speech_stream,
                 fence,
+                identity,
             },
             side.expect("persistent engine observer"),
             dispatchers,

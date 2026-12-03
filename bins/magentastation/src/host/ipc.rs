@@ -32,12 +32,21 @@ pub struct Authenticate {
     pub lane: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EngineIdentity {
+    pub revision: serde_json::Value,
+    pub engine_fingerprint: String,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ToEngine {
     Initialize {
         engine_toml: String,
         intent: Option<tetra_entities::net_control::channel::HostOperatorIntent>,
+        identity: EngineIdentity,
+        logging: tetra_station::bootstrap::LoggingConfig,
     },
     Controller {
         lease: u64,
@@ -68,6 +77,7 @@ pub enum ToEngine {
 pub enum FromEngine {
     Ready {
         backend: String,
+        identity: EngineIdentity,
     },
     Frame {
         payload: ServerFrame,
@@ -123,6 +133,7 @@ pub struct Speech {
 #[serde(deny_unknown_fields)]
 pub struct DownlinkSpeech {
     pub lease: u64,
+    pub engine_generation: u64,
     pub created_ms: u64,
     pub payload: ServerFrame,
 }

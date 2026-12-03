@@ -18,6 +18,10 @@ use std::{
 };
 use tetra_station::{Error, RevisionToken, StationDocument, Store, TargetProfile, bootstrap::HostConfig, compile, store::ApplySelection};
 
+#[cfg(test)]
+#[path = "api_tests.rs"]
+mod tests;
+
 struct Stage {
     session: String,
     base: RevisionToken,
@@ -33,6 +37,9 @@ pub struct Worker {
     target: TargetProfile,
     history: super::history::History,
     current_intent: Option<tetra_station::shared::OperatorState>,
+    minimum_engine_generation: u64,
+    fallback_attempted: bool,
+    recording_generation_ready: Option<u64>,
 }
 
 pub fn decode<T: DeserializeOwned>(value: Value) -> Result<T, ApiError> {
@@ -93,7 +100,11 @@ impl Worker {
                 target: TargetProfile::default(),
                 history: Default::default(),
                 current_intent: None,
+                minimum_engine_generation: 0,
+                fallback_attempted: false,
+                recording_generation_ready: None,
             };
+
             match Store::open(&worker.config.storage.database, &worker.config.storage.binding) {
                 Ok(store) => {
                     worker.store = Some(store);
@@ -124,7 +135,25 @@ impl Worker {
                             .try_send(Err(ApiError::new("forbidden", "management session is no longer authorized")));
                         continue;
                     }
-                    let result = worker.request(&request.session, &request.op, request.args);
+                    let mut result = worker.request(&request.session, &request.op, request.args);
+                    if result.is_ok()
+                        && matches!(
+                            request.op.as_str(),
+                            "store.initialize"
+                                | "store.initialize_legacy"
+                                | "store.finalize_initialization"
+                                | "store.adopt"
+                                | "store.resume_initialization"
+                                | "store.resume_adoption"
+                                | "maintenance.restore"
+                                | "store.resume_restore"
+                        )
+                    {
+                        let recover = !matches!(request.op.as_str(), "store.initialize" | "store.initialize_legacy");
+                        if let Err(error) = worker.fence_recovered_store(recover) {
+                            result = Err(error);
+                        }
+                    }
                     if let Err(error) = &result
                         && error.code == "store_unavailable"
                     {
@@ -133,7 +162,8 @@ impl Worker {
                     let _ = request.response.try_send(result);
                 }
                 worker.stages.retain(|_, stage| stage.created.elapsed() < Duration::from_secs(300));
-                if let Some(store) = &mut worker.store
+                if worker.recording_generation_ready == Some(worker.service.supervisor.snapshot().generation)
+                    && let Some(store) = &mut worker.store
                     && let Err(error) = worker.history.dispatch(store, &worker.service)
                 {
                     worker.recording_failure(error);
@@ -170,6 +200,59 @@ impl Worker {
             Ok(heads) => json!({"state":"ready","reason":null,"heads":heads}),
             Err(error) => json!({"state":"unavailable","reason":error.message,"heads":null}),
         };
+    }
+
+    fn fence_recovered_store(&mut self, recover: bool) -> Result<(), ApiError> {
+        self.minimum_engine_generation = self
+            .service
+            .supervisor
+            .snapshot()
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| ApiError::new("internal", "engine generation exhausted"))?;
+        self.history = Default::default();
+        self.recording_generation_ready = None;
+        self.current_intent = None;
+        if recover {
+            if let Some(store) = &mut self.store {
+                self.history.recover(store, &self.service).map_err(storage_error)?;
+            }
+        } else {
+            self.service.recording_unknown.store(false, Ordering::Release);
+        }
+        self.refresh_storage();
+        Ok(())
+    }
+
+    fn try_last_good_fallback(&mut self) {
+        let engine = self.service.supervisor.snapshot();
+        if !self.config.recovery.allow_last_good_fallback || self.fallback_attempted || engine.state != "fault" || engine.applying.is_some()
+        {
+            return;
+        }
+        let result = (|| {
+            let heads = self.store()?.heads().map_err(storage_error)?;
+            let Some(revision) = heads.last_good.filter(|good| good != &heads.boot_selected) else {
+                return Ok::<_, ApiError>(None);
+            };
+            self.fallback_attempted = true;
+            if let Some(selection) = self.store()?.applying().map_err(storage_error)? {
+                self.store_mut()?.fail_apply(&selection).map_err(storage_error)?;
+            }
+            self.apply(ApplyArgs {
+                revision,
+                allow_disruption: true,
+            })
+            .map(Some)
+        })();
+        match result {
+            Ok(Some(activation)) => self.service.broadcast("engine.fallback", activation),
+            Ok(None) => {}
+            Err(error) => {
+                self.service.supervisor.state.lock().unwrap().reason = Some(format!("last-good fallback failed: {}", error.message));
+                self.service.broadcast("engine.fallback", json!({"error":error}));
+            }
+        }
     }
 
     fn target(&self, revision: &RevisionToken, operation_id: String) -> Result<Target, ApiError> {
@@ -226,8 +309,18 @@ impl Worker {
     }
 
     fn notice(&mut self, notice: Notice) {
+        let generation = match &notice {
+            Notice::Ready { generation, .. } | Notice::Interrupted { generation, .. } | Notice::Event { generation, .. } => *generation,
+        };
+        if generation < self.minimum_engine_generation {
+            return;
+        }
         match notice {
             Notice::Ready { target, generation } => {
+                let live = self.service.supervisor.snapshot();
+                if live.generation != generation || live.state != "ready" {
+                    return;
+                }
                 let result = (|| {
                     let revision: RevisionToken = decode(target.revision.clone())?;
                     self.store_mut()?.pin_engine_revision(Some(&revision)).map_err(storage_error)?;
@@ -242,6 +335,7 @@ impl Worker {
                 if let Err(error) = result {
                     self.unavailable(error);
                 } else {
+                    self.recording_generation_ready = Some(generation);
                     self.refresh_storage();
                     self.service.broadcast(
                         "engine",
@@ -250,8 +344,16 @@ impl Worker {
                     self.service.broadcast("configuration", self.service.status());
                 }
             }
-            Notice::Interrupted { generation, reason } => {
-                self.service.revoke(&reason);
+            Notice::Interrupted {
+                generation,
+                reason,
+                terminal,
+                activation,
+            } => {
+                self.service.revoke_generation(generation, &reason);
+                if self.recording_generation_ready == Some(generation) {
+                    self.recording_generation_ready = None;
+                }
                 self.service.recording_unknown.store(true, Ordering::Release);
                 if let Some(store) = &mut self.store
                     && let Err(error) = store.pin_engine_revision(None)
@@ -267,6 +369,25 @@ impl Worker {
                     "engine",
                     json!({"state":"interrupted","engine_generation":generation,"reason":reason}),
                 );
+                if terminal && let Some(activation) = activation {
+                    let settled = (|| {
+                        if let Some(selection) = self.store()?.applying().map_err(storage_error)?
+                            && selection.operation_id == activation.operation_id
+                            && serde_json::to_value(&selection.revision)
+                                .map_err(|_| ApiError::new("internal", "cannot encode activation"))?
+                                == activation.identity.revision
+                            && selection.engine_fingerprint == activation.identity.engine_fingerprint
+                        {
+                            self.store_mut()?.fail_apply(&selection).map_err(storage_error)?;
+                        }
+                        Ok::<_, ApiError>(())
+                    })();
+                    if let Err(error) = settled {
+                        self.unavailable(error);
+                    }
+                    self.refresh_storage();
+                }
+                self.try_last_good_fallback();
             }
             Notice::Event { generation, event } => match event {
                 ipc::FromEngine::Frame { payload } if !matches!(payload, tetra_entities::ms_interface::ServerFrame::Snapshot { .. }) => {
@@ -284,7 +405,7 @@ impl Worker {
                         self.service.direct(
                             session,
                             "radio.response",
-                            json!({"command_id":command_id,"lease":lease,"payload":payload}),
+                            json!({"command_id":command_id,"engine_generation":generation,"lease":lease,"payload":payload}),
                         );
                     }
                 }
@@ -299,7 +420,7 @@ impl Worker {
                         self.service.direct(
                             session,
                             "radio.response",
-                            json!({"command_id":command_id,"error":{"code":code,"message":"engine rejected command"}}),
+                            json!({"command_id":command_id,"engine_generation":generation,"error":{"code":code,"message":"engine rejected command or outcome is unknown"}}),
                         );
                     }
                 }
@@ -316,7 +437,16 @@ impl Worker {
                 }
                 ipc::FromEngine::Record { payload, observed_ms } => {
                     if let Some(store) = &mut self.store {
+                        let queue_age = ipc::monotonic_ms().saturating_sub(observed_ms);
+                        let started = Instant::now();
                         let result = self.history.record(store, &self.service, generation, payload, observed_ms);
+                        let commit_ms = started.elapsed().as_millis() as u64;
+                        let delay = queue_age.saturating_add(commit_ms);
+                        self.service.recording_commit_ms.fetch_max(commit_ms, Ordering::AcqRel);
+                        self.service.recording_max_delay_ms.fetch_max(delay, Ordering::AcqRel);
+                        if delay > 250 {
+                            self.service.recording_deadline_overruns.fetch_add(1, Ordering::AcqRel);
+                        }
                         if let Err(error) = result {
                             self.recording_failure(error);
                         } else {
@@ -418,9 +548,6 @@ impl Worker {
         if matches!(engine.state.as_str(), "starting" | "stopping") || engine.applying.is_some() {
             return Err(ApiError::new("busy", "an engine lifecycle operation is already in progress"));
         }
-        if !args.allow_disruption && (!engine.calls.is_empty() || engine.pending_originations != 0) {
-            return Err(ApiError::new("busy", "active or pending call prevents nondisruptive Apply"));
-        }
         let id = uuid::Uuid::new_v4().to_string();
         let target = self.target(&args.revision, id.clone())?;
         let same = engine.state == "ready"
@@ -462,6 +589,9 @@ impl Worker {
     }
 
     fn request(&mut self, session: &str, op: &str, args: Value) -> ApiResult {
+        if matches!(op, "config.commit" | "messages.submit" | "maintenance.import" | "store.initialize") {
+            self.require_headroom(4 * 1024 * 1024)?;
+        }
         match op {
             "config.read" => {
                 #[derive(Deserialize)]
@@ -510,7 +640,10 @@ impl Worker {
                 self.service.broadcast("configuration", json!({"saved":revision}));
                 Ok(json!({"revision":revision,"document":document}))
             }
-            "config.apply" => self.apply(decode(args)?),
+            "config.apply" => {
+                self.fallback_attempted = false;
+                self.apply(decode(args)?)
+            }
             "config.select_startup" => {
                 let revision = decode::<RevisionArgs>(args)?.revision;
                 self.store_mut()?.select_startup(&revision).map_err(storage_error)?;
@@ -520,7 +653,8 @@ impl Worker {
             }
             "engine.start" => {
                 let _: Empty = decode(args)?;
-                if matches!(self.service.supervisor.snapshot().state.as_str(), "ready" | "starting" | "stopping") {
+                let engine = self.service.supervisor.snapshot();
+                if matches!(engine.state.as_str(), "ready" | "starting" | "stopping") || engine.applying.is_some() {
                     return Err(ApiError::new("busy", "engine is already running or changing state"));
                 }
                 self.start_boot()
@@ -534,17 +668,17 @@ impl Worker {
                 }
                 let args: Args = decode(args)?;
                 let engine = self.service.supervisor.snapshot();
-                if !args.allow_disruption && (!engine.calls.is_empty() || engine.pending_originations != 0) {
-                    return Err(ApiError::new("busy", "active call prevents stop"));
-                }
-                self.service.revoke("engine stop requested");
                 if engine.state == "ready" {
                     self.service
                         .supervisor
                         .quiesce(args.allow_disruption)
                         .map_err(|e| ApiError::new("busy", e))?;
                 }
+                self.service.revoke("engine stop requested");
                 self.service.supervisor.stop().map_err(|e| ApiError::new("engine_unavailable", e))?;
+                if let Some(selection) = self.store()?.applying().map_err(storage_error)? {
+                    self.store_mut()?.fail_apply(&selection).map_err(storage_error)?;
+                }
                 Ok(json!({"state":"stopping"}))
             }
             "store.initialize" => {
@@ -552,6 +686,7 @@ impl Worker {
                 if self.store.is_some() {
                     return Err(ApiError::new("conflict", "station is already initialized"));
                 }
+                self.create_storage_directories()?;
                 let store = Store::initialize(&self.config.storage.database, &self.config.storage.binding, &document, &self.target)
                     .map_err(storage_error)?;
                 self.store = Some(store);
@@ -571,6 +706,54 @@ impl Worker {
                 self.store = Some(open(&self.config.storage.database, &self.config.storage.binding).map_err(storage_error)?);
                 self.refresh_storage();
                 Ok(json!({"heads":self.store()?.heads().map_err(storage_error)?,"requires_engine_start":true}))
+            }
+            "store.resume_initialization" => {
+                let document = decode::<DocumentArgs>(args)?.document;
+                if self.store.is_some() {
+                    return Err(ApiError::new("conflict", "station is already open"));
+                }
+                self.create_storage_directories()?;
+                self.store = Some(
+                    Store::resume_initialization(&self.config.storage.database, &self.config.storage.binding, &document, &self.target)
+                        .map_err(storage_error)?,
+                );
+                self.refresh_storage();
+                Ok(json!({"heads":self.store()?.heads().map_err(storage_error)?,"requires_engine_start":true}))
+            }
+            "store.resume_adoption" => {
+                let _: Empty = decode(args)?;
+                if self.store.is_some() {
+                    return Err(ApiError::new("conflict", "station is already open"));
+                }
+                self.store =
+                    Some(Store::resume_adoption(&self.config.storage.database, &self.config.storage.binding).map_err(storage_error)?);
+                self.refresh_storage();
+                Ok(json!({"heads":self.store()?.heads().map_err(storage_error)?,"requires_engine_start":true}))
+            }
+            "store.initialize_legacy" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Args {
+                    document: String,
+                }
+                let imported = tetra_station::import_legacy(&decode::<Args>(args)?.document).map_err(storage_error)?;
+                if self.store.is_some() {
+                    return Err(ApiError::new("conflict", "station is already initialized"));
+                }
+                self.create_storage_directories()?;
+                self.store = Some(
+                    Store::initialize(
+                        &self.config.storage.database,
+                        &self.config.storage.binding,
+                        &imported.document,
+                        &self.target,
+                    )
+                    .map_err(storage_error)?,
+                );
+                self.refresh_storage();
+                Ok(
+                    json!({"heads":self.store()?.heads().map_err(storage_error)?,"document":imported.document,"warnings":imported.warnings,"requires_engine_start":true}),
+                )
             }
             "maintenance.export" => {
                 #[derive(Deserialize)]
@@ -629,6 +812,13 @@ impl Worker {
                 let _: Empty = decode(args)?;
                 let id = uuid::Uuid::new_v4().to_string();
                 let path = self.backup_path(&id)?;
+                if let Some(directory) = path.parent() {
+                    std::fs::create_dir_all(directory).map_err(|e| storage_error(e.into()))?;
+                }
+                let database_bytes = std::fs::metadata(&self.config.storage.database)
+                    .map_err(|e| storage_error(e.into()))?
+                    .len();
+                self.require_headroom(database_bytes.saturating_add(4 * 1024 * 1024))?;
                 let backups = self.list_backups()?;
                 if backups["backups"].as_array().is_some_and(|backups| backups.len() >= 16) {
                     return Err(ApiError::new("quota_exceeded", "at most 16 station backups"));
@@ -641,7 +831,7 @@ impl Worker {
                 let _: Empty = decode(args)?;
                 self.list_backups()
             }
-            "maintenance.restore" => {
+            "maintenance.restore" | "store.resume_restore" => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
                 struct Args {
@@ -668,8 +858,14 @@ impl Worker {
                     thread::sleep(Duration::from_millis(5));
                 }
                 self.store = None;
-                self.store =
-                    Some(Store::restore(&self.config.storage.database, &self.config.storage.binding, &path).map_err(storage_error)?);
+                self.store = Some(
+                    if op == "store.resume_restore" {
+                        Store::resume_restore(&self.config.storage.database, &self.config.storage.binding, &path)
+                    } else {
+                        Store::restore(&self.config.storage.database, &self.config.storage.binding, &path)
+                    }
+                    .map_err(storage_error)?,
+                );
                 self.current_intent = None;
                 self.stages.clear();
                 self.refresh_storage();
@@ -677,6 +873,36 @@ impl Worker {
                 Ok(json!({"restored":true,"heads":self.store()?.heads().map_err(storage_error)?,"requires_engine_start":true}))
             }
             _ => self.shared_request(op, args),
+        }
+    }
+
+    fn create_storage_directories(&self) -> Result<(), ApiError> {
+        for path in [&self.config.storage.database, &self.config.storage.binding] {
+            if let Some(directory) = path.parent() {
+                std::fs::create_dir_all(directory).map_err(|e| storage_error(e.into()))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn require_headroom(&self, required: u64) -> Result<(), ApiError> {
+        let measurement = self.service.resources.lock().unwrap().disk_free.clone();
+        if measurement.age_ms() > 5000 {
+            return Err(ApiError::new(
+                "disk_space_unavailable",
+                "disk-space observation is stale; retry after health refresh",
+            ));
+        }
+        match measurement.value {
+            Some(available) if available < required => Err(ApiError::new(
+                "disk_full",
+                "insufficient observed disk headroom for a durable station write",
+            )),
+            Some(_) => Ok(()),
+            None => Err(ApiError::new(
+                "disk_space_unavailable",
+                "disk-space observation is unavailable; inspect host.health before writing",
+            )),
         }
     }
 
@@ -849,6 +1075,9 @@ impl Worker {
                     ));
                 }
                 let body = MessageBody {
+                    kind: MessageKind::SdsTl,
+                    sds_reference: None,
+                    report_status: None,
                     peer: None,
                     destination: Some(args.destination),
                     group: args.group,
@@ -915,7 +1144,16 @@ impl Worker {
                     state: OperatorState,
                 }
                 let args: Args = decode(args)?;
-                let revision = self.store()?.heads().map_err(storage_error)?.boot_selected;
+                let engine = self.service.supervisor.snapshot();
+                let revision = match engine
+                    .applying
+                    .as_ref()
+                    .or(engine.active.as_ref())
+                    .and_then(|state| state.get("revision"))
+                {
+                    Some(revision) => decode::<RevisionToken>(revision.clone())?,
+                    None => self.store()?.heads().map_err(storage_error)?.boot_selected,
+                };
                 let document = self.store()?.read_revision(&revision).map_err(storage_error)?;
                 let intent = runtime_intent(&document, &args.state)?;
                 let record = self
@@ -924,19 +1162,24 @@ impl Worker {
                     .map_err(storage_error)?;
                 self.current_intent = Some(args.state);
                 self.history_changed();
-                if self.service.supervisor.snapshot().state == "ready" {
-                    if let Err(reason) = self.service.supervisor.set_intent(intent) {
+                let engine = self.service.supervisor.snapshot();
+                match self.service.supervisor.set_intent(intent) {
+                    Err(reason) if engine.state == "ready" => {
                         let mut error = ApiError::new("busy", format!("operator intent saved, but radio admission failed: {reason}"));
                         error.details = Some(json!({"operator":record,"intent_saved":true}));
-                        return Err(error);
+                        Err(error)
                     }
-                    let mut value = json!(record);
-                    value["radio_admission"] = json!({"state":"accepted","network_affiliation_confirmed":false});
-                    encode(value)
-                } else {
-                    let mut value = json!(record);
-                    value["radio_admission"] = json!({"state":"engine_off","applies_on_next_start":true});
-                    encode(value)
+                    Err(reason) => {
+                        let mut value = json!(record);
+                        value["radio_admission"] =
+                            json!({"state":"pending_next_start","reason":reason,"network_affiliation_confirmed":false});
+                        encode(value)
+                    }
+                    Ok(()) => {
+                        let mut value = json!(record);
+                        value["radio_admission"] = json!({"state":"accepted","network_affiliation_confirmed":false});
+                        encode(value)
+                    }
                 }
             }
             "maintenance.retain" => {

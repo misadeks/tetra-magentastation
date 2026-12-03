@@ -54,18 +54,32 @@ fn bitbuffer(bits: &PackedBits) -> BitBuffer {
     buffer.seek(0);
     buffer
 }
+#[derive(Clone, Copy)]
+struct CreationIdentity {
+    id: u16,
+    called: u32,
+    calling: Option<u32>,
+    outgoing: bool,
+}
+
 impl CcMsSubentity {
     pub(super) fn dispatch(&mut self, queue: &mut MessageQueue, event: CmceEvent<'_>) -> bool {
         let called_party = if let CmceEvent::Downlink { sdu, route } = &event {
             tetra_ms_core::cmce::downlink::decode(*sdu).ok().and_then(|fields| {
                 if matches!(fields.kind, 1 | 2) && !self.core.calls.contains_key(&fields.id) {
-                    self.core
-                        .pending_originations
-                        .iter()
-                        .last()
-                        .map(|pending| (fields.id, pending.called_party.ssi, self.core.own_issi))
+                    self.core.pending_originations.iter().last().map(|pending| CreationIdentity {
+                        id: fields.id,
+                        called: pending.called_party.ssi,
+                        calling: self.core.own_issi,
+                        outgoing: true,
+                    })
                 } else if fields.kind == 7 {
-                    Some((fields.id, route.main_address.ssi, fields.speaker))
+                    Some(CreationIdentity {
+                        id: fields.id,
+                        called: route.main_address.ssi,
+                        calling: fields.speaker,
+                        outgoing: false,
+                    })
                 } else {
                     None
                 }
@@ -80,16 +94,14 @@ impl CcMsSubentity {
                 false
             }
         };
-        self.drain_actions(queue);
-        if accepted
-            && let Some((id, ssi, caller)) = called_party
-            && self.core.calls.contains_key(&id)
-        {
-            self.called_parties.insert(id, (ssi, caller));
-        }
+        self.drain_actions_with_identity(queue, if accepted { called_party } else { None });
         accepted
     }
     pub(super) fn drain_actions(&mut self, queue: &mut MessageQueue) {
+        self.drain_actions_with_identity(queue, None);
+    }
+
+    fn drain_actions_with_identity(&mut self, queue: &mut MessageQueue, creation: Option<CreationIdentity>) {
         while let Some(action) = self.core.pop_action() {
             match action {
                 CmceAction::UplinkSuppressed { route } => {
@@ -161,6 +173,43 @@ impl CcMsSubentity {
                 CmceAction::Speech(_) => {}
                 CmceAction::Call { change, id, new_id } => {
                     use tetra_ms_core::cmce::CallChange;
+                    match change {
+                        CallChange::Created => {
+                            self.audio.remove(&id);
+                            self.tx_intent.remove(&id);
+                            self.called_parties.remove(&id);
+                            self.outgoing_calls.remove(&id);
+                            if let Some(identity) = creation.filter(|identity| identity.id == id) {
+                                self.called_parties.insert(id, (identity.called, identity.calling));
+                                if identity.outgoing {
+                                    self.outgoing_calls.insert(id);
+                                }
+                            }
+                        }
+                        CallChange::Rekeyed => {
+                            let audio = self.audio.remove(&id);
+                            self.audio.remove(&new_id);
+                            if let Some(audio) = audio {
+                                self.audio.insert(new_id, audio);
+                            }
+                            let tx = self.tx_intent.remove(&id);
+                            self.tx_intent.remove(&new_id);
+                            if tx {
+                                self.tx_intent.insert(new_id);
+                            }
+                            let parties = self.called_parties.remove(&id);
+                            self.called_parties.remove(&new_id);
+                            if let Some(parties) = parties {
+                                self.called_parties.insert(new_id, parties);
+                            }
+                            let outgoing = self.outgoing_calls.remove(&id);
+                            self.outgoing_calls.remove(&new_id);
+                            if outgoing {
+                                self.outgoing_calls.insert(new_id);
+                            }
+                        }
+                        CallChange::Removed => {}
+                    }
                     if let Some(sink) = &self.telemetry {
                         use crate::net_telemetry::channel::{CallChange as RecordChange, RecordingEvent};
                         let record_change = match change {
@@ -177,28 +226,17 @@ impl CcMsSubentity {
                             change: record_change,
                             call_identifier: id,
                             new_call_identifier: new_id,
+                            outgoing: self
+                                .outgoing_calls
+                                .contains(&if matches!(change, CallChange::Rekeyed) { new_id } else { id }),
                             snapshot,
                         });
                     }
-                    match change {
-                        CallChange::Created | CallChange::Removed => {
-                            self.audio.remove(&id);
-                            self.tx_intent.remove(&id);
-                            self.called_parties.remove(&id);
-                        }
-                        CallChange::Rekeyed => {
-                            let audio = self.audio.remove(&id);
-                            self.audio.remove(&new_id);
-                            if let Some(audio) = audio {
-                                self.audio.insert(new_id, audio);
-                            }
-                            if self.tx_intent.remove(&id) {
-                                self.tx_intent.insert(new_id);
-                            }
-                            if let Some(ssi) = self.called_parties.remove(&id) {
-                                self.called_parties.insert(new_id, ssi);
-                            }
-                        }
+                    if matches!(change, CallChange::Removed) {
+                        self.audio.remove(&id);
+                        self.tx_intent.remove(&id);
+                        self.called_parties.remove(&id);
+                        self.outgoing_calls.remove(&id);
                     }
                 }
             }

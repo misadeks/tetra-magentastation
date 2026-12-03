@@ -24,6 +24,24 @@ pub struct Target {
     pub intent: Option<tetra_entities::net_control::channel::HostOperatorIntent>,
 }
 
+#[derive(Clone, Debug)]
+pub struct Activation {
+    pub operation_id: String,
+    pub identity: ipc::EngineIdentity,
+}
+
+impl Target {
+    fn activation(&self) -> Activation {
+        Activation {
+            operation_id: self.operation_id.clone(),
+            identity: ipc::EngineIdentity {
+                revision: self.revision.clone(),
+                engine_fingerprint: self.fingerprint.clone(),
+            },
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EngineState {
     pub state: String,
@@ -43,13 +61,24 @@ pub struct EngineState {
 }
 
 pub enum Notice {
-    Ready { target: Target, generation: u64 },
-    Event { generation: u64, event: FromEngine },
-    Interrupted { generation: u64, reason: String },
+    Ready {
+        target: Target,
+        generation: u64,
+    },
+    Event {
+        generation: u64,
+        event: FromEngine,
+    },
+    Interrupted {
+        generation: u64,
+        reason: String,
+        terminal: bool,
+        activation: Option<Activation>,
+    },
 }
 
 enum Action {
-    Start(Target),
+    Start(Target, Sender<Result<(), String>>),
     Metadata(Target, Sender<Result<(), String>>),
     Quiesce {
         allow_disruption: bool,
@@ -59,7 +88,7 @@ enum Action {
         intent: tetra_entities::net_control::channel::HostOperatorIntent,
         response: Sender<Result<(), String>>,
     },
-    Stop,
+    Stop(Sender<Result<(), String>>),
 }
 
 #[derive(Clone)]
@@ -135,7 +164,12 @@ fn accept(listener: &TcpListener, child: &mut Child, fence: &Fence, token: &str,
     }
 }
 
-fn spawn(target: Target, fence: Fence, voice_out: Sender<DownlinkSpeech>) -> Result<Process, String> {
+fn spawn(
+    target: Target,
+    fence: Fence,
+    voice_out: Sender<DownlinkSpeech>,
+    logging: &tetra_station::bootstrap::LoggingConfig,
+) -> Result<Process, String> {
     let control = TcpListener::bind(("127.0.0.1", 0)).map_err(|e| e.to_string())?;
     let speech = TcpListener::bind(("127.0.0.1", 0)).map_err(|e| e.to_string())?;
     let token = uuid::Uuid::new_v4().to_string();
@@ -168,6 +202,11 @@ fn spawn(target: Target, fence: Fence, voice_out: Sender<DownlinkSpeech>) -> Res
             &ToEngine::Initialize {
                 engine_toml: target.engine_toml.clone(),
                 intent: target.intent.clone(),
+                identity: ipc::EngineIdentity {
+                    revision: target.revision.clone(),
+                    engine_fingerprint: target.fingerprint.clone(),
+                },
+                logging: logging.clone(),
             },
         )
         .map_err(|e| e.to_string())?;
@@ -249,6 +288,7 @@ impl Supervisor {
         max_restarts: u32,
         restart_delay_ms: u64,
         init_timeout_ms: u64,
+        logging: tetra_station::bootstrap::LoggingConfig,
     ) -> (Self, Receiver<Notice>, Receiver<DownlinkSpeech>, thread::JoinHandle<()>) {
         let (actions, action_rx) = bounded(8);
         let (control, controls) = bounded::<(u64, ToEngine)>(64);
@@ -292,8 +332,9 @@ impl Supervisor {
                 }
                 for action in action_rx.try_iter() {
                     match action {
-                        Action::Start(target) if live => {
+                        Action::Start(target, response) if live => {
                             faults = 0;
+                            restart_at = None;
                             desired = Some(target.clone());
                             replacement = Some(target.clone());
                             state.lock().unwrap().applying = Some(json!({
@@ -305,22 +346,38 @@ impl Supervisor {
                                 process.stopping_at = Some(Instant::now());
                                 state.lock().unwrap().state = "stopping".into();
                             }
+                            let _ = response.send(Ok(()));
                         }
-                        Action::Stop => {
+                        Action::Stop(response) => {
                             desired = None;
                             replacement = None;
+                            state.lock().unwrap().applying = None;
                             if let Some(process) = &mut process {
                                 let _ = process.writer.try_send(ToEngine::Controller { lease: 0 });
                                 let _ = process.writer.try_send(ToEngine::Stop);
                                 process.stopping_at = Some(Instant::now());
                                 state.lock().unwrap().state = "stopping".into();
+                            } else {
+                                let mut snapshot = state.lock().unwrap();
+                                snapshot.state = "stopped".into();
+                                snapshot.active = None;
                             }
+                            let _ = response.send(Ok(()));
                         }
                         Action::Intent { intent, response } => {
                             if let Some(target) = desired.as_mut() {
                                 target.intent = Some(intent.clone());
                             }
+                            if let Some(target) = replacement.as_mut() {
+                                target.intent = Some(intent.clone());
+                            }
                             if let Some(process) = &mut process {
+                                if process.stopping_at.is_some() {
+                                    let _ = response.send(Err(
+                                        "engine replacement pending; saved intent will be installed on next engine".into()
+                                    ));
+                                    continue;
+                                }
                                 let id = uuid::Uuid::new_v4().to_string();
                                 if process.intents.len() < 8 && process.writer.try_send(ToEngine::Intent { id: id.clone(), intent }).is_ok()
                                 {
@@ -426,7 +483,6 @@ impl Supervisor {
                 }
                 let mut expected = false;
                 if let Some(process) = &mut process {
-                    expected = process.stopping_at.is_some();
                     for _ in 0..512 {
                         let Ok(event) = process.events.try_recv() else { break };
                         let event = match event {
@@ -437,7 +493,11 @@ impl Supervisor {
                             }
                         };
                         match &event {
-                            FromEngine::Ready { backend } if process.stopping_at.is_none() => {
+                            FromEngine::Ready { backend, identity }
+                                if process.stopping_at.is_none()
+                                    && identity.revision == process.target.revision
+                                    && identity.engine_fingerprint == process.target.fingerprint =>
+                            {
                                 let mut snapshot = state.lock().unwrap();
                                 snapshot.state = "ready".into();
                                 snapshot.backend = Some(backend.clone());
@@ -501,6 +561,9 @@ impl Supervisor {
                             FromEngine::OperatorSnapshot { state: operator_state } => {
                                 state.lock().unwrap().operator_state = Some(operator_state.clone());
                             }
+                            FromEngine::Ready { .. } if process.stopping_at.is_none() => {
+                                ended = Some("engine initialization identity/fingerprint did not match the pinned target".into());
+                            }
                             FromEngine::Fault { reason } => {
                                 ended = Some(reason.clone());
                             }
@@ -529,9 +592,12 @@ impl Supervisor {
                             ended = Some(error.to_string());
                         }
                     }
+                    expected = process.stopping_at.is_some();
                 }
                 if let Some(reason) = ended {
                     let old_generation = generation;
+                    let activation = process.as_ref().map(|process| process.target.activation());
+                    let terminal = !expected && live && faults.saturating_add(1) > max_restarts;
                     process = None;
                     lease = 0;
                     let mut snapshot = state.lock().unwrap();
@@ -546,12 +612,18 @@ impl Supervisor {
                     let _ = notices.try_send(Notice::Interrupted {
                         generation: old_generation,
                         reason: reason.clone(),
+                        terminal,
+                        activation,
                     });
                     if !expected && live {
                         faults = faults.saturating_add(1);
                         snapshot.restarts = snapshot.restarts.saturating_add(1);
                         if faults <= max_restarts {
                             replacement = desired.clone();
+                            if let Some(target) = &desired {
+                                snapshot.applying =
+                                    Some(json!({"revision":target.revision,"operation_id":target.operation_id,"state":"restarting"}));
+                            }
                             restart_at = Some(Instant::now() + Duration::from_millis(restart_delay_ms.saturating_mul(u64::from(faults))));
                         } else {
                             replacement = None;
@@ -573,6 +645,7 @@ impl Supervisor {
                     snapshot.generation = generation;
                     snapshot.active = None;
                     drop(snapshot);
+                    let activation = target.activation();
                     match spawn(
                         target,
                         Fence {
@@ -580,6 +653,7 @@ impl Supervisor {
                             engine_generation: generation,
                         },
                         voice_out.clone(),
+                        &logging,
                     ) {
                         Ok(child) => {
                             state.lock().unwrap().process_id = Some(child.child.id());
@@ -591,7 +665,12 @@ impl Supervisor {
                             snapshot.state = "fault".into();
                             snapshot.reason = Some(reason.clone());
                             snapshot.applying = None;
-                            let _ = notices.try_send(Notice::Interrupted { generation, reason });
+                            let _ = notices.try_send(Notice::Interrupted {
+                                generation,
+                                reason,
+                                terminal: true,
+                                activation: Some(activation),
+                            });
                             // Bootstrap failures require explicit retry; never spin on a bad device/config.
                         }
                     }
@@ -607,15 +686,23 @@ impl Supervisor {
     }
 
     pub fn start(&self, target: Target) -> Result<(), String> {
+        let (response, receiver) = bounded(1);
         self.actions
-            .try_send(Action::Start(target))
-            .map_err(|_| "supervisor queue full or stopped".into())
+            .try_send(Action::Start(target, response))
+            .map_err(|_| "supervisor queue full or stopped")?;
+        receiver
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|_| "supervisor activation admission deadline expired")?
     }
 
     pub fn stop(&self) -> Result<(), String> {
+        let (response, receiver) = bounded(1);
         self.actions
-            .try_send(Action::Stop)
-            .map_err(|_| "supervisor queue full or stopped".into())
+            .try_send(Action::Stop(response))
+            .map_err(|_| "supervisor queue full or stopped")?;
+        receiver
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|_| "supervisor stop admission deadline expired")?
     }
 
     pub fn publish_metadata(&self, target: Target) -> Result<(), String> {
@@ -651,11 +738,14 @@ impl Supervisor {
     }
 
     pub fn controller(&self, lease: u64) -> Result<(), String> {
-        self.send(ToEngine::Controller { lease })
+        self.controller_for(self.snapshot().generation, lease)
     }
 
-    pub fn send(&self, command: ToEngine) -> Result<(), String> {
-        let generation = self.snapshot().generation;
+    pub fn controller_for(&self, generation: u64, lease: u64) -> Result<(), String> {
+        self.send_for(generation, ToEngine::Controller { lease })
+    }
+
+    pub fn send_for(&self, generation: u64, command: ToEngine) -> Result<(), String> {
         self.control.try_send((generation, command)).map_err(|_| {
             // Failure to deliver release/PTT invalidates the process, never leaves an old grant live.
             self.emergency.store(true, Ordering::Release);
@@ -663,8 +753,7 @@ impl Supervisor {
         })
     }
 
-    pub fn speech(&self, lease: u64, payload: ControlCommand) -> Result<(), TrySendError<Speech>> {
-        let generation = self.snapshot().generation;
+    pub fn speech(&self, generation: u64, lease: u64, payload: ControlCommand) -> Result<(), TrySendError<Speech>> {
         self.speech
             .try_send((
                 generation,
