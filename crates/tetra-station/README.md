@@ -182,3 +182,28 @@ calls close as unknown/interrupted, never fabricated clean release.
 The host owns bounded nonblocking semantic capture, fair writer scheduling,
 finite queue/batching budgets, real completion evidence, generation fencing and
 permission checks. No persisted state restores PTT, grants or active calls.
+
+## Embedded deployment checks
+
+The locked `rusqlite` dependency uses bundled SQLite: build it with the image's
+target C toolchain, not runtime package installation. ARMv7 hard-float Lyra and
+ARM64 Raspberry Pi images still require their own cross-build and media checks.
+The planned read-only-root layout should configure writable persistent local
+storage (for example `/data/magentastation/`) through host TOML. Image recipes
+must create/protect that directory; the library neither mounts storage nor falls
+back to `/tmp`. SQLite journal/WAL/SHM names are siblings of the configured DB.
+
+Unit tests exercise real store calls in subprocesses exiting without destructors
+immediately before and after Save/migration COMMIT. Save recovers exactly the old
+or committed document/receipt while leaving boot selection alone. Migration
+recovers the old schema or complete new schema and retains its pre-migration
+SQLite backup. Software rollback must pair an old binary with a compatible
+backup; current software refuses older/newer unsupported schemas, not downgrade
+them in place. Shared records and external binding survive these checks.
+
+Focused tests also force SQLite page-quota exhaustion (`SQLITE_FULL`), read-only
+database errors, a deferred-constraint COMMIT failure, same-base editor conflicts and bounded competing
+writer waits. These are software transaction/lock tests, **not** physical power
+cuts, a full target filesystem, a Linux read-only mount, injected controller/VFS
+I/O faults, measured flash latency or A/B bootloader qualification. Storage
+hardware, filesystem barriers and image-level recovery remain target tests.

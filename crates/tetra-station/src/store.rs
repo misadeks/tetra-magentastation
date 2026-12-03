@@ -17,6 +17,10 @@ use crate::{
     model::*,
 };
 
+#[cfg(test)]
+#[path = "store_tests.rs"]
+mod tests;
+
 const SCHEMA_VERSION: i64 = 2;
 const MAX_REVISIONS: i64 = 32;
 
@@ -362,7 +366,11 @@ impl Store {
         if violations != 0 {
             return Err(invalid("v2 migration foreign-key validation failed"));
         }
+        #[cfg(test)]
+        tests::crash_at("migration-before-commit");
         tx.commit()?;
+        #[cfg(test)]
+        tests::crash_at("migration-after-commit");
         c.pragma_update(None, "foreign_keys", true)?;
         verify(&c, &binding)?;
         let mut warnings = vec![
@@ -661,7 +669,11 @@ impl Store {
             "INSERT INTO commits VALUES(?,?,?,?)",
             params![submission_key, payload_digest, expected.revision_id, id],
         )?;
+        #[cfg(test)]
+        tests::crash_at("save-before-commit");
         tx.commit()?;
+        #[cfg(test)]
+        tests::crash_at("save-after-commit");
         Ok(self.token(id))
     }
 
