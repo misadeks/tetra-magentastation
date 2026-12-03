@@ -67,5 +67,5 @@ INSERT INTO revisions_v1 SELECT id,ordinal,parent,1,document->>'$.codeplug.id',
 DROP TABLE revisions;
 ALTER TABLE revisions_v1 RENAME TO revisions;
 ALTER TABLE applies ADD COLUMN engine_fingerprint TEXT NOT NULL DEFAULT 'discard-old-checksum';
-DROP TABLE legacy_host_devices;
+DROP TABLE IF EXISTS legacy_host_devices;
 PRAGMA user_version=1;

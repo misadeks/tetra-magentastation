@@ -14,7 +14,3 @@ CREATE TABLE activation_operations (
 INSERT INTO activation_operations SELECT operation_id,revision_id,initialized FROM applies;
 DROP TABLE applies;
 ALTER TABLE activation_operations RENAME TO applies;
-CREATE TABLE IF NOT EXISTS legacy_host_devices (
-    revision_id TEXT PRIMARY KEY REFERENCES revisions(id) ON DELETE CASCADE,
-    programming TEXT NOT NULL CHECK(json_valid(programming))
-) STRICT;

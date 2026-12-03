@@ -116,9 +116,17 @@ Schema 2 uses document snapshots. Explicit offline `Store::migrate_v1` also
 accepts early relational schema-2 stores: it first creates a protected SQLite
 backup, validates/reconstructs their documents, then transactionally replaces
 only programming tables/caches. Revision IDs, parents, heads, receipts and
-shared records survive. Legacy hardware remains archival migration evidence,
-available in the receipt and `legacy_devices()`, never engine authority.
+shared records survive. Legacy hardware is extracted into the migration receipt
+and remains in the protected original backup, not in the runtime DB. A lost
+receipt requires explicit backup inspection; there is no duplicate archive API.
 The old relational reader exists only for this offline compatibility operation.
+Startup HOME/LAST is the sole cold-boot policy. Migration maps the old schema-1
+operator `resume_on_cold_boot=true` to LAST with the legacy programmed defaults
+as fallback, preserving its old host behavior; false retains programmed startup.
+For schema 2 an authored `startup.choice` is never overridden. The obsolete
+operator flag is removed, with its prior value retained in the backup and
+reported in migration warnings. Earlier snapshot stores containing that flag
+or the redundant hardware archive need the same explicit cleanup.
 
 The store has one exclusive writer, verified foreign keys, rollback journal
 `DELETE` and `synchronous=EXTRA`. `backup` uses SQLite's online backup API.

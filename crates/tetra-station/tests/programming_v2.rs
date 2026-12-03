@@ -425,7 +425,6 @@ fn per_network_settings_and_effective_activation_roundtrip_without_mutating_shar
     let reopened = Store::open(&db, &binding).unwrap();
     assert_eq!(reopened.read_revision(&head.saved).unwrap(), doc);
     assert_eq!(reopened.sync_status().unwrap().head, cursor);
-    assert!(reopened.legacy_devices().unwrap().is_empty());
 }
 
 #[test]

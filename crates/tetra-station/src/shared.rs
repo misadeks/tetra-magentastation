@@ -199,7 +199,6 @@ pub struct OperatorState {
     pub enabled_scanlists: Vec<String>,
     pub manual_talkgroups: Vec<String>,
     pub selection_mode: SelectionMode,
-    pub resume_on_cold_boot: bool,
 }
 
 impl Default for OperatorState {
@@ -211,7 +210,6 @@ impl Default for OperatorState {
             enabled_scanlists: Vec::new(),
             manual_talkgroups: Vec::new(),
             selection_mode: SelectionMode::Automatic,
-            resume_on_cold_boot: false,
         }
     }
 }

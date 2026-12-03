@@ -157,6 +157,11 @@ fn verify(connection: &Connection, binding: &StoreBinding) -> Result<()> {
             "legacy relational revisions require explicit offline migration before opening",
         ));
     }
+    if table_exists(connection, "legacy_host_devices")? || legacy_resume_flag(connection)?.is_some() {
+        return Err(invalid(
+            "legacy hardware archive/operator resume flag requires explicit offline migration",
+        ));
+    }
     Ok(())
 }
 
@@ -166,6 +171,24 @@ fn snapshot_schema(c: &Connection) -> Result<bool> {
         [],
         |r| r.get(0),
     )?)
+}
+
+fn table_exists(c: &Connection, name: &str) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)",
+        [name],
+        |r| r.get(0),
+    )?)
+}
+
+fn legacy_resume_flag(c: &Connection) -> Result<Option<bool>> {
+    Ok(c.query_row(
+        "SELECT json_extract(body,'$.resume_on_cold_boot') FROM operator_state WHERE singleton=1",
+        [],
+        |r| r.get::<_, Option<bool>>(0),
+    )
+    .optional()?
+    .flatten())
 }
 
 fn verify_version(connection: &Connection, binding: &StoreBinding, expected: i64) -> Result<()> {
@@ -212,8 +235,11 @@ impl Store {
             return Err(Error::Schema(version));
         }
         verify_version(&c, &binding, version)?;
-        if snapshot_schema(&c)? {
-            return Err(invalid("store already uses document snapshots"));
+        let snapshot = snapshot_schema(&c)?;
+        let legacy_resume = legacy_resume_flag(&c)?;
+        let archive = table_exists(&c, "legacy_host_devices")?;
+        if snapshot && !archive && legacy_resume.is_none() {
+            return Err(invalid("store already uses current document snapshots"));
         }
         configure(&c)?;
         let mut backup_name = database.as_os_str().to_os_string();
@@ -229,14 +255,22 @@ impl Store {
         drop(destination);
         OpenOptions::new().read(true).write(true).open(&backup)?.sync_all()?;
         sync_parent(&backup)?;
-        let ids = c
-            .prepare("SELECT id FROM revisions ORDER BY ordinal")?
-            .query_map([], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let ids = if snapshot {
+            Vec::new()
+        } else {
+            c.prepare("SELECT id FROM revisions ORDER BY ordinal")?
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
         let mut snapshots = Vec::new();
         let mut legacy_devices = Vec::new();
         for id in ids {
-            let document = read_legacy_revision(&c, &id)?;
+            let mut document = read_legacy_revision(&c, &id)?;
+            if version == 1 && legacy_resume == Some(true) {
+                document.codeplug.startup.choice = StartupChoice::LastValid {
+                    fallback: HomeSelection::default(),
+                };
+            }
             compile(&document, target)?;
             if version == 1 {
                 let (backend, programming): (String, Option<String>) =
@@ -263,54 +297,7 @@ impl Store {
             }
             snapshots.push((id, document));
         }
-        // SQLite's documented table rebuild requires FKs off outside the transaction; verify before re-enabling.
-        c.pragma_update(None, "foreign_keys", false)?;
-        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute_batch(include_str!("migration_v2.sql"))?;
-        for (id, document) in snapshots {
-            tx.execute(
-                "INSERT INTO revision_snapshots SELECT id,ordinal,parent,2,?,? FROM revisions WHERE id=?",
-                params![json(&document)?, json(target)?, id],
-            )?;
-        }
-        for legacy in &legacy_devices {
-            tx.execute(
-                "INSERT INTO legacy_host_devices VALUES(?,?)",
-                params![legacy.revision.revision_id, json(&legacy.device)?],
-            )?;
-        }
-        for table in [
-            "subscriber",
-            "revision_settings",
-            "device",
-            "networks",
-            "folders",
-            "talkgroups",
-            "frequency_lists",
-            "acquisition",
-            "scanlists",
-            "scan_members",
-            "startup_groups",
-            "startup_raw",
-            "startup_scanlists",
-            "startup_home",
-            "gateways",
-            "contacts",
-            "duplex",
-            "network_duplex",
-            "carrier_hints",
-        ] {
-            tx.execute_batch(&format!("DROP TABLE IF EXISTS {table};"))?;
-        }
-        tx.execute_batch("DROP TABLE revisions; ALTER TABLE revision_snapshots RENAME TO revisions; PRAGMA user_version=2;")?;
-        let violations: i64 = tx.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0))?;
-        if violations != 0 {
-            return Err(invalid("v2 migration foreign-key validation failed"));
-        }
-        tx.commit()?;
-        c.pragma_update(None, "foreign_keys", true)?;
-        verify(&c, &binding)?;
-        if version == 2 {
+        if archive {
             legacy_devices = c
                 .prepare("SELECT revision_id,programming FROM legacy_host_devices ORDER BY revision_id")?
                 .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
@@ -328,32 +315,77 @@ impl Store {
                 })
                 .collect::<Result<_>>()?;
         }
+        // SQLite's documented table rebuild requires FKs off outside the transaction; verify before re-enabling.
+        c.pragma_update(None, "foreign_keys", false)?;
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !snapshot {
+            tx.execute_batch(include_str!("migration_v2.sql"))?;
+            for (id, document) in snapshots {
+                tx.execute(
+                    "INSERT INTO revision_snapshots SELECT id,ordinal,parent,2,?,? FROM revisions WHERE id=?",
+                    params![json(&document)?, json(target)?, id],
+                )?;
+            }
+            for table in [
+                "subscriber",
+                "revision_settings",
+                "device",
+                "networks",
+                "folders",
+                "talkgroups",
+                "frequency_lists",
+                "acquisition",
+                "scanlists",
+                "scan_members",
+                "startup_groups",
+                "startup_raw",
+                "startup_scanlists",
+                "startup_home",
+                "gateways",
+                "contacts",
+                "duplex",
+                "network_duplex",
+                "carrier_hints",
+            ] {
+                tx.execute_batch(&format!("DROP TABLE IF EXISTS {table};"))?;
+            }
+            tx.execute_batch("DROP TABLE revisions; ALTER TABLE revision_snapshots RENAME TO revisions; PRAGMA user_version=2;")?;
+        }
+        tx.execute_batch("DROP TABLE IF EXISTS legacy_host_devices;")?;
+        if legacy_resume.is_some() {
+            tx.execute(
+                "UPDATE operator_state SET body=json_remove(body,'$.resume_on_cold_boot') WHERE singleton=1",
+                [],
+            )?;
+        }
+        let violations: i64 = tx.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0))?;
+        if violations != 0 {
+            return Err(invalid("v2 migration foreign-key validation failed"));
+        }
+        tx.commit()?;
+        c.pragma_update(None, "foreign_keys", true)?;
+        verify(&c, &binding)?;
+        let mut warnings = vec![
+            "legacy programming replaced by validated document snapshots; revision identities, heads and shared data preserved".into(),
+            "legacy hardware retained only in protected backup and migration receipt; explicitly configure host TOML".into(),
+        ];
+        if let Some(resume) = legacy_resume {
+            warnings.push(format!(
+                "removed legacy operator resume_on_cold_boot={resume}; {}",
+                if version == 1 && resume {
+                    "v1 cold-start behavior preserved as startup.choice=last_valid with legacy defaults as fallback"
+                } else if version == 1 {
+                    "v1 programmed cold-start defaults preserved"
+                } else {
+                    "authored v2 startup.choice preserved unchanged"
+                }
+            ));
+        }
         Ok(StoreMigration {
             backup,
             legacy_devices,
-            warnings: vec![
-                "legacy programming tables replaced by validated document snapshots; revision identities, heads and shared data preserved"
-                    .into(),
-                "v1 global duplex copied to each network; legacy hardware remains migration evidence only, never host authority".into(),
-            ],
+            warnings,
         })
-    }
-
-    pub fn legacy_devices(&self) -> Result<Vec<LegacyDeviceRevision>> {
-        let records = self
-            .connection
-            .prepare("SELECT revision_id,programming FROM legacy_host_devices ORDER BY revision_id")?
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        records
-            .into_iter()
-            .map(|(id, device)| {
-                Ok(LegacyDeviceRevision {
-                    revision: self.token(id),
-                    device: parse(device)?,
-                })
-            })
-            .collect()
     }
 
     /// Explicit provisioning only. On interruption the pending binding must be finalized explicitly.

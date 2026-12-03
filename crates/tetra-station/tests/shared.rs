@@ -343,7 +343,7 @@ fn operator_state_is_shared_cas_validated_and_not_startup_programming() {
     let heads = store.heads().unwrap();
     let doc = store.read_revision(&heads.saved).unwrap();
     let mut state = OperatorState {
-        resume_on_cold_boot: true,
+        selection_mode: SelectionMode::Manual,
         ..Default::default()
     };
     let updated = store.update_operator(0, &state, &doc).unwrap();
@@ -354,6 +354,7 @@ fn operator_state_is_shared_cas_validated_and_not_startup_programming() {
     assert_eq!(store.read_revision(&heads.saved).unwrap(), doc);
     assert_eq!(store.heads().unwrap().boot_selected, heads.boot_selected);
     assert!(serde_json::from_str::<OperatorState>(r#"{"ptt":true}"#).is_err());
+    assert!(serde_json::from_str::<OperatorState>(r#"{"resume_on_cold_boot":true}"#).is_err());
 }
 
 #[test]

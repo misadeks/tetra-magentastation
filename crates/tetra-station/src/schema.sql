@@ -19,10 +19,6 @@ CREATE TABLE station_head (
     boot_selected TEXT NOT NULL REFERENCES revisions(id),
     last_good TEXT REFERENCES revisions(id)
 ) STRICT;
-CREATE TABLE legacy_host_devices (
-    revision_id TEXT PRIMARY KEY REFERENCES revisions(id) ON DELETE CASCADE,
-    programming TEXT NOT NULL CHECK(json_valid(programming))
-) STRICT;
 CREATE TABLE commits (
     submission_key TEXT PRIMARY KEY, payload_digest TEXT NOT NULL,
     base_id TEXT NOT NULL, revision_id TEXT NOT NULL REFERENCES revisions(id) ON DELETE CASCADE
