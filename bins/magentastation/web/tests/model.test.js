@@ -1,6 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { Draft, clone, sameRevision, newRecord, referencesTo, parseField, ordered } from "../model.js";
+import {
+  Draft, clone, sameRevision, newRecord, referencesTo, parseField, ordered, sameDocument,
+  folderMembers, moveTalkgroups, reorderTalkgroups, removeFolderKeepingTalkgroups, recordFields,
+} from "../model.js";
 import { fixtureDocument, token } from "./station-fixture.js";
 
 test("a draft preserves pending saved programming and invalidates staged plans on edit", () => {
@@ -67,4 +70,53 @@ test("ordering ties use stable IDs instead of mutable display names", () => {
   const rows = [{ id: "b", name: "A", order: 10 }, { id: "a", name: "Z", order: 10 }];
   assert.deepEqual(ordered(rows).map((row) => row.id), ["a", "b"]);
   assert.deepEqual(rows.map((row) => row.id), ["b", "a"]);
+});
+
+test("folder-first moves keep canonical groups and all scanlist/startup references", () => {
+  const document = fixtureDocument();
+  document.codeplug.folders.push({ id: "other", name: "Other", order: 10 });
+  const original = document.codeplug.talkgroups[0];
+  const existing = { ...clone(original), id: "other-group", name: "Other", gssi: 102, folder: "other", order: 80 };
+  document.codeplug.talkgroups.push(existing);
+  document.codeplug.startup.attach_talkgroups = [original.id];
+  moveTalkgroups(document, [original.id, existing.id], "other");
+  assert.equal(document.codeplug.talkgroups.length, 2);
+  assert.equal(document.codeplug.talkgroups[0], original);
+  assert.deepEqual(folderMembers(document, "other").map((group) => group.id), ["other-group", "group"]);
+  assert.deepEqual(document.codeplug.scanlists[0].talkgroups, ["group"]);
+  assert.deepEqual(document.codeplug.startup.attach_talkgroups, ["group"]);
+  assert.equal(original.gssi, 101);
+  const before = clone(document);
+  assert.throws(() => moveTalkgroups(document, [original.id], "missing"), /no longer exists/);
+  assert.deepEqual(document, before);
+  assert.equal(recordFields("talkgroups", original).some((field) => field.path === "folder"), false);
+});
+
+test("bulk reorder is scoped to the open folder and preserves selection order", () => {
+  const document = fixtureDocument();
+  document.codeplug.talkgroups.push(
+    { ...clone(document.codeplug.talkgroups[0]), id: "two", gssi: 102, order: 10 },
+    { ...clone(document.codeplug.talkgroups[0]), id: "three", gssi: 103, order: 20 },
+    { ...clone(document.codeplug.talkgroups[0]), id: "unfiled", gssi: 104, folder: null, order: 123 },
+  );
+  reorderTalkgroups(document, "work", ["group", "two"], 1);
+  assert.deepEqual(folderMembers(document, "work").map((group) => group.id), ["three", "group", "two"]);
+  assert.equal(document.codeplug.talkgroups.find((group) => group.id === "unfiled").order, 123);
+  assert.throws(() => reorderTalkgroups(document, undefined, ["group"], -1), /Open a folder/);
+});
+
+test("removing a folder explicitly keeps all talkgroups in Unfiled without deleting references", () => {
+  const document = fixtureDocument();
+  const id = document.codeplug.talkgroups[0].id;
+  removeFolderKeepingTalkgroups(document, "work");
+  assert.equal(document.codeplug.folders.length, 0);
+  assert.equal(document.codeplug.talkgroups.length, 1);
+  assert.equal(document.codeplug.talkgroups[0].folder, null);
+  assert.equal(document.codeplug.talkgroups[0].id, id);
+  assert.deepEqual(document.codeplug.scanlists[0].talkgroups, [id]);
+});
+
+test("document equality ignores object key order, not ordered list changes", () => {
+  assert.equal(sameDocument({ a: 1, b: [2, 3] }, { b: [2, 3], a: 1 }), true);
+  assert.equal(sameDocument({ b: [2, 3] }, { b: [3, 2] }), false);
 });

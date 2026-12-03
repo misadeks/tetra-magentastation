@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { StationApi, StationError } from "../api.js";
+import { StationApi, StationError, writeConfiguration } from "../api.js";
+import { fixtureDocument, token } from "./station-fixture.js";
 
 class Socket extends EventTarget {
   static OPEN = 1;
@@ -77,4 +78,65 @@ test("message size and pending request timeouts are bounded", async () => {
   await assert.rejects(api.request("host.status"), (error) => error.code === "timeout");
   assert.equal(api.pending.size, 0);
   api.close();
+});
+
+test("one Write stages, commits with CAS, then applies the exact acknowledged revision", async () => {
+  const calls = [];
+  const document = fixtureDocument();
+  let saved = null;
+  const api = { request: async (op, args) => {
+    calls.push({ op, args });
+    if (op === "config.stage") return { stage_id: "s1", base_revision: token(1), validation: { valid: true }, restart_required: false };
+    if (op === "config.commit") return { revision: token(2), document };
+    if (op === "config.apply") { assert.ok(saved); return { state: "applying", revision: args.revision }; }
+    throw new Error("Unexpected test operation");
+  } };
+  const result = await writeConfiguration(api, { document, baseRevision: token(1), dirty: true, confirmRestart: async () => { throw new Error("Metadata-only writes must not open confirmation"); }, onSaved: (value) => { saved = value; } });
+  assert.deepEqual(calls.map((call) => call.op), ["config.stage", "config.commit", "config.apply"]);
+  assert.deepEqual(calls[1].args.expected_revision, token(1));
+  assert.deepEqual(calls[2].args, { revision: token(2), allow_disruption: false });
+  assert.equal(result.applied.state, "applying");
+});
+
+test("a refused Apply keeps the saved result and retry does not resave or retarget to another editor", async () => {
+  const calls = [];
+  let acknowledged;
+  let refuse = true;
+  const document = fixtureDocument();
+  const api = { request: async (op, args) => {
+    calls.push({ op, args });
+    if (op === "config.stage") return { stage_id: "s1", base_revision: token(1), validation: { valid: true }, restart_required: false };
+    if (op === "config.commit") return { revision: token(2), document };
+    if (op === "config.validate") return { valid: true, restart_required: false };
+    if (op === "config.apply") {
+      if (refuse) throw new StationError("busy", "An active call prevents Apply.");
+      return { revision: args.revision, state: "active" };
+    }
+    throw new Error("Must not read a newer saved head to retarget an acknowledged write");
+  } };
+  await assert.rejects(writeConfiguration(api, { document, baseRevision: token(1), dirty: true, onSaved: (value) => { acknowledged = value; } }),
+    (error) => error.code === "busy" && error.phase === "apply" && error.savedRevision.revision_id === token(2).revision_id);
+  assert.deepEqual(acknowledged.revision, token(2));
+  refuse = false;
+  const result = await writeConfiguration(api, { document: acknowledged.document, baseRevision: acknowledged.revision, dirty: false });
+  assert.deepEqual(result.applied.revision, token(2));
+  assert.equal(calls.filter((call) => call.op === "config.commit").length, 1);
+  assert.deepEqual(calls.slice(-2).map((call) => call.op), ["config.validate", "config.apply"]);
+});
+
+test("restart cancellation, invalid validation and stale CAS never proceed to Apply", async () => {
+  for (const mode of ["cancel", "invalid", "conflict", "timeout"]) {
+    const calls = [];
+    const api = { request: async (op) => {
+      calls.push(op);
+      if (op === "config.stage") return { stage_id: "s", base_revision: token(1), restart_required: mode === "cancel", validation: { valid: mode !== "invalid", errors: [] } };
+      if (op === "config.commit") throw new StationError(mode, "Test failure");
+      throw new Error("Must not Apply");
+    } };
+    const work = writeConfiguration(api, { document: fixtureDocument(), baseRevision: token(1), dirty: true, confirmRestart: async () => false });
+    if (mode === "cancel") assert.equal((await work).cancelled, true);
+    else await assert.rejects(work, (error) => mode === "invalid" ? error.code === "validation_failed" : error.code === mode && error.phase === "commit");
+    assert.equal(calls.includes("config.apply"), false);
+    assert.ok(calls.filter((op) => op === "config.commit").length <= 1);
+  }
 });

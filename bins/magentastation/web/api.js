@@ -1,3 +1,5 @@
+import { sameRevision } from "./model.js";
+
 export class StationError extends Error {
   constructor(code, message, details = null) {
     super(message);
@@ -6,7 +8,6 @@ export class StationError extends Error {
     this.details = details;
   }
 }
-
 export const errorMessages = {
   conflict: "The station changed since this draft was opened. Your draft is preserved. Compare it with the latest saved revision before saving again.",
   validation_failed: "The station rejected this draft. Correct the indicated fields, then validate again.",
@@ -30,6 +31,44 @@ export const errorMessages = {
 export function explainError(error) {
   const reason = errorMessages[error.code] || "The station operation failed. No automatic retry was made.";
   return error.message && error.message !== reason ? `${reason} ${error.message}` : reason;
+}
+
+export async function writeConfiguration(api, {
+  document, baseRevision, dirty, apply = true, confirmRestart, onStage = () => {},
+  onSaved = () => {}, onProgress = () => {},
+}) {
+  let phase = "stage";
+  let saved = null;
+  try {
+    onProgress("Validating changes…");
+    const stage = dirty ? await api.request("config.stage", { document, base_revision: baseRevision })
+      : { validation: await api.request("config.validate", { document }), base_revision: baseRevision };
+    if (!sameRevision(stage.base_revision, baseRevision) || dirty && typeof stage.stage_id !== "string") {
+      throw new StationError("protocol", "The station returned a plan for a different revision.");
+    }
+    if (!dirty) stage.restart_required = stage.validation.restart_required !== false;
+    onStage(stage);
+    if (!stage.validation?.valid) {
+      throw new StationError("validation_failed", "Correct the indicated fields.", { validation: stage.validation });
+    }
+    if (apply && stage.restart_required && !await confirmRestart(stage)) return { cancelled: true };
+    if (dirty) {
+      phase = "commit";
+      onProgress("Saving revision…");
+      saved = await api.request("config.commit", { stage_id: stage.stage_id, expected_revision: baseRevision });
+      onSaved(saved);
+    } else saved = { revision: baseRevision, document };
+    if (!apply) return { saved, applied: null, stage };
+    phase = "apply";
+    onProgress("Saved. Applying the selected revision…");
+    const applied = await api.request("config.apply", { revision: saved.revision, allow_disruption: false });
+    return { saved, applied, stage };
+  } catch (error) {
+    const failure = error instanceof Error ? error : new StationError("internal", "The write operation failed.");
+    failure.phase = phase;
+    if (phase === "apply") failure.savedRevision = saved.revision;
+    throw failure;
+  }
 }
 
 export class StationApi extends EventTarget {

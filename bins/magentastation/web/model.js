@@ -1,4 +1,7 @@
 export const clone = (value) => structuredClone(value);
+const canonical = (value) => JSON.stringify(value, (_key, item) => item && typeof item === "object" && !Array.isArray(item)
+  ? Object.fromEntries(Object.keys(item).sort().map((key) => [key, item[key]])) : item);
+export const sameDocument = (a, b) => canonical(a) === canonical(b);
 export const sameRevision = (a, b) => !!a && !!b &&
   a.store_id === b.store_id && a.recovery_epoch === b.recovery_epoch && a.revision_id === b.revision_id;
 export const revisionLabel = (revision) => revision ? String(revision.revision_id) : "Unavailable";
@@ -25,7 +28,7 @@ export class Draft {
     this.conflict = false;
     this.generation = (this.generation || 0) + 1;
   }
-  get dirty() { return !!this.document && JSON.stringify(this.document) !== JSON.stringify(this.original); }
+  get dirty() { return !!this.document && !sameDocument(this.document, this.original); }
   changed() {
     this.stage = null;
     this.validation = null;
@@ -71,7 +74,6 @@ export function recordFields(domain, row) {
     case "folders": return nameOrder;
     case "talkgroups": return [
       ...nameOrder, number("gssi", "GSSI", 1, 16777215),
-      ref("folder", "Folder", "folders", { nullable: true }),
       number("class_of_usage_hint", "Class-of-usage hint", 0, 7, { nullable: true, help: "Stored only; not an enforced startup affiliation class." }),
     ];
     case "scanlists": return [...nameOrder, refs("talkgroups", "Member talkgroups", "talkgroups")];
@@ -176,6 +178,47 @@ export function newRecord(domain, document, variant = null) {
 }
 
 export const ordered = (rows) => [...rows].sort((a, b) => a.order - b.order || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+
+export function folderMembers(document, folderId = undefined) {
+  return ordered(document.codeplug.talkgroups.filter((group) => folderId === undefined || group.folder === folderId));
+}
+
+export function moveTalkgroups(document, ids, folderId) {
+  if (folderId !== null && !document.codeplug.folders.some((folder) => folder.id === folderId)) {
+    throw new Error("The destination folder no longer exists.");
+  }
+  const selected = new Set(ids);
+  if (selected.size !== ids.length || ids.some((id) => !document.codeplug.talkgroups.some((group) => group.id === id))) {
+    throw new Error("The talkgroup selection changed. Select the groups again.");
+  }
+  const moving = folderMembers(document).filter((group) => selected.has(group.id) && group.folder !== folderId);
+  const existing = folderMembers(document, folderId);
+  for (const group of moving) group.folder = folderId;
+  [...existing, ...moving].forEach((group, index) => { group.order = index * 10; });
+}
+
+export function reorderTalkgroups(document, folderId, ids, direction) {
+  if (folderId === undefined) throw new Error("Open a folder or Unfiled before reordering.");
+  if (![1, -1].includes(direction)) throw new Error("Invalid reorder direction.");
+  const rows = folderMembers(document, folderId);
+  const selected = new Set(ids);
+  if (ids.some((id) => !rows.some((group) => group.id === id))) throw new Error("Reorder only groups in the current folder.");
+  const indices = rows.map((group, index) => selected.has(group.id) ? index : -1).filter((index) => index >= 0);
+  if (direction > 0) indices.reverse();
+  for (const index of indices) {
+    const next = index + direction;
+    if (next < 0 || next >= rows.length || selected.has(rows[next].id)) continue;
+    [rows[index], rows[next]] = [rows[next], rows[index]];
+  }
+  rows.forEach((group, index) => { group.order = index * 10; });
+}
+
+export function removeFolderKeepingTalkgroups(document, folderId) {
+  const index = document.codeplug.folders.findIndex((folder) => folder.id === folderId);
+  if (index < 0) throw new Error("The folder no longer exists.");
+  moveTalkgroups(document, folderMembers(document, folderId).map((group) => group.id), null);
+  document.codeplug.folders.splice(index, 1);
+}
 
 export function referencesTo(document, domain, id) {
   const cp = document.codeplug;

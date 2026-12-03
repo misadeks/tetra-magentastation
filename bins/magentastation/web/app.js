@@ -1,14 +1,15 @@
-import { StationApi, StationError, explainError } from "./api.js";
+import { StationApi, StationError, explainError, writeConfiguration } from "./api.js";
 import {
   Draft, clone, domains, getPath, setPath, recordFields, singletonFields,
   newRecord, ordered, referencesTo, parseField, sameRevision, revisionLabel, revisionDetail,
+  sameDocument, folderMembers, moveTalkgroups, reorderTalkgroups, removeFolderKeepingTalkgroups,
 } from "./model.js";
 
 const $ = (selector) => document.querySelector(selector);
 const api = new StationApi();
 const draft = new Draft();
 const state = {
-  area: "programming", domain: "networks", connected: false, locked: true,
+  area: "programming", domain: "talkgroups", connected: false, locked: true,
   status: null, health: null, saved: null, loading: false, busy: false,
   fieldErrors: new Map(), rawValues: new Map(), serverErrors: [],
   historyKind: "messages", history: null, historyCursor: null,
@@ -16,6 +17,10 @@ const state = {
   operator: null,
   statusObservedAt: null, healthObservedAt: null,
   selections: new Map(), filters: new Map(),
+  applyWatch: null,
+  folderId: undefined, folderSearch: "", groupSearch: "", groupSelection: new Set(), groupLimit: 100,
+  editingGroup: null, undo: [], writeUncertain: false, refreshQueued: false, lastPlan: null,
+  acknowledgedWrite: null, folderInitialized: false,
 };
 let fieldId = 0;
 let refreshTimer = null;
@@ -60,7 +65,11 @@ function showError(error) {
     state.serverErrors = error.details.validation.errors || [];
     render();
   }
-  setNotice(explainError(error), "error");
+  if (["timeout", "disconnected"].includes(error.code) && ["commit", "apply"].includes(error.phase)) state.writeUncertain = true;
+  const prefix = error.savedRevision ? ["timeout", "disconnected"].includes(error.code)
+    ? "Saved. Activation outcome is uncertain; refresh station state before retrying. "
+    : "Saved, not active. " : "";
+  setNotice(prefix + explainError(error), "error");
   announce("Operation failed. Your local draft has not been discarded.");
 }
 function heading(title, description, actions = []) {
@@ -105,6 +114,10 @@ function revisionNode(revision) {
 function activeState() {
   return state.connected && state.status?.engine?.state === "ready" ? state.status.engine.active : null;
 }
+function activationNotice(target) {
+  return sameRevision(state.saved?.revision, target) ? "Saved and active. Network registration is a separate state."
+    : "Your acknowledged saved revision is active. Another saved revision exists; read it explicitly before editing.";
+}
 function measurement(value, unit, format = (n) => n) {
   const age = value?.age_ms === null || value?.age_ms === undefined ? null
     : value.age_ms + (state.healthObservedAt ? Date.now() - state.healthObservedAt : 0);
@@ -120,6 +133,7 @@ function readableBytes(value) {
 }
 function confirmAction(title, body, accept = "Confirm", danger = false) {
   const dialog = $("#confirmation");
+  dialog.returnValue = "cancel";
   $("#confirmation-title").textContent = title;
   $("#confirmation-body").textContent = body;
   $("#confirmation-accept").textContent = accept;
@@ -136,14 +150,18 @@ async function operation(work, { draftWrite = false } = {}) {
   updateActions();
   try { await work(); }
   catch (error) {
-    if (error.code === "conflict" && draftWrite) {
+    if (error.savedRevision) showError(error);
+    else if (error.code === "conflict" && draftWrite && error.phase !== "apply") {
       draft.conflict = true; draft.stage = null; setNotice(); render();
       announce("Configuration conflict. Your draft is preserved and cannot overwrite the saved revision.");
     } else if (error.code === "conflict") {
       setNotice("The shared station record changed. Refresh its current version before trying again; no overwrite was made.", "error");
     } else showError(error);
   }
-  finally { state.busy = false; updateActions(); }
+  finally {
+    state.busy = false; updateActions();
+    if (state.refreshQueued) { state.refreshQueued = false; scheduleRefresh(); }
+  }
 }
 function updateActions() {
   for (const control of document.querySelectorAll("#content input, #content select, #content textarea")) {
@@ -167,7 +185,29 @@ function updateActions() {
   for (const control of document.querySelectorAll("[data-stage]")) {
     control.disabled = !state.connected || state.busy || !draft.dirty || draft.conflict || state.fieldErrors.size > 0;
   }
-  for (const control of document.querySelectorAll("[data-apply]")) control.disabled = !state.connected || state.busy || !state.saved;
+  for (const control of document.querySelectorAll("[data-apply]")) {
+    const activeMatches = sameRevision(state.saved?.revision, activeState()?.revision);
+    const bootMatches = sameRevision(state.saved?.revision, state.saved?.boot_selected);
+    control.disabled = !state.connected || state.busy || !state.saved || activeMatches && bootMatches;
+    control.textContent = `${activeMatches && !bootMatches ? "Select saved for boot" : "Apply saved"}${state.saved ? ` · ${revisionLabel(state.saved.revision).slice(0, 12)}` : ""}`;
+    control.title = state.saved ? `Explicit target: ${revisionLabel(state.saved.revision)}. Unsaved draft edits are not included.` : "No saved target is available";
+    control.className = activeMatches ? "" : "primary";
+  }
+  for (const control of document.querySelectorAll("[data-write]")) {
+    const target = state.acknowledgedWrite?.revision || draft.base;
+    const activeMatches = sameRevision(target, activeState()?.revision);
+    const bootMatches = sameRevision(target, state.saved?.boot_selected);
+    const applying = state.status?.engine?.applying || state.saved?.applying;
+    control.disabled = !state.connected || state.busy || !draft.document || draft.conflict || state.writeUncertain ||
+      state.fieldErrors.size > 0 || !draft.dirty && (activeMatches && bootMatches || sameRevision(applying?.revision, target));
+    control.textContent = state.busy ? "Working…" : !draft.dirty && sameRevision(applying?.revision, target) ? "Applying…" : "Write to station";
+  }
+  for (const control of document.querySelectorAll("[data-undo]")) control.disabled = state.busy || !state.undo.length;
+  for (const control of document.querySelectorAll("[data-save-only]")) control.disabled = !state.connected || state.busy || !draft.dirty || draft.conflict || state.fieldErrors.size > 0;
+  for (const control of document.querySelectorAll("[data-draft-state]")) {
+    control.textContent = draft.conflict ? "Conflict · draft preserved" : state.fieldErrors.size ? `${state.fieldErrors.size} invalid fields`
+      : draft.dirty ? "Unsaved changes" : "No local changes";
+  }
   const status = $("#draft-status");
   if (status) {
     status.textContent = draft.conflict ? "Conflict · draft preserved" : state.fieldErrors.size ? "Invalid fields · draft not saved"
@@ -182,15 +222,45 @@ function changed() {
   state.serverErrors = [];
   updateActions();
 }
+function remember() {
+  const snapshot = { document: clone(draft.document), raw: new Map(state.rawValues), errors: new Map(state.fieldErrors) };
+  const previous = state.undo.at(-1);
+  if (previous && sameDocument(previous.document, snapshot.document) && JSON.stringify([...previous.raw]) === JSON.stringify([...snapshot.raw])) return;
+  state.undo.push(snapshot);
+  if (state.undo.length > 8) state.undo.shift();
+  updateActions();
+}
+function undoEdit() {
+  const snapshot = state.undo.pop();
+  if (!snapshot) return;
+  draft.document = snapshot.document; state.rawValues = snapshot.raw; state.fieldErrors = snapshot.errors;
+  if (typeof state.folderId === "string" && !draft.document.codeplug.folders.some((folder) => folder.id === state.folderId)) state.folderId = undefined;
+  state.groupSelection.clear(); changed(); render();
+}
 async function readSaved({ replace = false } = {}) {
   const result = await api.request("config.read");
   state.saved = result;
-  if (!draft.document || replace || !draft.dirty && state.fieldErrors.size === 0) {
+  if (!replace && draft.base && (draft.base.store_id !== result.revision.store_id || draft.base.recovery_epoch !== result.revision.recovery_epoch)) {
+    draft.conflict = true; draft.stage = null; state.acknowledgedWrite = null;
+    state.historyInvalid = true; state.historyStale = true;
+    setNotice("The station store was replaced or restored. Your draft is preserved. Export it, then explicitly reload the saved configuration and reset history.", "warning");
+    return result;
+  }
+  const pendingWrite = state.acknowledgedWrite && !sameRevision(state.acknowledgedWrite.revision, activeState()?.revision);
+  const recoveredSave = state.busy && state.writeUncertain && draft.document && !state.fieldErrors.size && sameDocument(draft.document, result.document);
+  if (!draft.document || replace || recoveredSave) {
     draft.load(result);
     state.fieldErrors.clear();
     state.rawValues.clear();
     state.serverErrors = [];
-  } else if (!sameRevision(draft.base, result.revision)) {
+    state.undo = [];
+    state.writeUncertain = false;
+    if (replace) state.acknowledgedWrite = null;
+    if (recoveredSave) state.acknowledgedWrite = { revision: clone(result.revision), document: clone(result.document) };
+    if (!state.folderInitialized) {
+      state.folderId = ordered(result.document.codeplug.folders)[0]?.id ?? null; state.folderInitialized = true;
+    }
+  } else if (!sameRevision(draft.base, result.revision) && (!pendingWrite || draft.dirty || state.fieldErrors.size)) {
     draft.conflict = true;
     draft.stage = null;
   }
@@ -208,8 +278,10 @@ async function refreshStation({ config = true } = {}) {
   const results = await Promise.allSettled(reads);
   refreshInFlight = false;
   for (const result of results) if (result.status === "rejected") showError(result.reason);
+  return results.every((result) => result.status === "fulfilled");
 }
 function scheduleRefresh(event) {
+  if (state.busy) { state.refreshQueued = true; return; }
   if (event === "history") {
     state.historyStale = true;
     if (state.area === "history") render();
@@ -218,6 +290,18 @@ function scheduleRefresh(event) {
   refreshTimer = setTimeout(async () => {
     refreshTimer = null;
     await refreshStation();
+    if (state.applyWatch) {
+      if (sameRevision(activeState()?.revision, state.applyWatch.revision)) {
+        const target = state.applyWatch.revision;
+        state.acknowledgedWrite = null;
+        state.applyWatch = null;
+        state.writeUncertain = false;
+        setNotice(activationNotice(target), "success");
+      } else if (state.status?.engine?.state === "fault") {
+        state.applyWatch = null;
+        setNotice(`Apply failed: ${state.status.engine.reason || "engine initialization failed"}. Management and the saved revision remain available.`, "error");
+      }
+    }
     if (state.area === "overview" || state.area === "maintenance") render();
     else {
       updateActions();
@@ -248,15 +332,15 @@ function renderOverview() {
   const active = activeState();
   const pending = state.saved && !sameRevision(state.saved.revision, active?.revision);
   if (pending) result.append(notice("Saved programming is not the acknowledged active revision. Saving alone does not select a boot target or restart the radio.", "warning", [
-    button("Review programming", () => { location.hash = "programming"; }),
+    button("Open codeplug", () => { location.hash = "talkgroups"; }),
   ]));
   const grid = el("div", { className: "status-layout" });
   grid.append(surface("Host & storage", "Device management remains available independently of the radio.", el("div", { className: "surface-body" }, facts([
-    ["Host service", health?.host?.state ? labelize(health.host.state) : "Unavailable", health?.host?.uptime_ms !== undefined ? `Uptime ${(health.host.uptime_ms / 1000).toFixed(0)} seconds` : "No host observation reported"],
+    ["Host service", health?.host?.state ? labelize(health.host.state) : "Unavailable", Number.isFinite(health?.host?.uptime_ms) ? `Uptime ${(health.host.uptime_ms / 1000).toFixed(0)} seconds` : "Uptime observation unavailable"],
     ["Station database", storage?.state ? labelize(storage.state) : "Unavailable", storage?.reason],
     ["Available disk", ...disk],
     ["Host memory", ...rss],
-    ["History recording", health?.recording ? `${health.recording.dropped} detected drops` : "Unavailable", health?.recording?.unknown_tail ? "An uncertain crash tail exists; zero detected drops is not a zero-loss guarantee." : "No recording-loss evidence beyond what the station reports."],
+    ["History recording", Number.isFinite(health?.recording?.dropped) ? `${health.recording.dropped} detected drops` : "Unavailable", health?.recording?.unknown_tail === true ? "An uncertain crash tail exists; zero detected drops is not a zero-loss guarantee." : "Only station-reported recording evidence is available."],
   ]))));
   grid.append(surface("Radio engine", "Initialization is not proof of network registration.", el("div", { className: "surface-body" }, facts([
     ["Engine", engine?.state ? labelize(engine.state) : "Unavailable", engine?.reason],
@@ -324,7 +408,7 @@ function fieldControl(field, object, prefix = "", stablePrefix = null) {
   };
   if (field.type === "boolean") {
     wrapper.append(el("label", { className: "check", for: id },
-      el("input", { id, type: "checkbox", checked: value, "data-path": fullPath, onChange: (event) => store(event.target.checked) }), field.label));
+      el("input", { id, type: "checkbox", checked: value, "data-path": fullPath, onChange: (event) => { remember(); store(event.target.checked); } }), field.label));
   } else if (field.type === "refs" || field.type === "offsets") {
     const group = el("fieldset", { "aria-describedby": description }, el("legend", {}, field.label));
     const options = field.type === "offsets" ? [0, 6250, -6250, 12500].map((n) => ({ id: n, name: String(n) }))
@@ -341,15 +425,18 @@ function fieldControl(field, object, prefix = "", stablePrefix = null) {
       const choice = el("div", {},
         el("label", { className: "check", for: controlId },
           el("input", { type: "checkbox", id: controlId, checked: current.includes(option.id), onChange: (event) => {
+            remember();
             const next = [...(getPath(object, field.path) || [])];
             if (event.target.checked) next.push(option.id);
             else next.splice(next.indexOf(option.id), 1);
             store(next);
             if (field.ordered) render();
-          } }), option.name || option.id));
+          } }), `${option.name || option.id}${option.gssi ? ` · GSSI ${option.gssi}` : ""}`));
+      choice.dataset.search = `${option.name || ""} ${option.id} ${option.gssi || ""}`.toLocaleLowerCase();
       if (field.ordered && current.includes(option.id)) {
         const index = current.indexOf(option.id);
         const move = (offset) => {
+          remember();
           const next = [...current];
           [next[index], next[index + offset]] = [next[index + offset], next[index]];
           store(next); render();
@@ -364,21 +451,35 @@ function fieldControl(field, object, prefix = "", stablePrefix = null) {
     for (const entry of missing) choices.append(notice(`Missing reference: ${entry}`, "error", [
       button("Remove missing reference", () => { store(current.filter((item) => item !== entry)); render(); }),
     ]));
+    if (options.length > 8) group.append(el("input", { type: "search", placeholder: "Find a reference…", "aria-label": `Find ${field.label.toLocaleLowerCase()}`,
+      onInput: (event) => {
+        const query = event.target.value.trim().toLocaleLowerCase();
+        for (const choice of choices.children) if (choice.dataset.search !== undefined) choice.hidden = !choice.dataset.search.includes(query);
+      } }));
     group.append(choices); wrapper.append(group);
   } else if (field.type === "map") {
     wrapper.append(el("label", {}, field.label));
     const entries = el("div", { className: "form-grid" });
     for (const [key, number] of Object.entries(value || {})) {
       const mapId = `field-${++fieldId}`;
-      const mapError = el("p", { className: "field-error", hidden: true });
-      const numberInput = el("input", { id: mapId, type: "number", step: field.decimal ? "any" : "1", value: number,
+      const mapKey = `${statePath}.${key}`;
+      const mapError = el("p", { id: `${mapId}-error`, className: "field-error", hidden: !state.fieldErrors.has(mapKey) }, state.fieldErrors.get(mapKey));
+      const numberInput = el("input", { id: mapId, type: "number", step: field.decimal ? "any" : "1",
+        value: state.rawValues.has(mapKey) ? state.rawValues.get(mapKey) : number,
+        "aria-describedby": `${mapId}-error`, "aria-invalid": state.fieldErrors.has(mapKey) ? "true" : null, onFocus: remember,
         onInput: (event) => {
           const parsed = parseField({ type: "number", min: field.min ?? -1000000, max: field.max ?? 1000000, decimal: field.decimal }, event.target.value);
-          if (parsed.error) { invalid(`${key}: ${parsed.error}`); return; }
+          if (parsed.error) {
+            state.fieldErrors.set(mapKey, parsed.error); state.rawValues.set(mapKey, event.target.value);
+            mapError.hidden = false; mapError.textContent = parsed.error; event.target.setAttribute("aria-invalid", "true");
+            changed(); return;
+          }
+          state.fieldErrors.delete(mapKey); state.rawValues.delete(mapKey); mapError.hidden = true; event.target.removeAttribute("aria-invalid");
           store({ ...getPath(object, field.path), [key]: parsed.value });
         } });
       entries.append(el("div", {}, el("label", { for: mapId }, key), numberInput, mapError,
         button("Remove", () => {
+          remember(); state.fieldErrors.delete(mapKey); state.rawValues.delete(mapKey);
           const next = { ...getPath(object, field.path) }; delete next[key]; store(next); render();
         }, { className: "quiet", "aria-label": `Remove ${field.label} ${key}` })));
     }
@@ -391,15 +492,19 @@ function fieldControl(field, object, prefix = "", stablePrefix = null) {
             Object.hasOwn(getPath(object, field.path), key)) {
           invalid("Use a new valid element name (duplex index 0–7)."); return;
         }
-        store({ ...getPath(object, field.path), [key]: 0 }); render();
+        remember(); store({ ...getPath(object, field.path), [key]: 0 }); render();
       })));
   } else {
     let control;
     if (field.type === "ref" || field.type === "select") {
-      control = el("select", { id, "data-path": fullPath, "aria-describedby": description, onChange: (event) => {
+      control = el("select", { id, "data-path": fullPath, "aria-describedby": description, onFocus: remember, onChange: (event) => {
+        remember();
         if (field.path === "device.backend" && event.target.value === "SoapySdr" && !draft.document.device.soapysdr) {
-          event.target.value = value;
-          setNotice("Import a validated device configuration with explicit selector, sample rate, and gains before selecting SoapySDR. No guessed hardware values have been inserted.", "warning");
+          draft.document.device.soapysdr = {
+            selector: null, sample_rate: null, ppm_error: 0, rx_channel: null, tx_channel: null,
+            rx_antenna: null, tx_antenna: null, rx_gains: {}, tx_gains: {},
+          };
+          store(event.target.value); render();
           return;
         }
         store(event.target.value === "" && field.nullable ? null : event.target.value);
@@ -416,6 +521,7 @@ function fieldControl(field, object, prefix = "", stablePrefix = null) {
         min: field.min, max: field.max, step: field.decimal ? "any" : field.type === "number" ? "1" : null,
         "data-path": fullPath, "aria-describedby": description, required: field.required,
         spellcheck: "false",
+        onFocus: remember,
         onInput: (event) => {
           const raw = event.target.value;
           const parsed = parseField(field, raw);
@@ -441,9 +547,325 @@ function fieldControl(field, object, prefix = "", stablePrefix = null) {
   return wrapper;
 }
 
+function localDialog(title, children) {
+  const dialog = $("#editor-dialog");
+  $("#editor-dialog-body").replaceChildren(
+    el("div", { className: "dialog-heading" }, el("h2", { id: "editor-dialog-title" }, title),
+      button("Close", () => dialog.close(), { className: "quiet" })), ...children);
+  dialog.showModal();
+  return dialog;
+}
+function localForm(title, fields, submitText, submit, description = "") {
+  const form = el("form", {});
+  if (description) form.append(el("p", { className: "help" }, description));
+  const controls = new Map();
+  for (const [index, field] of fields.entries()) {
+    const id = `dialog-field-${index}`;
+    const input = el("input", { id, type: field.type || "text", required: true, min: field.min, max: field.max, step: field.type === "number" ? "1" : null });
+    input.value = field.value ?? "";
+    controls.set(field.key, input);
+    form.append(el("div", { className: "field" }, el("label", { for: id }, field.label), input));
+  }
+  const error = el("p", { className: "field-error", role: "alert", hidden: true });
+  form.append(error, el("div", { className: "actions dialog-actions" }, button("Cancel", () => $("#editor-dialog").close()),
+    el("button", { type: "submit", className: "primary" }, submitText)));
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    try {
+      submit(Object.fromEntries([...controls].map(([key, input]) => [key, input.value.trim()])));
+      $("#editor-dialog").close();
+    } catch (failure) { error.hidden = false; error.textContent = failure.message; }
+  });
+  localDialog(title, [form]);
+}
+function folderTitle(id = state.folderId) {
+  if (id === undefined) return "All talkgroups";
+  if (id === null) return "Unfiled";
+  return draft.document.codeplug.folders.find((folder) => folder.id === id)?.name || `Missing folder: ${id}`;
+}
+function chooseFolder(id, focus = false) {
+  state.folderId = id; state.groupSearch = ""; state.groupSelection.clear(); state.groupLimit = 100;
+  state.editingGroup = null; render();
+  if (focus) $("#folder-title")?.focus();
+}
+function createFolder() {
+  localForm("New folder", [{ key: "name", label: "Folder name" }], "Create folder", ({ name }) => {
+    if (!name) throw new Error("Enter a folder name.");
+    remember();
+    const folder = newRecord("folders", draft.document); folder.name = name;
+    draft.document.codeplug.folders.push(folder);
+    state.folderSearch = ""; changed(); chooseFolder(folder.id);
+  });
+}
+function renameFolder() {
+  const folder = draft.document.codeplug.folders.find((item) => item.id === state.folderId);
+  if (!folder) return;
+  localForm("Rename folder", [{ key: "name", label: "Folder name", value: folder.name }], "Rename", ({ name }) => {
+    if (!name) throw new Error("Enter a folder name.");
+    remember(); folder.name = name; changed(); render();
+  });
+}
+async function deleteFolder() {
+  const id = state.folderId;
+  const name = folderTitle(id);
+  const count = folderMembers(draft.document, id).length;
+  if (!await confirmAction(`Delete ${name}?`, `Keep all ${count} talkgroups in Unfiled. Their stable identities, startup and scanlist references will not be deleted. This changes only the local draft until Write.`, "Delete folder, keep talkgroups", true)) return;
+  remember(); removeFolderKeepingTalkgroups(draft.document, id);
+  state.folderId = null; state.groupSelection.clear(); changed(); render();
+  setNotice("Folder removed from the local draft. Its talkgroups remain in Unfiled; Undo restores the folder.");
+}
+function folderPicker(title, action) {
+  const count = el("p", { className: "help", role: "status" });
+  const list = el("div", { className: "picker-list", role: "group", "aria-label": "Folder results" });
+  const search = el("input", { type: "search", placeholder: "Find a folder…", "aria-label": "Find destination folder" });
+  const populate = () => {
+    const query = search.value.trim().toLocaleLowerCase();
+    const matches = ordered(draft.document.codeplug.folders).filter((folder) => folder.name.toLocaleLowerCase().includes(query));
+    count.textContent = `${matches.length} of ${draft.document.codeplug.folders.length} folders`;
+    list.replaceChildren(button("Unfiled", () => { $("#editor-dialog").close(); action(null); }),
+      ...matches.map((folder, index) => button(folder.name, () => { $("#editor-dialog").close(); action(folder.id); }, {
+        title: folder.name, onKeydown: (event) => pickerKeys(event, list, index + 1),
+      })));
+    if (!matches.length) list.append(el("p", { className: "help" }, "No matching folders."));
+  };
+  search.addEventListener("input", populate);
+  search.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); search.value = ""; populate(); }
+    if (event.key === "ArrowDown") { event.preventDefault(); list.querySelector("button")?.focus(); }
+  });
+  populate(); localDialog(title, [search, count, list]);
+}
+function pickerKeys(event, list, index) {
+  if (!["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return;
+  event.preventDefault();
+  const controls = list.querySelectorAll("button");
+  const next = event.key === "Home" ? 0 : event.key === "End" ? controls.length - 1
+    : Math.max(0, Math.min(controls.length - 1, index + (event.key === "ArrowUp" ? -1 : 1)));
+  controls[next]?.focus();
+}
+function moveSelection(ids, destination) {
+  try {
+    remember(); moveTalkgroups(draft.document, ids, destination);
+    state.groupSelection.clear(); changed(); render();
+    announce(`Moved ${ids.length} talkgroups to ${folderTitle(destination)} in the local draft.`);
+  } catch (error) { setNotice(error.message, "error"); }
+}
+function createTalkgroup(template = null) {
+  const destination = template ? template.folder : state.folderId ?? null;
+  localForm(`${template ? "Duplicate" : "New"} talkgroup in ${folderTitle(destination)}`, [
+    { key: "name", label: "Talkgroup name", value: template ? `${template.name} copy` : "" },
+    { key: "gssi", label: "GSSI", type: "number", min: 1, max: 16777215 },
+  ], "Create talkgroup", ({ name, gssi }) => {
+    const identity = Number(gssi);
+    if (!name || !Number.isSafeInteger(identity) || identity < 1 || identity > 16777215) throw new Error("Enter a name and a valid 24-bit GSSI.");
+    if (draft.document.codeplug.talkgroups.some((group) => group.gssi === identity)) throw new Error("That GSSI is already programmed. Add the existing talkgroup instead.");
+    remember();
+    const identityRecord = newRecord("talkgroups", draft.document);
+    const group = template ? { ...clone(template), id: identityRecord.id } : identityRecord;
+    group.name = name; group.gssi = identity; group.folder = destination;
+    const rows = folderMembers(draft.document, destination);
+    group.order = Math.min(4294967295, (rows.at(-1)?.order || 0) + 10);
+    draft.document.codeplug.talkgroups.push(group);
+    state.groupSearch = ""; state.groupLimit = rows.length + 100; changed(); render();
+  }, "The new talkgroup gets its own stable identity. It is not automatically added to scanlists or startup affiliations.");
+}
+async function deleteTalkgroup(group) {
+  const references = referencesTo(draft.document, "talkgroups", group.id);
+  if (references.length) {
+    setNotice(`Cannot delete ${group.name}: used by ${references.join(", ")}. Remove those references explicitly first.`, "error");
+    return;
+  }
+  if (!await confirmAction("Delete talkgroup from the codeplug?", `Delete ${group.name} (GSSI ${group.gssi}) from the local draft? This is not just removing it from a folder. The station is unchanged until Write.`, "Delete talkgroup", true)) return;
+  remember();
+  draft.document.codeplug.talkgroups.splice(draft.document.codeplug.talkgroups.indexOf(group), 1);
+  clearRecordIssues(`talkgroups:${group.id}`); state.groupSelection.delete(group.id); state.editingGroup = null;
+  changed(); render();
+}
+function addExistingTalkgroups() {
+  const destination = state.folderId;
+  if (destination === undefined) { setNotice("Open a folder or Unfiled before adding existing talkgroups."); return; }
+  const selection = new Set();
+  let limit = 100;
+  const count = el("p", { className: "help", role: "status" });
+  const list = el("div", { className: "picker-list group-picker" });
+  const search = el("input", { type: "search", placeholder: "Find alias or GSSI…", "aria-label": "Find existing talkgroups" });
+  const submit = button("Move selected into folder", () => {
+    $("#editor-dialog").close(); moveSelection([...selection], destination);
+  }, { className: "primary", disabled: true });
+  const more = button("Show more", () => { limit += 100; populate(); });
+  const populate = () => {
+    const query = search.value.trim().toLocaleLowerCase();
+    const matches = ordered(draft.document.codeplug.talkgroups).filter((group) => group.folder !== destination && `${group.name} ${group.gssi} ${folderTitle(group.folder)}`.toLocaleLowerCase().includes(query));
+    count.textContent = `${Math.min(limit, matches.length)} of ${matches.length} shown · ${selection.size} selected`;
+    list.replaceChildren(...matches.slice(0, limit).map((group) => el("label", { className: "catalog-group" },
+      el("input", { type: "checkbox", checked: selection.has(group.id), onChange: (event) => {
+        if (event.target.checked) selection.add(group.id); else selection.delete(group.id);
+        submit.disabled = !selection.size;
+        submit.textContent = selection.size ? `Move ${selection.size} into ${folderTitle(destination)}` : "Move selected into folder";
+        count.textContent = `${Math.min(limit, matches.length)} of ${matches.length} shown · ${selection.size} selected`;
+      } }),
+      el("span", {}, el("strong", {}, group.name), el("small", {}, `GSSI ${group.gssi} · currently in ${folderTitle(group.folder)}`)))));
+    if (!matches.length) list.append(el("p", { className: "help" }, "No matching talkgroups outside this folder."));
+    more.hidden = limit >= matches.length;
+  };
+  search.addEventListener("input", () => { limit = 100; populate(); });
+  populate();
+  localDialog(`Add to ${folderTitle(destination)}`, [
+    el("p", { className: "help" }, "A talkgroup has one folder. Adding an existing group moves it; its identity, scanlist and startup references stay unchanged."),
+    search, count, list, more, el("div", { className: "actions dialog-actions" }, submit),
+  ]);
+}
+function renderFolderNavigator() {
+  const cp = draft.document.codeplug;
+  const counts = new Map();
+  for (const group of cp.talkgroups) counts.set(group.folder, (counts.get(group.folder) || 0) + 1);
+  const root = el("aside", { className: "folder-nav", "aria-label": "Folders" });
+  const search = el("input", { id: "find-folders", type: "search", placeholder: "Find a folder…", "aria-label": "Find folders" });
+  search.value = state.folderSearch;
+  const count = el("span", { className: "result-count", role: "status" });
+  const list = el("div", { className: "folder-list", role: "group", "aria-label": "Folder search results" });
+  const hiddenSelection = el("div", { className: "hidden-selection", hidden: true });
+  const populate = () => {
+    const query = state.folderSearch.trim().toLocaleLowerCase();
+    const matches = ordered(cp.folders).filter((folder) => folder.name.toLocaleLowerCase().includes(query));
+    count.textContent = query ? `${matches.length} of ${cp.folders.length} folders` : `${cp.folders.length} folders`;
+    const selectedVisible = matches.some((folder) => folder.id === state.folderId);
+    list.replaceChildren(...matches.map((folder, index) => button("", () => chooseFolder(folder.id, true), {
+      className: `folder-result ${state.folderId === folder.id ? "selected" : ""}`, title: folder.name,
+      tabindex: state.folderId === folder.id || !selectedVisible && index === 0 ? "0" : "-1",
+      "aria-current": state.folderId === folder.id ? "true" : "false",
+      onKeydown: (event) => pickerKeys(event, list, index),
+      onDragover: (event) => { if (!state.busy && event.dataTransfer.types.includes("application/x-ms-talkgroups")) event.preventDefault(); },
+      onDrop: (event) => {
+        if (state.busy) return;
+        event.preventDefault();
+        const ids = event.dataTransfer.getData("application/x-ms-talkgroups").split("\n").filter(Boolean);
+        if (ids.length) moveSelection(ids, folder.id);
+      },
+    })));
+    matches.forEach((folder, index) => list.children[index].append(
+      el("span", { className: "folder-glyph", "aria-hidden": true }, "▱"),
+      el("span", { className: "folder-name" }, folder.name), el("span", { className: "member-count" }, counts.get(folder.id) || 0)));
+    if (!matches.length) list.append(el("p", { className: "help" }, "No matching folders."));
+    hiddenSelection.hidden = !query || selectedVisible || typeof state.folderId !== "string";
+    hiddenSelection.replaceChildren(el("span", {}, `Open folder: ${folderTitle()}`),
+      button("Clear filter", () => { state.folderSearch = ""; search.value = ""; populate(); }, { className: "text-button" }));
+    updateActions();
+  };
+  search.addEventListener("input", (event) => { state.folderSearch = event.target.value; populate(); });
+  search.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") { event.preventDefault(); state.folderSearch = ""; search.value = ""; populate(); }
+    if (event.key === "ArrowDown") { event.preventDefault(); list.querySelector("[tabindex='0']")?.focus(); }
+    if (event.key === "Enter") { event.preventDefault(); list.querySelector("button")?.click(); }
+  });
+  root.append(el("div", { className: "folder-nav-heading" }, el("h2", {}, "Folders"),
+    button("+", createFolder, { className: "icon-button", "aria-label": "New folder" })),
+    search,
+    el("div", { className: "catalog-links" },
+      button(`All talkgroups (${cp.talkgroups.length})`, () => chooseFolder(undefined), { className: state.folderId === undefined ? "selected" : "" }),
+      button(`Unfiled (${counts.get(null) || 0})`, () => chooseFolder(null), { className: state.folderId === null ? "selected" : "" })),
+    el("div", { className: "folder-count" }, count,
+      button("Browse all", () => folderPicker("Find a folder", (id) => chooseFolder(id, true)), { className: "text-button" })),
+    hiddenSelection, list);
+  populate(); return root;
+}
+function renderTalkgroups() {
+  const cp = draft.document.codeplug;
+  if (state.editingGroup) {
+    const group = cp.talkgroups.find((item) => item.id === state.editingGroup);
+    if (group) {
+      const index = cp.talkgroups.indexOf(group);
+      return el("div", { className: "group-properties" },
+        button("← Back to folder", () => { state.editingGroup = null; render(); }, { className: "back" }),
+        surface(group.name, `GSSI ${group.gssi} · in ${folderTitle(group.folder)}. Folder membership is managed in the folder list.`,
+          el("div", { className: "surface-body form-grid" }, recordFields("talkgroups", group).map((field) =>
+            fieldControl(field, group, `codeplug.talkgroups[${index}]`, `talkgroups:${group.id}`))),
+          el("div", { className: "record-tools" }, button("Duplicate", () => createTalkgroup(group)),
+            button("Delete talkgroup", () => deleteTalkgroup(group), { className: "danger" }))));
+    }
+    state.editingGroup = null;
+  }
+  const rows = folderMembers(draft.document, state.folderId);
+  const shell = el("div", { className: "organize-shell" }, renderFolderNavigator());
+  const content = el("section", { className: "folder-content", "aria-labelledby": "folder-title" });
+  const file = el("input", { type: "file", accept: ".json,application/json", hidden: true, "aria-label": "Open codeplug file",
+    onChange: (event) => importJsonFile(event.target.files[0]) });
+  const files = el("details", { className: "small-menu" }, el("summary", {}, "File"),
+    el("div", { className: "menu-items" },
+      button("Read saved from station", reloadDraft, { "data-online": true }),
+      button("Open codeplug file", () => file.click(), { "data-online": true }),
+      button("Export local draft", () => downloadJson(draft.document, "magentastation-local-draft.json")),
+      button("Save revision only (no Apply)", () => writeDraft(false), { "data-save-only": true })));
+  const folderActions = typeof state.folderId === "string" ? el("details", { className: "small-menu" },
+    el("summary", { "aria-label": "Folder actions" }, "•••"), el("div", { className: "menu-items" },
+      button("Rename folder", renameFolder), button("Delete folder…", deleteFolder, { className: "danger" }))) : null;
+  content.append(file, el("div", { className: "folder-content-heading" },
+    el("div", {}, el("h2", { id: "folder-title", tabindex: "-1" }, folderTitle()),
+      el("p", {}, `${rows.length} talkgroups${state.folderId === undefined ? " · complete catalog" : " · ordered as they appear on the radio"}`)),
+    el("div", { className: "folder-actions" }, files, folderActions)));
+  const search = el("input", { id: "find-groups", type: "search", placeholder: "Find a talkgroup in this folder", "aria-label": "Find talkgroups" });
+  search.value = state.groupSearch;
+  const bulk = el("div", { className: "bulk-actions" });
+  const count = el("p", { className: "member-search-count", role: "status" });
+  const list = el("div", { className: "members", role: "group", "aria-label": "Talkgroups in selected folder" });
+  const more = button("Show more talkgroups", () => { state.groupLimit += 100; populateRows(); });
+  const populateBulk = () => {
+    const ids = [...state.groupSelection];
+    bulk.hidden = !ids.length;
+    bulk.replaceChildren(el("strong", {}, `${ids.length} selected`),
+      button("Move…", () => folderPicker(`Move ${ids.length} talkgroups`, (destination) => moveSelection(ids, destination))),
+      ...[-1, 1].map((direction) => button(direction < 0 ? "Move up" : "Move down", () => {
+        try { remember(); reorderTalkgroups(draft.document, state.folderId, ids, direction); changed(); render(); }
+        catch (error) { setNotice(error.message, "error"); }
+      }, { disabled: state.folderId === undefined })),
+      button("Remove to Unfiled", () => moveSelection(ids, null), { className: "text-button" }),
+      button("Clear selection", () => { state.groupSelection.clear(); populateBulk(); }, { className: "quiet" }));
+  };
+  const populateRows = () => {
+    const query = state.groupSearch.trim().toLocaleLowerCase();
+    const matches = rows.filter((group) => `${group.name} ${group.gssi}`.toLocaleLowerCase().includes(query));
+    count.textContent = matches.length > state.groupLimit ? `${state.groupLimit} of ${matches.length} shown`
+      : query ? `${matches.length} of ${rows.length} shown` : "";
+    list.replaceChildren(...matches.slice(0, state.groupLimit).map((group) => {
+      const index = cp.talkgroups.indexOf(group);
+      const modified = !sameDocument(group, draft.original.codeplug.talkgroups.find((original) => original.id === group.id));
+      const name = recordFields("talkgroups", group).find((field) => field.path === "name");
+      const gssi = recordFields("talkgroups", group).find((field) => field.path === "gssi");
+      return el("div", { className: `talkgroup-row ${modified ? "modified" : ""}`, "data-group-id": group.id },
+        el("input", { type: "checkbox", checked: state.groupSelection.has(group.id), "aria-label": `Select ${group.name || group.id}`,
+          onChange: (event) => {
+            if (event.target.checked) state.groupSelection.add(group.id); else state.groupSelection.delete(group.id);
+            populateBulk();
+          } }),
+        el("span", { className: "drag-handle", draggable: true, "aria-hidden": true, title: "Drag to a folder, or use Move",
+          onDragstart: (event) => {
+            if (state.busy) { event.preventDefault(); return; }
+            const ids = state.groupSelection.has(group.id) ? [...state.groupSelection] : [group.id];
+            event.dataTransfer.setData("application/x-ms-talkgroups", ids.join("\n"));
+          } }, "⠿"),
+        el("span", { className: "ordinal" }, rows.indexOf(group) + 1),
+        fieldControl({ ...name, label: `Name of ${group.name || group.id}` }, group, `codeplug.talkgroups[${index}]`, `talkgroups:${group.id}`),
+        fieldControl({ ...gssi, label: `GSSI of ${group.name || group.id}` }, group, `codeplug.talkgroups[${index}]`, `talkgroups:${group.id}`),
+        button("Properties", () => { state.editingGroup = group.id; render(); }, { className: "edit-button", "aria-label": `Properties of ${group.name || group.id}` }));
+    }));
+    if (!matches.length) list.append(empty(query ? "No matching talkgroups" : "This folder is empty",
+      query ? "Try another name or GSSI." : "Add existing talkgroups or create one here."));
+    more.hidden = matches.length <= state.groupLimit; updateActions();
+  };
+  search.addEventListener("input", (event) => { state.groupSearch = event.target.value; state.groupLimit = 100; populateRows(); });
+  content.append(el("div", { className: "member-toolbar" }, search,
+    button("Add talkgroups", addExistingTalkgroups, { disabled: state.folderId === undefined, title: state.folderId === undefined ? "Open a folder or Unfiled first" : "Move existing talkgroups into this folder" }),
+    button("New", () => createTalkgroup(), { className: "text-button", "aria-label": "New talkgroup in this folder" })),
+    bulk, count, el("div", { className: "column-headings", "aria-hidden": true }, el("span", {}, "Name"), el("span", {}, "GSSI")), list,
+    el("div", { className: "member-more" }, more),
+    el("p", { className: "organization-note" }, "Edit names and GSSIs in place. Drag to a folder or use selection actions to move and reorder."));
+  populateBulk(); populateRows(); shell.append(content); return shell;
+}
+
 function renderRecords(domain) {
   const rows = draft.document.codeplug[domain.id];
   const add = (variant = null) => {
+    remember();
     const record = newRecord(domain.id, draft.document, variant);
     rows.push(record); state.selections.set(domain.id, record.id); state.filters.delete(domain.id);
     changed(); render(); document.querySelector(".record input")?.focus();
@@ -469,6 +891,7 @@ function renderRecords(domain) {
     const index = rows.indexOf(row);
     const prefix = `codeplug.${domain.id}[${index}]`;
     const move = (offset) => {
+      remember();
       const reordered = [...sorted];
       [reordered[position], reordered[position + offset]] = [reordered[position + offset], reordered[position]];
       reordered.forEach((item, i) => { item.order = i * 10; });
@@ -481,6 +904,7 @@ function renderRecords(domain) {
         return;
       }
       if (!await confirmAction(`Remove ${domain.singular}?`, `Remove "${row.name || row.id}" from this local draft? The station is not changed until you validate and save.`, "Remove from draft", true)) return;
+      remember();
       rows.splice(index, 1);
       clearRecordIssues(`${domain.id}:${row.id}`);
       state.selections.delete(domain.id); changed(); render();
@@ -495,6 +919,7 @@ function renderRecords(domain) {
           button("↑", () => move(-1), { disabled: position === 0, "aria-label": `Move ${row.name || domain.singular} up` }),
           button("↓", () => move(1), { disabled: position === sorted.length - 1, "aria-label": `Move ${row.name || domain.singular} down` }),
           button("Duplicate", () => {
+            remember();
             const copy = clone(row);
             copy.id = `${domain.id.replaceAll("_", "-")}-${crypto.randomUUID()}`;
             copy.name = `${row.name || domain.singular} copy`;
@@ -503,10 +928,30 @@ function renderRecords(domain) {
             changed(); render();
             setNotice("Duplicated into the local draft with a new stable ID. Assign any required unique radio identity before validating; nothing was saved.", "warning");
           }),
-          button("Remove", remove, { className: "quiet", "aria-label": `Remove ${row.name || domain.singular}` }))),
+          button("Remove", remove, { className: "danger", "aria-label": `Remove ${row.name || domain.singular}` }))),
       row.source ? el("p", { className: "help" }, row.source.kind === "range" ? "Carrier range" : "Explicit downlink list") : null,
       row.target ? el("p", { className: "help" }, row.target.kind === "external" ? "External number via gateway" : "Individual subscriber") : null,
       el("div", { className: "form-grid" }, recordFields(domain.id, row).map((field) => fieldControl(field, row, prefix, `${domain.id}:${row.id}`))));
+    if (row.source || row.target) {
+      const source = !!row.source;
+      const label = source ? "Acquisition source" : "Contact type";
+      const id = `variant-${domain.id}`;
+      const select = el("select", { id, onChange: (event) => {
+        remember();
+        if (source) row.source = event.target.value === "range"
+          ? { kind: "range", band: 0, start_carrier: 0, stop_carrier: 0, step: 1, offsets_hz: [0] }
+          : { kind: "list", frequencies_hz: [] };
+        else row.target = event.target.value === "external"
+          ? { kind: "external", gateway: draft.document.codeplug.gateways[0]?.id || "", number: "" }
+          : { kind: "issi", issi: 1 };
+        clearRecordIssues(`${domain.id}:${row.id}.${source ? "source" : "target"}`);
+        changed(); render();
+      } }, (source ? [["list", "Frequency list"], ["range", "Carrier range"]]
+        : [["issi", "Individual ISSI"], ["external", "External number via gateway"]]).map(([value, name]) => el("option", { value }, name)));
+      select.value = source ? row.source.kind : row.target.kind;
+      record.insertBefore(el("div", { className: "variant-field field" }, el("label", { for: id }, label), select,
+        el("p", { className: "help" }, "Changing type replaces the previous target/source values in the local draft. Undo restores them.")), record.querySelector(".form-grid"));
+    }
     const filterId = `filter-${domain.id}`;
     const countId = `count-${domain.id}`;
     const tableBody = el("tbody", {});
@@ -564,6 +1009,7 @@ function renderSingleton(domain) {
   if (domain.id === "advanced") {
     body.append(notice("Legacy seeds are authored diagnostics, not the current serving cell. Stored carrier hints do not enforce receive-only operation or duplex overrides.", "warning"));
     if (!draft.document.codeplug.features.home_display) body.append(button("Configure home display", () => {
+      remember();
       draft.document.codeplug.features.home_display = { enabled: false, pid: 130 }; changed(); render();
     }));
   }
@@ -579,125 +1025,119 @@ function renderSingleton(domain) {
   return surface(domain.title, domain.description, body);
 }
 function renderValidation() {
-  const stage = draft.stage;
-  const validation = stage?.validation || draft.validation;
+  const validation = draft.validation;
   if (!validation) return null;
-  const body = el("div", { className: "surface-body" });
-  if (validation.errors?.length) body.append(notice("The draft is invalid. No station configuration has been saved.", "error"),
-    el("ul", {}, validation.errors.map((error) => el("li", {}, el("code", {}, error.path), ` — ${error.message}`))));
-  for (const warning of validation.warnings || []) body.append(notice(warning, "warning"));
-  if (stage) {
-    body.append(notice(stage.restart_required
-      ? "Engine-effective changes require detach and an engine restart when explicitly applied. Saving this revision alone does not restart or select it for boot."
-      : "The station reports no engine-effective change. Explicit Apply may publish metadata without RF restart only against a fresh matching engine.",
-    stage.restart_required ? "warning" : ""));
-    const paths = stage.diff?.changed_paths || [];
-    body.append(el("h3", {}, "Changed fields"),
-      paths.length ? el("ul", {}, paths.map((path) => el("li", {}, el("code", {}, path))))
-        : el("p", { className: "help" }, "No changed paths reported by the station."),
-      el("div", { className: "actions" },
-        button("Save validated revision", saveDraft, { className: "primary", "data-save": true }),
-        button("Continue editing", () => { draft.stage = null; render(); })));
-  }
-  return el("div", { id: stage ? "stage-review" : "validation-review", className: "review", tabindex: "-1" },
-    surface(stage ? "Review before saving" : "Validation results", "Validation and staging do not save or activate programming.", body));
+  const errors = validation.errors || [];
+  const warnings = validation.warnings || [];
+  if (!errors.length && !warnings.length) return null;
+  return el("details", { className: "validation-details", open: errors.length > 0 },
+    el("summary", {}, errors.length ? `${errors.length} validation issues` : `${warnings.length} station warnings`),
+    el("ul", {}, errors.map((error) => el("li", {}, button(`${error.path}: ${error.message}`, () => jumpToField(error.path), { className: "text-button" }))),
+      warnings.map((warning) => el("li", {}, warning))));
 }
-async function stageDraft() {
-  await operation(async () => {
-    if (state.fieldErrors.size) return;
-    const generation = draft.generation;
-    const result = await api.request("config.stage", { document: clone(draft.document), base_revision: clone(draft.base) });
-    if (!draft.staged(result, generation)) {
-      setNotice("The draft changed while validation was running. Validate the current draft again.", "warning"); return;
+function jumpToField(path) {
+  const match = /^codeplug\.([a-z_]+)\[(\d+)\]/.exec(path);
+  if (match) {
+    const domain = domains.find((item) => item.id === match[1]);
+    const record = draft.document.codeplug[match[1]]?.[Number(match[2])];
+    if (domain && record) {
+      state.domain = domain.id;
+      state.selections.set(domain.id, record.id);
+      if (domain.id === "talkgroups") {
+        state.folderId = record.folder; state.groupSearch = ""; state.groupLimit = 4096;
+        state.editingGroup = path.endsWith(".name") || path.endsWith(".gssi") ? null : record.id;
+      }
     }
-    state.serverErrors = result.validation.errors || [];
-    render(); $("#stage-review")?.focus(); announce("Validation finished. Review the diff before saving.");
-  }, { draftWrite: true });
+  } else state.domain = path.startsWith("subscriber.") ? "subscriber" : path.startsWith("device.") ? "device" : "advanced";
+  state.area = "programming"; render();
+  [...document.querySelectorAll("[data-path]")].find((control) => control.dataset.path === path)?.focus();
 }
-async function saveDraft() {
+async function writeDraft(apply = true) {
   await operation(async () => {
-    if (!draft.stage || draft.conflict || state.fieldErrors.size) return;
-    const stage = draft.stage;
-    const result = await api.request("config.commit", { stage_id: stage.stage_id, expected_revision: clone(draft.base) });
-    state.saved = { ...state.saved, revision: result.revision, document: result.document };
-    draft.load(result); state.fieldErrors.clear(); state.rawValues.clear(); state.serverErrors = [];
-    await refreshStation(); render();
-    setNotice("Saved durably. This does not change the active or boot-selected revision. Use Apply saved revision when ready.", "success");
+    if (!draft.document || draft.conflict || state.fieldErrors.size || state.writeUncertain) return;
+    const candidate = clone(draft.document);
+    const dirty = draft.dirty;
+    const pinned = !dirty && state.acknowledgedWrite;
+    const base = clone(pinned ? pinned.revision : draft.base);
+    const outcome = await writeConfiguration(api, {
+      document: pinned ? clone(pinned.document) : candidate, baseRevision: base, dirty, apply,
+      confirmRestart: (stage) => confirmAction("Write and restart the radio?",
+        `These changes require an engine start or restart, and may detach from the network. The station will refuse interruption of an active call. ${stage.diff?.changed_paths?.length || 0} changed paths were reported.`, "Write and restart"),
+      onStage: (stage) => {
+        state.lastPlan = stage; draft.validation = stage.validation;
+        state.serverErrors = stage.validation?.errors || [];
+      },
+      onProgress: (message) => setNotice(message),
+      onSaved: (result) => {
+        state.saved = { ...state.saved, revision: result.revision, document: result.document };
+        state.acknowledgedWrite = { revision: clone(result.revision), document: clone(result.document) };
+        draft.load(result); state.undo = []; state.fieldErrors.clear(); state.rawValues.clear(); state.serverErrors = [];
+      },
+    });
+    if (outcome.cancelled) { setNotice("Write cancelled. Your local draft is preserved."); render(); return; }
+    const refreshed = await refreshStation();
+    const target = outcome.saved.revision;
+    const active = refreshed && sameRevision(activeState()?.revision, target);
+    if (active) { state.acknowledgedWrite = null; state.applyWatch = null; }
+    else if (apply) state.applyWatch = { revision: clone(target), operation_id: outcome.applied.operation_id };
+    if (!draft.conflict) state.writeUncertain = false;
+    render();
+    if (!apply) setNotice("Saved, not active. The boot-selected and running configuration were not changed.", "success");
+    else if (refreshed) setNotice(active ? activationNotice(target)
+      : "Saved. Applying the selected revision; waiting for the engine acknowledgement.", active ? "success" : "");
   }, { draftWrite: true });
-}
-async function applySaved() {
-  await operation(async () => {
-    const selected = clone(state.saved.revision);
-    if (!await confirmAction("Apply saved revision?", `Apply revision ${revisionLabel(selected)}? The station will check the engine fingerprint and call state. Engine-effective changes detach and restart the radio; metadata-only changes may publish without a restart. Unsaved draft edits are not included.`, "Apply saved revision")) return;
-    const result = await api.request("config.apply", { revision: selected, allow_disruption: false });
-    await refreshStation(); render();
-    setNotice(result.state === "active" ? "The station reports this revision active. Network registration remains a separate state."
-      : `Apply ${result.state}. Active is not confirmed until the station acknowledges initialization of the pinned target.`, result.state === "active" ? "success" : "warning");
-  });
 }
 async function reloadDraft() {
   if ((draft.dirty || state.fieldErrors.size) && !await confirmAction("Discard local draft?", "Load the latest saved station revision and discard all local unsaved edits? This cannot be undone.", "Discard and reload", true)) return;
   await operation(async () => { await readSaved({ replace: true }); render(); setNotice("Loaded the latest saved revision."); });
 }
 function renderProgramming() {
-  const result = el("div", {}, heading("Programming", "Edit a local draft of the saved revision. Nothing is automatically saved or applied.",
-    []));
-  const file = el("input", { type: "file", accept: ".json,application/json", hidden: true, "aria-label": "Open codeplug file",
-    onChange: (event) => importJsonFile(event.target.files[0]) });
-  result.append(file, el("div", { className: "cps-toolbar", role: "toolbar", "aria-label": "Programming actions" },
-    button("Read radio", reloadDraft, { "data-online": true, title: "Read the station's latest saved programming, not the live active projection" }),
-    button("Open file…", () => file.click(), { disabled: !draft.document, title: "Open portable codeplug or full station JSON into a local draft" }),
-    button("Save file", () => downloadJson(draft.document, "magentastation-local-draft.json"), { disabled: !draft.document, title: "Export a file only; does not write the radio" }),
-    el("span", { className: "toolbar-divider", "aria-hidden": true }),
-    button("Validate & review", stageDraft, { "data-stage": true }),
-    button("Save revision", saveDraft, { "data-save": true }),
-    button("Apply saved", applySaved, { className: "primary", "data-apply": true, disabled: !state.saved })));
+  const domain = domains.find((item) => item.id === state.domain);
+  const result = el("div", {}, heading(domain.title, domain.id === "talkgroups"
+    ? "Manage folders and talkgroups. Edit names and identities directly." : domain.description,
+  [el("span", { className: "draft-state", "data-draft-state": true, role: "status" }),
+    button("Undo", undoEdit, { className: "text-button", "data-undo": true }),
+    button("Write to station", () => writeDraft(), { className: "primary", "data-write": true })]));
   if (!draft.document) {
     result.append(state.loading ? loading("Loading saved programming…") : notice("No saved programming is available. Inspect Maintenance for database status and explicit setup/recovery options.", "warning"));
     return result;
   }
-  const strip = el("dl", { className: "revision-strip" });
-  for (const [name, revision] of [["Saved", state.saved?.revision], ["Boot selected", state.saved?.boot_selected], ["Live active", activeState()?.revision]]) {
-    strip.append(el("div", {}, el("dt", {}, name), el("dd", {}, revisionNode(revision))));
-  }
-  result.append(strip);
-  if (draft.conflict) result.append(notice("Conflict: another editor saved a new revision. Your local draft is preserved and cannot overwrite it. Export your draft, then reload saved and reapply your changes deliberately.", "error", [
+  if (draft.conflict) result.append(notice(`Conflict: another editor saved a new revision. Draft base: ${revisionLabel(draft.base)}. Your local draft is preserved and cannot overwrite it. Export your draft, then reload saved and reapply your changes deliberately.`, "error", [
     button("Export local draft", () => downloadJson(draft.document, "magentastation-local-draft.json")), button("Discard and reload saved", reloadDraft, { "data-online": true }),
   ]));
   if (!state.connected) result.append(notice("Offline editing. Your draft stays in memory; validation, saving, and Apply require an authenticated connection.", "warning"));
-  const domain = domains.find((item) => item.id === state.domain);
-  const editor = el("div", { className: "domain-editor" }, domain.singular ? renderRecords(domain) : renderSingleton(domain));
-  editor.append(el("div", { className: "editor-footer" },
-    el("span", { id: "draft-status", className: "badge", role: "status" }),
-    el("div", { className: "actions" }, button("Validate & review", stageDraft, { className: "primary", "data-stage": true }))));
+  if (state.writeUncertain) result.append(notice("The previous write outcome is uncertain. Refresh authoritative station state before writing again.", "warning", [
+    button("Refresh station state", () => operation(async () => {
+      const refreshed = await refreshStation();
+      if (refreshed && state.acknowledgedWrite) state.writeUncertain = false;
+      if (sameRevision(state.acknowledgedWrite?.revision, activeState()?.revision)) {
+        state.acknowledgedWrite = null; state.applyWatch = null;
+      }
+      render();
+    }), { "data-online": true }),
+  ]));
+  const editor = el("div", { className: "domain-editor" }, domain.id === "talkgroups" ? renderTalkgroups()
+    : domain.singular ? renderRecords(domain) : renderSingleton(domain));
   const validation = renderValidation();
   if (validation) editor.append(validation);
   result.append(editor);
-  if (state.saved && !sameRevision(state.saved.revision, activeState()?.revision)) {
-    result.append(el("div", { className: "subsection" }, el("h2", {}, "Saved, not active"),
-      el("p", { className: "help" }, "Apply selects the exact saved revision, not this page's unsaved draft. The server checks call-state safety; this browser never requests disruptive call interruption."),
-      el("div", { className: "actions" }, button("Apply saved revision", applySaved, { "data-online": true }))));
-  }
+  const pending = !sameRevision(state.saved?.revision, activeState()?.revision);
+  result.append(el("details", { className: "station-details" },
+    el("summary", {}, pending ? "Saved programming is not the active radio configuration" : "Saved and active configuration match"),
+    facts([
+      ["Editing revision", revisionLabel(draft.base)],
+      ["Latest saved revision", revisionLabel(state.saved?.revision)],
+      ["Boot-selected revision", revisionLabel(state.saved?.boot_selected)],
+      ["Live active revision", revisionLabel(activeState()?.revision)],
+      ["Applying target", state.saved?.applying ? revisionLabel(state.saved.applying.revision) : "None reported"],
+      ["Pending acknowledged target", state.acknowledgedWrite ? revisionLabel(state.acknowledgedWrite.revision) : "None"],
+    ]),
+    state.acknowledgedWrite ? el("p", { className: "help" }, "A retry with no local edits applies this exact acknowledged saved target, even if another frontend has since saved a newer revision.") : null,
+    button("Read latest saved", reloadDraft, { "data-online": true }),
+    state.lastPlan ? el("details", { className: "write-details" }, el("summary", {}, "Last write plan"),
+      el("p", { className: "help" }, state.lastPlan.restart_required ? "Engine start/restart required" : "No engine-effective change reported"),
+      el("ul", {}, (state.lastPlan.diff?.changed_paths || []).map((path) => el("li", { className: "mono" }, path)))) : null));
   return result;
-}
-
-function renderTree() {
-  const mobile = el("select", { id: "programming-section", onChange: (event) => {
-    state.domain = event.target.value; render(); $("#programming-section")?.focus();
-  } }, domains.map((domain) => el("option", { value: domain.id }, domain.title)));
-  mobile.value = state.domain;
-  const tree = el("nav", { className: "domain-nav", "aria-label": "Programming domains" },
-    el("h2", {}, "Radio programming"),
-    el("div", { className: "mobile-domain" }, el("label", { for: "programming-section" }, "Programming section"), mobile));
-  for (const [title, ids] of [
-    ["Codeplug", ["networks", "frequency_lists", "folders", "talkgroups", "scanlists", "contacts", "gateways"]],
-    ["Radio configuration", ["startup", "subscriber", "device", "advanced"]],
-  ]) tree.append(el("details", { open: true }, el("summary", {}, title),
-    ids.map((id) => {
-      const domain = domains.find((item) => item.id === id);
-      return button(domain.title, () => { state.domain = id; render(); }, { "aria-current": state.domain === id ? "true" : "false" });
-    })));
-  return tree;
 }
 
 async function importJsonFile(selected) {
@@ -720,9 +1160,9 @@ async function importJsonFile(selected) {
       draft.validation = validation; state.serverErrors = validation.errors || [];
       setNotice("File rejected by station validation. Your existing draft is preserved.", "error"); render(); return;
     }
-    draft.document = clone(document); changed(); state.rawValues.clear(); state.fieldErrors.clear();
-    location.hash = "programming"; render();
-    setNotice("File opened into local draft only. Validate and review before saving a station revision.", "warning");
+    remember(); draft.document = clone(document); changed(); state.rawValues.clear(); state.fieldErrors.clear();
+    location.hash = "talkgroups"; render();
+    setNotice("File opened into the local draft only. Write to station when ready.", "warning");
   });
 }
 
@@ -736,7 +1176,8 @@ function downloadJson(value, name) { download(JSON.stringify(value, null, 2) + "
 
 function renderHistory() {
   const result = el("div", {}, heading("Messages & calls", "Shared station-owned records, independent of which frontend is connected."));
-  result.append(notice("History is not a live RF control surface. Admission or queuing is not proof of transmission, delivery, or reading."));
+  result.append(el("details", { className: "history-guidance" }, el("summary", {}, "Delivery evidence & shared history"),
+    el("p", {}, "Admission, queuing, local transfer results, and remote reports are different evidence. None alone proves delivery or reading. Read/unread state is shared by all station frontends, not browser-local state or a transmitted remote read receipt.")));
   result.append(el("div", { className: "tabs", "aria-label": "History type" },
     ["messages", "calls"].map((kind) => button(labelize(kind), () => {
       if (state.historyKind === kind) return;
@@ -757,7 +1198,7 @@ function renderHistory() {
     for (const record of records) body.append(state.historyKind === "messages" ? renderMessage(record) : renderCall(record));
     if (!records.length) body.append(empty(`No ${state.historyKind} in this page`, "This is the station's response, not an empty browser-local inbox."));
     result.append(surface(state.historyKind === "messages" ? "Station messages" : "Station call history",
-      "Immutable station ordering; wall time is shown only with clock-quality evidence.", body));
+      "Shared read state and deletion affect all frontends. Wall time includes clock-quality evidence.", body));
     if (state.history.next && !state.historyInvalid) result.append(el("div", { className: "actions" },
       button("Load next page", () => loadHistory(false), { "data-online": true })));
   }
@@ -796,27 +1237,29 @@ function recordActions(record, entity) {
 }
 function renderMessage(record) {
   const body = record.body;
+  const unmatchedReport = body?.kind === "unmatched_tlsds_report";
   const payload = body?.payload || [];
   const previewBytes = payload.slice(0, 2048);
   const hex = previewBytes.map((byte) => byte.toString(16).padStart(2, "0")).join(" ");
   const item = el("article", { className: "history-item" },
     el("div", { className: "history-item-header" },
-      el("div", {}, el("h3", {}, `${labelize(record.direction)} ${body?.group ? "group " : ""}SDS`),
+      el("div", {}, el("h3", {}, unmatchedReport ? "Unmatched received SDS-TL report"
+        : `${labelize(record.direction)} ${body?.group ? "group " : ""}${body?.kind === "status" ? "status" : "SDS"}`),
         el("div", { className: "history-meta" },
           el("span", {}, `Peer ${body?.peer ?? "unknown"}`),
           el("span", {}, `Destination ${body?.destination ?? "unknown"}`),
           el("span", {}, `Station order ${record.sequence}`))),
       el("span", { className: `badge ${record.outbox?.state === "unknown" ? "warning" : ""}` },
-        record.outbox ? outboxLabels[record.outbox.state] || `Unrecognized outcome: ${record.outbox.state}` : record.is_read ? "Read locally" : "Unread")),
+        unmatchedReport ? "Unmatched · not delivery proof" : record.outbox ? outboxLabels[record.outbox.state] || `Unrecognized outcome: ${record.outbox.state}` : record.is_read ? "Read · shared" : "Unread · shared")),
     el("p", { className: "help" }, timeLabel(body?.observed)));
   if (body) {
+    if (unmatchedReport) item.append(el("p", { className: "help" }, `Received report evidence only. Reference ${body.sds_reference ?? "unknown"}; report status ${body.report_status ?? "unknown"}. No outgoing attempt has been matched, and no delivered/read state is inferred.`));
     item.append(el("p", { className: "help" }, `PID ${body.pid ?? "unknown"} · ${body.bit_length} valid bits · network ${body.mcc ?? "?"}/${body.mnc ?? "?"}`),
       el("details", {}, el("summary", {}, "Raw SDS payload"),
         el("pre", { className: "json-view" }, hex || "Empty payload"),
         payload.length > previewBytes.length ? el("p", { className: "help" }, "Preview limited to 2048 bytes. Export the record for the complete original bytes and valid bit length.") : null));
   } else item.append(el("p", { className: "help" }, "Message body unavailable; no text or addressing has been reconstructed."));
-  item.append(el("p", { className: "help" }, "Read/unread is shared local operator state, not a transmitted remote read receipt."),
-    recordActions(record, "message"));
+  item.append(recordActions(record, "message"));
   return item;
 }
 function renderCall(record) {
@@ -888,8 +1331,8 @@ function renderMaintenance() {
     el("p", {}, "Download the complete typed saved revision or local draft. Full radio documents contain device-local identity and hardware configuration; handle them as sensitive programming data, not a portable codeplug."),
     el("div", { className: "actions" },
       button("Export portable codeplug", () => operation(async () => {
-        const saved = await api.request("config.read");
-        downloadJson({ schema_version: saved.document.schema_version, codeplug: saved.document.codeplug }, "magentastation-codeplug.json");
+        const exported = await api.request("maintenance.export", { format: "codeplug_json" });
+        downloadJson(exported.document, "magentastation-codeplug.json");
       }), { "data-online": true }),
       button("Export saved JSON", () => operation(async () => {
         const exported = await api.request("maintenance.export", { format: "station_json" });
@@ -917,12 +1360,12 @@ function renderMaintenance() {
       if (!await confirmAction("Stage legacy import?", "Replace your local radio draft with the station-converted legacy document? Review subscriber/hardware changes, migration warnings, and restart impact before saving.", "Stage import")) return;
       const imported = await api.request("maintenance.import", { format: "legacy_toml", document: await file.text(), base_revision: clone(draft.base) });
       if (!imported.document) throw new StationError("protocol", "The station did not return the typed imported document for review.");
-      draft.document = clone(imported.document); changed();
+      remember(); draft.document = clone(imported.document); changed();
       state.fieldErrors.clear(); state.rawValues.clear();
       if (!draft.staged(imported, draft.generation)) throw new StationError("conflict", "The import base no longer matches this draft.");
       state.serverErrors = imported.validation.errors || [];
-      location.hash = "programming"; render();
-      setNotice((imported.import_warnings || []).join(" ") || "Legacy import staged locally for review. Not saved or applied.", "warning");
+      location.hash = "talkgroups"; render();
+      setNotice((imported.import_warnings || []).join(" ") || "Legacy import loaded into the local draft. Not saved or applied.", "warning");
     }, { draftWrite: true }), { "data-online": true }))));
   grid.append(surface("Configuration import & export", "Readable snapshots are not another live settings store or a database backup.", exportBody));
   grid.append(renderBackups());
@@ -1018,7 +1461,21 @@ function renderRecovery() {
 
 function render() {
   $(".workspace").dataset.area = state.locked ? "locked" : state.area;
-  $("#program-tree").replaceChildren(...(!state.locked && state.area === "programming" ? [renderTree()] : []));
+  $("#module-menu").hidden = state.locked;
+  if (!state.locked) {
+    const menu = $("#module-list");
+    const domain = domains.find((item) => item.id === state.domain);
+    $("#module-name").textContent = domain?.title || "Talkgroups";
+    menu.replaceChildren(...[
+      ["Codeplug", ["talkgroups", "scanlists", "networks", "frequency_lists", "contacts", "gateways"]],
+      ["Radio", ["subscriber", "device", "startup", "advanced"]],
+    ].map(([title, ids]) => el("section", {}, el("h2", {}, title), ids.map((id) =>
+      el("a", { href: `#${id}`, "aria-current": state.area === "programming" && state.domain === id ? "page" : null,
+        onClick: () => {
+          $("#module-menu").open = false;
+          if (location.hash === `#${id}`) { state.area = "programming"; state.domain = id; state.editingGroup = null; render(); }
+        } }, domains.find((item) => item.id === id).title)))));
+  }
   if (state.locked) return;
   fieldId = 0;
   $("#content").setAttribute("aria-busy", String(state.loading));
@@ -1032,7 +1489,15 @@ function render() {
 }
 function route() {
   const hash = location.hash.slice(1);
-  state.area = ["overview", "programming", "history", "maintenance"].includes(hash) ? hash : "programming";
+  if (domains.some((domain) => domain.id === hash)) {
+    state.area = "programming";
+    state.domain = hash === "folders" ? "talkgroups" : hash;
+    state.editingGroup = null;
+  } else {
+    state.area = ["overview", "history", "maintenance"].includes(hash) ? hash : "programming";
+    if (state.area === "programming") state.domain = "talkgroups";
+  }
+  $("#module-menu").open = false;
   render();
 }
 
@@ -1090,6 +1555,14 @@ $("#disconnect").addEventListener("click", () => {
   $("#credential").focus();
 });
 window.addEventListener("hashchange", route);
+window.addEventListener("keydown", (event) => {
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k" && !state.locked && !$("#editor-dialog").open) {
+    event.preventDefault();
+    if (state.area !== "programming" || state.domain !== "talkgroups") { location.hash = "talkgroups"; }
+    else if (state.editingGroup) { state.editingGroup = null; render(); }
+    setTimeout(() => $("#find-folders")?.focus(), 0);
+  }
+});
 window.addEventListener("beforeunload", (event) => {
   if (!draft.dirty && !state.fieldErrors.size) return;
   event.preventDefault(); event.returnValue = "";

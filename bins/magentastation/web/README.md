@@ -1,4 +1,4 @@
-# Device-hosted programming and status
+# Device-hosted codeplug and status
 
 These are embedded static assets for the MagentaStation host, not a standalone
 frontend service. The device needs no Node.js, CDN, framework, or build step.
@@ -18,24 +18,43 @@ JavaScript cannot override an untrusted device certificate.
 
 The editor opens **saved**, not active, programming. Structured forms edit a
 local draft with immutable object IDs, explicit ordering, and reference checks.
-Programming is the default workspace: a codeplug tree, searchable alias/identity
-table, and a selected object's property pane. Use the list's Up/Down keys to
-select records. Duplicate assigns a new internal stable ID but does not invent
-a new GSSI/ISSI; resolve identity uniqueness before saving.
+Talkgroups is the default section. Its independently scrollable, searchable
+folder navigator supports large codeplugs without expanding a tree. Folder
+search and talkgroup search are separate; filtering never changes membership
+or silently changes the open folder. Enter opens a folder search result,
+Up/Down navigates results, Escape clears the filter, and Ctrl/Cmd+K focuses
+folder search. Browse all provides a larger folder picker.
+
+Edit talkgroup names and GSSIs in place. Add existing moves canonical groups
+into the current folder without copying identities or breaking references.
+Selection actions, drag-and-drop, and Up/Down reorder controls support moves;
+removing to Unfiled keeps the group. Deleting a folder explicitly keeps its
+members in Unfiled. Deleting a canonical talkgroup refuses dangling
+scanlist/startup references. Undo restores local edits. Properties and the
+other codeplug/radio sections remain available on demand.
 Startup affiliation defaults are separate from remembered operator intent and
 actual radio affiliations.
 
-The compact toolbar separates **Read radio** (read latest saved programming),
-**Open file** (local draft), **Save file** (export only), **Validate & review**,
-**Save revision** (durable CAS), and **Apply saved** (explicit activation).
-
-Use **Validate & review**, inspect field diagnostics, changed paths, and restart
-impact, then **Save validated revision**. Save uses the original complete
-`RevisionToken` as a compare-and-swap precondition. It changes neither
-boot-selected nor active programming. **Apply saved revision** separately
-selects the exact immutable revision. It refuses to force disruption of an active
-call. Only the server's live initialization evidence establishes active state;
+**Write to station** is one explicit operator command. It validates/stages the
+complete draft, commits with the original full `RevisionToken` as a CAS
+precondition, and applies the exact acknowledged saved revision. Ordinary
+metadata edits need no confirmation wizard. A required engine start/restart
+gets one warning before commit; the browser never forces active-call
+disruption. Save and Apply remain separate backend operations and outcomes.
+Only the server's live initialization evidence establishes active state;
 network registration is separate.
+
+If Save succeeds but Apply is refused, the UI reports **saved, not active**.
+A retry with no local edits applies that pinned acknowledged revision, even if
+another frontend has since saved something newer; it does not create another
+revision or silently retarget. A timeout is uncertain, not failure-shaped
+rollback: refresh authoritative state before retrying. No write is replayed
+automatically. Saved, editing, boot-selected, active, and applying revisions
+remain available in the state disclosure and Status workspace.
+
+The File menu provides explicit read/open/export and an advanced
+**Save revision only (no Apply)** operation. File export never activates radio
+settings. Import replaces only the local draft until Write.
 
 Conflicts never overwrite another frontend's changes. Export the local draft,
 reload the latest saved document, and reapply changes deliberately. Drafts

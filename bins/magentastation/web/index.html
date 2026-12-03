@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
   <meta name="referrer" content="no-referrer">
-  <title>MagentaStation · Programming &amp; status</title>
+  <title>MagentaStation · Codeplug &amp; status</title>
   <link rel="icon" href="/magentastation.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/styles.css">
   <script type="module" src="/app.js"></script>
@@ -13,30 +13,25 @@
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
   <header class="topbar">
-    <a class="brand" href="#programming" aria-label="MagentaStation programming">
+    <a class="brand" href="#talkgroups" aria-label="MagentaStation talkgroups">
       <img src="/magentastation.svg" width="38" height="38" alt="">
-      <span>MagentaStation<small>Programming &amp; status</small></span>
+      <span>MagentaStation</span>
     </a>
+    <details id="module-menu" class="module-menu" hidden>
+      <summary id="module-name">Talkgroups</summary>
+      <nav id="module-list" class="module-list" aria-label="Codeplug and radio sections"></nav>
+    </details>
+    <nav id="main-nav" class="area-nav" aria-label="Product areas">
+      <a href="#overview">Status &amp; health</a>
+      <a href="#history">Messages &amp; calls</a>
+      <a href="#maintenance">Maintenance</a>
+    </nav>
     <div class="connection-tools">
       <span id="connection" class="connection" role="status">Not connected</span>
       <button id="disconnect" class="quiet" type="button" hidden>Lock</button>
     </div>
   </header>
-  <nav id="main-nav" class="area-nav" aria-label="Product areas">
-    <a href="#programming" aria-current="page">Programming</a>
-    <a href="#overview">Status &amp; health</a>
-    <a href="#history">Messages &amp; calls</a>
-    <a href="#maintenance">Maintenance</a>
-  </nav>
   <div class="workspace" data-area="locked">
-    <aside class="navigation" aria-label="Codeplug navigation">
-      <div id="program-tree"></div>
-      <div class="navigation-note">
-        <strong>Device management</strong>
-        <p>Saving programming does not change the running radio. Apply a saved revision explicitly.</p>
-        <span>No browser voice or PTT</span>
-      </div>
-    </aside>
     <main id="main" tabindex="-1">
       <noscript><div class="notice error">JavaScript is required for the device editor. No configuration has been changed.</div></noscript>
       <section id="auth" class="auth-panel" aria-labelledby="auth-title">
@@ -72,6 +67,9 @@
         <button id="confirmation-accept" class="primary" value="confirm">Confirm</button>
       </div>
     </form>
+  </dialog>
+  <dialog id="editor-dialog" aria-labelledby="editor-dialog-title">
+    <div id="editor-dialog-body"></div>
   </dialog>
   <div id="announcer" class="sr-only" role="status" aria-live="polite"></div>
 </body>

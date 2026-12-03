@@ -24,6 +24,20 @@ export function fixtureDocument() {
     },
   };
 }
+export function largeFixtureDocument() {
+  const document = fixtureDocument();
+  document.codeplug.talkgroups.push(
+    { id: "command", name: "Test command", order: 10, gssi: 102, folder: "work", class_of_usage_hint: null },
+    { id: "operations", name: "Test operations", order: 20, gssi: 103, folder: "work", class_of_usage_hint: null },
+  );
+  for (let index = 1; index < 200; index++) {
+    const label = String(index).padStart(3, "0");
+    const folder = { id: `district-${label}`, name: `District ${label} operations and coordination`, order: index * 10 };
+    document.codeplug.folders.push(folder);
+    document.codeplug.talkgroups.push({ id: `district-group-${label}`, name: `District ${label} dispatch`, gssi: 1000 + index, folder: folder.id, order: 0, class_of_usage_hint: null });
+  }
+  return document;
+}
 export function fixtureStatus() {
   return {
     host_lifetime: "TEST_FIXTURE_NOT_RADIO",
@@ -56,4 +70,86 @@ export function fixtureCalls() {
   return [
     { id: "fixture-call", sequence: 3, version: 1, body: { direction: "incoming", kind: "group", peer: null, group: 101, started: fixtureTime, connected: null, ended: null, end_reason: null, interrupted: true, live_call_id: 1, engine_generation: "fixture-1" }, deleted: false },
   ];
+}
+export async function installStationFixture(page, name) {
+  const document = largeFixtureDocument();
+  const fixture = {
+    requests: [], saved: document, revision: token(1), revisionNumber: 1, boot: token(1),
+    staged: null, active: { revision: token(1), engine_loaded_revision: token(1), engine_fingerprint: "test-fingerprint", engine_generation: 1, initialized_ms: 10 },
+    conflict: false, restart: false, busyApply: false, socket: null, expiredCursor: false, backups: [],
+    messages: fixtureMessages(), calls: fixtureCalls(),
+    sequence: 0,
+  };
+  fixture.messages.push({
+    id: "fixture-unmatched-report", sequence: 3, version: 1, direction: "incoming", is_read: false, deleted: false, outbox: null,
+    body: { peer: 100002, destination: null, group: false, mcc: null, mnc: null, pid: null, payload: [1, 2], bit_length: 16,
+      observed: fixtureTime, kind: "unmatched_tlsds_report", sds_reference: 7, report_status: 2 },
+  });
+  const same = (left, right) => left.store_id === right.store_id && left.recovery_epoch === right.recovery_epoch && left.revision_id === right.revision_id;
+  await page.routeWebSocket("**/ms", (socket) => {
+    fixture.socket = socket;
+    fixture.sequence = 0;
+    fixture.notify = (event = "configuration") => socket.send(JSON.stringify({ type: "event", sequence: ++fixture.sequence, event, payload: {} }));
+    socket.onMessage((raw) => {
+      const request = JSON.parse(raw);
+      fixture.requests.push(request);
+      const send = (value) => socket.send(JSON.stringify(value));
+      const status = () => { const result = fixtureStatus(); result.engine.active = fixture.active; return result; };
+      if (request.type === "hello") {
+        if (request.token !== "fixture-only-credential") { send({ type: "error", code: "unauthorized", message: "Synthetic rejected credential" }); return; }
+        send({ type: "welcome", version: 1, session: `fixture-${name}`, host_lifetime: "TEST_FIXTURE_NOT_RADIO", roles: ["management"], capabilities: {}, max_message_bytes: 1048576, heartbeat_seconds: 5, timeout_seconds: 15 });
+        send({ type: "snapshot", sequence: 0, status: status(), health: fixtureHealth() }); return;
+      }
+      let result;
+      const error = (code, message, details) => send({ type: "response", id: request.id, error: { code, message, details } });
+      switch (request.op) {
+        case "host.status": result = status(); break;
+        case "host.health": result = fixtureHealth(); break;
+        case "operator.read": result = fixtureOperator(); break;
+        case "config.read": result = { revision: fixture.revision, document: fixture.saved, boot_selected: fixture.boot, active: fixture.active, applying: null, last_good: token(1) }; break;
+        case "config.validate": result = { valid: true, errors: [], warnings: [], engine_fingerprint: "test-fingerprint", restart_required: fixture.restart }; break;
+        case "config.stage":
+          if (fixture.conflict || !same(request.args.base_revision, fixture.revision)) { error("conflict", "Another test editor saved."); return; }
+          fixture.staged = structuredClone(request.args.document);
+          result = { stage_id: "fixture-stage", base_revision: request.args.base_revision, validation: { valid: true, errors: [], warnings: [], engine_fingerprint: "test-fingerprint", restart_required: fixture.restart }, diff: { changed_paths: ["codeplug.talkgroups"] }, restart_required: fixture.restart }; break;
+        case "config.commit":
+          if (!same(request.args.expected_revision, fixture.revision)) { error("conflict", "Saved head changed."); return; }
+          fixture.saved = structuredClone(fixture.staged); fixture.revision = token(++fixture.revisionNumber);
+          result = { revision: fixture.revision, document: fixture.saved }; break;
+        case "config.apply":
+          if (fixture.busyApply) { error("busy", "An active call prevents Apply."); return; }
+          fixture.active = { ...fixture.active, revision: request.args.revision }; fixture.boot = request.args.revision;
+          result = { revision: request.args.revision, operation_id: "test-apply", state: "active" }; break;
+        case "history.page": {
+          const rows = request.args.entity === "message" ? fixture.messages : fixture.calls;
+          const start = request.args.after ? rows.findIndex((row) => row.id === request.args.after.id) + 1 : 0;
+          const records = rows.slice(start, start + 1);
+          result = { records, boundary: { store_id: "test-store", recovery_epoch: "test-epoch", entity: request.args.entity, max_sequence: 3, journal_high_water: 3 },
+            next: start + 1 < rows.length ? { sequence: records[0].sequence, id: records[0].id } : null }; break;
+        }
+        case "history.changes":
+          if (fixture.expiredCursor) { error("resync_required", "Synthetic expired cursor"); return; }
+          result = { entries: [], next: request.args.cursor, has_more: false, lower_cursor: request.args.cursor, head_cursor: request.args.cursor }; break;
+        case "history.read": {
+          const row = fixture.messages.find((row) => row.id === request.args.id);
+          if (request.args.expected_version !== row.version) { error("conflict", "Version changed"); return; }
+          row.is_read = request.args.is_read; row.version++; result = row; break;
+        }
+        case "history.delete": {
+          const rows = request.args.entity === "message" ? fixture.messages : fixture.calls;
+          const row = rows.find((row) => row.id === request.args.id);
+          if (request.args.expected_version !== row.version) { error("conflict", "Version changed"); return; }
+          row.deleted = true; row.body = null; row.version++; result = row; break;
+        }
+        case "maintenance.export": result = { format: request.args.format, document: fixture.saved, revision: fixture.revision }; break;
+        case "maintenance.backup":
+          fixture.backups.push({ id: "test-backup", bytes: 102400 }); result = fixture.backups[0]; break;
+        case "maintenance.list_backups": result = { backups: fixture.backups }; break;
+        default: error("unsupported", `No synthetic test handler for ${request.op}`); return;
+      }
+      send({ type: "response", id: request.id, result });
+      if (request.op === "config.commit" || request.op === "config.apply") fixture.notify(request.op === "config.commit" ? "configuration" : "engine");
+    });
+  });
+  return fixture;
 }
