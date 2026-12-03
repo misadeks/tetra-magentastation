@@ -60,7 +60,7 @@ export class AddressBook {
       control.disabled = this.importing || !this.api.connected || this.scopeChanged || !this.scope || !this.imports.some((item) => item.state === "pending" || item.state === "error");
     }
     const label = document.querySelector("#contact-edit-state");
-    if (label && entry) label.textContent = entry.saving ? "Saving…" : entry.uncertain ? "Save not confirmed"
+    if (label && entry) label.textContent = entry.saving ? "Working…" : entry.uncertain ? "Save not confirmed"
       : entry.conflict ? "Changed on the station" : this.dirty(entry) ? "Unsaved contact" : "Contact saved";
   }
   onReconnect() {
@@ -108,6 +108,7 @@ export class AddressBook {
         revision ? this.api.request("config.read", { revision: clone(revision) }).then(
           (result) => ({ result }), (error) => ({ error })) : Promise.resolve(null),
       ]);
+      if (this.scopeChanged && !resetScope) return;
       const scopeChanged = this.scope && !sameScope(this.scope, page.scope);
       this.scope = clone(page.scope);
       this.scopeChanged = false;
@@ -121,7 +122,7 @@ export class AddressBook {
       this.loaded = true;
       if (scopeChanged) for (const entry of this.edits.values()) entry.conflict = true;
       const entry = this.edits.get(this.selected);
-      if (entry && entry.version > 0 && !scopeChanged) {
+      if (entry && entry.version > 0 && !scopeChanged && !entry.saving) {
         const record = await this.api.request("contacts.get", { id: entry.draft.id });
         this.records.set(record.contact.id, record);
         if (entry.uncertain && entry.sent && sameScope(entry.scope, this.scope) && sameDocument(record.contact, entry.sent)) {
@@ -204,8 +205,9 @@ export class AddressBook {
   }
   async reloadSelected() {
     const entry = this.edits.get(this.selected);
-    if (!entry) return;
+    if (!entry || entry.saving) return;
     if (this.dirty(entry) && !await this.ui.confirm("Discard contact edits?", "Reload this contact from the station and discard your unsaved edits?", "Reload contact", true)) return;
+    entry.saving = true; this.syncControls();
     try {
       await this.load({ resetScope: this.scopeChanged });
       if (this.scopeChanged) return;
@@ -213,17 +215,20 @@ export class AddressBook {
       this.records.set(record.contact.id, record); this.edits.set(record.contact.id, this.makeEntry(record));
       this.redraw();
     } catch (error) { this.notify(explainError(error), "error"); }
+    finally { entry.saving = false; this.redraw(); }
   }
   async remove() {
     const entry = this.edits.get(this.selected);
-    if (!entry) return;
+    if (!entry || entry.saving) return;
     if (!entry.version) { this.edits.delete(entry.draft.id); this.selected = null; this.redraw(); return; }
     if (!await this.ui.confirm("Delete contact?", "Delete this contact from the station's address book for every app? Unsaved edits to it will not be saved.", "Delete contact", true)) return;
+    entry.saving = true; this.syncControls();
     try {
       await this.api.request("contacts.delete", { scope: clone(entry.scope), id: entry.draft.id, expected_version: entry.version });
-      this.records.delete(entry.draft.id); this.edits.delete(entry.draft.id); this.selected = null; this.redraw();
+      this.records.delete(entry.draft.id); this.edits.delete(entry.draft.id); this.selected = null;
       this.notify("Contact deleted.", "success");
-    } catch (error) { if (error.code === "conflict") entry.conflict = true; this.notify(explainError(error), "error"); this.redraw(); }
+    } catch (error) { if (error.code === "conflict") entry.conflict = true; this.notify(explainError(error), "error"); }
+    finally { entry.saving = false; this.redraw(); }
   }
   field(field, entry) {
     const { el } = this.ui;

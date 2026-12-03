@@ -66,6 +66,8 @@ try {
     const deletion = await api.request("contacts.delete", { scope: book.scope, id: newContact.id, expected_version: updated.version });
     deleted = true;
     assert.equal(deletion.deleted, true);
+    await assert.rejects(api.request("contacts.save", { scope: book.scope, expected_version: 0, contact: newContact }), (error) => error.code === "conflict");
+    await assert.rejects(api.request("contacts.save", { scope: book.scope, expected_version: created.version, contact: newContact }), (error) => error.code === "conflict");
     assert.ok(sameRevision((await api.request("config.read")).revision, saved.revision), "Contact writes must not create radio revisions");
   } finally {
     if (created && !deleted) {

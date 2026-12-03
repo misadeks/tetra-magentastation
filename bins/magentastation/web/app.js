@@ -975,8 +975,6 @@ function renderRecords(domain) {
   };
   const addControls = domain.id === "frequency_lists" ? [
     button("Add list", () => add("list")), button("Add range", () => add("range")),
-  ] : domain.id === "contacts" ? [
-    button("Add ISSI contact", () => add("issi")), button("Add external", () => add("external")),
   ] : [button(`Add ${domain.singular}`, () => add())];
   const body = el("div", {});
   if (domain.id === "networks") body.append(el("div", { className: "surface-body" },
@@ -985,7 +983,7 @@ function renderRecords(domain) {
     fieldControl({ path: "codeplug.acquisition", label: "Acquisition order", type: "refs", source: "frequency_lists", ordered: true,
       orderLabel: "acquisition order", help: "Only selected lists are used for acquisition, in this order. Adding a list does not silently activate it." }, draft.document)));
   if (!rows.length) body.append(empty(`No ${domain.id.replaceAll("_", " ")} programmed`,
-    `Add a ${domain.singular} to the local draft. Validate and save when ready.`));
+    `Add a ${domain.singular}, then Write to station when ready.`));
   const sorted = ordered(rows);
   const selected = sorted.find((row) => row.id === state.selections.get(domain.id)) || sorted[0];
   if (selected) {

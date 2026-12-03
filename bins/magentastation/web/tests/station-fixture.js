@@ -89,6 +89,7 @@ export async function installStationFixture(page, name) {
     storageFault: false, engineWarnings: [],
     allowInitialize: false, engineStopped: false,
     contacts: new Map(fixtureContacts().map((record) => [record.contact.id, record])),
+    contactTombstones: new Map(),
     contactScope: { store_id: "test-store", recovery_epoch: "test-epoch" },
     documents: new Map([[token(1).revision_id, structuredClone(document)]]),
     operator: fixtureOperator(),
@@ -175,16 +176,19 @@ export async function installStationFixture(page, name) {
         case "contacts.save": {
           const { contact, expected_version: expected } = request.args;
           const record = fixture.contacts.get(contact.id);
-          if (!currentScope(request.args.scope) || (record?.version || 0) !== expected) { error("conflict", "Contact version changed."); return; }
+          const currentVersion = record?.version || fixture.contactTombstones.get(contact.id) || 0;
+          if (!currentScope(request.args.scope) || currentVersion !== expected) { error("conflict", "Contact version changed."); return; }
           const route = contactRoute(contact);
           if (route) { error(route.code, route.message); return; }
-          result = { contact: structuredClone(contact), version: (record?.version || 0) + 1, route_error: null };
+          result = { contact: structuredClone(contact), version: currentVersion + 1, route_error: null };
+          fixture.contactTombstones.delete(contact.id);
           fixture.contacts.set(contact.id, structuredClone(result)); break;
         }
         case "contacts.delete": {
           const record = fixture.contacts.get(request.args.id);
           if (!currentScope(request.args.scope) || !record || record.version !== request.args.expected_version) { error("conflict", "Contact version changed."); return; }
           fixture.contacts.delete(record.contact.id);
+          fixture.contactTombstones.set(record.contact.id, record.version + 1);
           if (fixture.operator.state.selected_contact === record.contact.id) {
             fixture.operator.state.selected_contact = null; fixture.operator.version++;
           }
