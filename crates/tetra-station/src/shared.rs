@@ -39,15 +39,33 @@ pub enum Direction {
     Outgoing,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageKind {
+    #[default]
+    Unspecified,
+    Unitdata,
+    Status,
+    SdsTl,
+    /// Received report evidence without an unambiguous durable-attempt association.
+    UnmatchedTlsdsReport,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MessageBody {
+    #[serde(default)]
+    pub kind: MessageKind,
     pub peer: Option<u32>,
     pub destination: Option<u32>,
     pub group: bool,
     pub mcc: Option<u16>,
     pub mnc: Option<u16>,
     pub pid: Option<u8>,
+    #[serde(default)]
+    pub sds_reference: Option<u8>,
+    #[serde(default)]
+    pub report_status: Option<u8>,
     pub payload: Vec<u8>,
     pub bit_length: u32,
     pub observed: EventTime,
@@ -350,6 +368,13 @@ fn validate_time(time: &EventTime) -> Result<()> {
 }
 fn validate_message(body: &MessageBody) -> Result<()> {
     validate_time(&body.observed)?;
+    if body.sds_reference.is_some() && !matches!(body.kind, MessageKind::SdsTl | MessageKind::UnmatchedTlsdsReport)
+        || body.report_status.is_some() && body.kind != MessageKind::UnmatchedTlsdsReport
+    {
+        return Err(invalid(
+            "SDS reference/report metadata requires the corresponding typed message kind",
+        ));
+    }
     if body.bit_length > 2047
         || body.payload.len() != body.bit_length.div_ceil(8) as usize
         || body.peer.is_some_and(|v| v > 0xff_ffff)
@@ -463,19 +488,28 @@ impl Store {
     pub fn submit_outgoing(&mut self, key: &SubmissionKey, body: &MessageBody) -> Result<MessageRecord> {
         check_key(&key.key)?;
         validate_message(body)?;
-        let payload_digest = format!(
-            "{:x}",
-            Sha256::digest(serde_json::to_vec(&(
-                body.peer,
-                body.destination,
-                body.group,
-                body.mcc,
-                body.mnc,
-                body.pid,
-                &body.payload,
-                body.bit_length
-            ))?)
+        if body.kind == MessageKind::UnmatchedTlsdsReport {
+            return Err(invalid(
+                "unmatched TLSDS reports are incoming observation evidence, not outgoing submissions",
+            ));
+        }
+        let payload_identity = (
+            body.peer,
+            body.destination,
+            body.group,
+            body.mcc,
+            body.mnc,
+            body.pid,
+            &body.payload,
+            body.bit_length,
         );
+        // Keep pre-kind unspecified receipts retryable without aliasing newly typed submissions.
+        let identity_bytes = if body.kind == MessageKind::Unspecified && body.sds_reference.is_none() && body.report_status.is_none() {
+            serde_json::to_vec(&payload_identity)?
+        } else {
+            serde_json::to_vec(&(payload_identity, body.kind, body.sds_reference, body.report_status))?
+        };
+        let payload_digest = format!("{:x}", Sha256::digest(identity_bytes));
         let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let epoch: String = tx.query_row("SELECT submission_epoch FROM identity WHERE singleton=1", [], |r| r.get(0))?;
         if epoch != key.epoch {

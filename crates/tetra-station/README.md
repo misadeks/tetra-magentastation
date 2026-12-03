@@ -108,6 +108,14 @@ Creation sequences, not UTC or protocol IDs, order history. Call IDs and eight-b
 SDS references are correlation evidence only. Configuration rollback does not
 touch these tables.
 
+Message bodies carry a typed `kind` (`unspecified`, `unitdata`, `status`,
+`sds_tl` or `unmatched_tlsds_report`) separately from payload bytes. Optional
+`sds_reference` and `report_status` retain received transport evidence without
+claiming a matched attempt or delivered/read outcome. Older bodies deserialize
+as `unspecified` with no transport metadata. Unmatched reports cannot be submitted
+to the outbox. Submission deduplication includes kind and transport semantics;
+retrying an older unspecified receipt retains its original identity.
+
 `submit_outgoing` commits a message, outbox receipt and journal delta before
 returning queued acceptance. Its submission key is scoped to the advertised
 submission epoch. Identical address/payload bytes return the original record,

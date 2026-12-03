@@ -11,12 +11,15 @@ fn time() -> EventTime {
 }
 fn body() -> MessageBody {
     MessageBody {
+        kind: MessageKind::Unspecified,
         peer: Some(42),
         destination: Some(123),
         group: false,
         mcc: None,
         mnc: None,
         pid: Some(130),
+        sds_reference: None,
+        report_status: None,
         payload: vec![0x41],
         bit_length: 8,
         observed: time(),
@@ -395,4 +398,52 @@ fn unbound_database_adoption_quarantines_queued_sends_conservatively() {
     let adopted = Store::adopt(&dir.path().join("station.db"), &dir.path().join("binding")).unwrap();
     assert_eq!(adopted.message(&message.id).unwrap().outbox.unwrap().state, OutboxState::Unknown);
     assert!(adopted.queued_outgoing(10).unwrap().is_empty());
+}
+
+#[test]
+fn typed_message_metadata_roundtrips_and_older_bodies_remain_unspecified() {
+    let (_dir, mut store) = setup();
+    let mut report = body();
+    report.kind = MessageKind::UnmatchedTlsdsReport;
+    report.sds_reference = Some(7);
+    report.report_status = Some(2);
+    let observed = store.append_incoming(&report).unwrap();
+    assert_eq!(store.message(&observed.id).unwrap().body, Some(report.clone()));
+    assert!(matches!(
+        store.submit_outgoing(&submission(&store), &report),
+        Err(Error::Validation(_))
+    ));
+    let mut untyped = serde_json::to_value(body()).unwrap();
+    let object = untyped.as_object_mut().unwrap();
+    object.remove("kind");
+    object.remove("sds_reference");
+    object.remove("report_status");
+    assert_eq!(serde_json::from_value::<MessageBody>(untyped).unwrap(), body());
+    report.kind = MessageKind::Unitdata;
+    assert!(store.append_incoming(&report).is_err());
+    report.kind = MessageKind::SdsTl;
+    assert!(store.append_incoming(&report).is_err());
+    report.report_status = None;
+    store.append_incoming(&report).unwrap();
+}
+
+#[test]
+fn submission_identity_includes_message_kind_and_transport_reference() {
+    let (_dir, mut store) = setup();
+    let key = submission(&store);
+    let accepted = store.submit_outgoing(&key, &body()).unwrap();
+    let mut typed = body();
+    typed.kind = MessageKind::Unitdata;
+    assert!(matches!(store.submit_outgoing(&key, &typed), Err(Error::Conflict)));
+    let next = SubmissionKey {
+        key: "typed-reference".into(),
+        ..key.clone()
+    };
+    typed.kind = MessageKind::SdsTl;
+    typed.sds_reference = Some(1);
+    let original = store.submit_outgoing(&next, &typed).unwrap();
+    assert_eq!(store.submit_outgoing(&next, &typed).unwrap().id, original.id);
+    typed.sds_reference = Some(2);
+    assert!(matches!(store.submit_outgoing(&next, &typed), Err(Error::Conflict)));
+    assert_eq!(store.submit_outgoing(&key, &body()).unwrap().id, accepted.id);
 }
