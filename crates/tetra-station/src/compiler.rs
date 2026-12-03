@@ -1,12 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use tetra_config::magentastation as old;
 
 use crate::{Result, invalid, model::*};
-
-pub const COMPILER_VERSION: &str = "tetra-station-engine/2";
 
 /// Deployment constraints are trusted host input, not remotely editable programming.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -50,8 +47,8 @@ impl TargetProfile {
 pub struct CompiledStation {
     /// Internal adapter format only. It never contains host credentials or listener policy.
     pub engine_toml: String,
-    pub engine_fingerprint: String,
-    pub compiler_version: String,
+    /// Normalized radio settings for ordinary value comparison; not persisted or hashed.
+    pub engine_settings: serde_json::Value,
     pub target: TargetProfile,
     pub scan_candidates_hz: Vec<u32>,
     pub initial_groups: Vec<u32>,
@@ -72,6 +69,12 @@ pub struct ImportResult {
     pub warnings: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PortableImportResult {
+    pub codeplug: Codeplug,
+    pub warnings: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkDuplex {
@@ -84,11 +87,8 @@ pub struct NetworkDuplex {
 #[serde(deny_unknown_fields)]
 pub struct EffectiveStation {
     pub engine_toml: String,
-    /// Ready/init evidence must match this fingerprint, not programming-only compile output.
-    pub engine_fingerprint: String,
-    /// Separate identity for initialized desired radio intent; never a restart classifier.
-    pub initialization_fingerprint: String,
-    pub programming_fingerprint: String,
+    /// Compare with the running engine's settings in host RAM to decide whether restart is needed.
+    pub engine_settings: serde_json::Value,
     pub network_duplex: Vec<NetworkDuplex>,
     pub startup_operator: crate::shared::OperatorState,
     pub initial_groups: Vec<u32>,
@@ -555,14 +555,13 @@ pub fn compile(document: &StationDocument, target: &TargetProfile) -> Result<Com
         .collect();
     let scanlists: Vec<_> = cfg.codeplug.scanlists.iter().map(|s| (&s.name, &s.talkgroups)).collect();
     let semantics = serde_json::json!({
-        "compiler":COMPILER_VERSION,"target":target,"subscriber":document.subscriber,
+        "target":target,"subscriber":document.subscriber,
         "seeds":seed,"duplex":network_duplex(document),
         "home":[home.mcc,home.mnc],"networks":networks,"candidates":candidates,
         "groups":groups,"scanlists":scanlists,
         "base_groups":base_policy,
         "base_enabled_scanlists":cp.startup.enabled_scanlists.iter().collect::<BTreeSet<_>>()
     });
-    let engine_fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(&semantics)?));
     let mut warnings = Vec::new();
     if cp.networks.iter().any(|n| n.priority_hint != 0)
         || cp.frequency_lists.iter().any(|f| f.dwell_ms_hint != 1000)
@@ -576,8 +575,7 @@ pub fn compile(document: &StationDocument, target: &TargetProfile) -> Result<Com
     }
     Ok(CompiledStation {
         engine_toml: old::to_toml_string(&cfg).map_err(invalid)?,
-        engine_fingerprint,
-        compiler_version: COMPILER_VERSION.into(),
+        engine_settings: semantics,
         target: target.clone(),
         scan_candidates_hz: candidates,
         initial_groups,
@@ -735,7 +733,7 @@ pub fn resolve_startup(
     Ok((state, warning.into_iter().collect()))
 }
 
-/// Materialize real host hardware and resolved startup intent. Only this effective digest can fence Ready.
+/// Materialize real host hardware and resolved cold-start intent.
 pub fn materialize_engine(
     document: &StationDocument,
     target: &TargetProfile,
@@ -799,20 +797,10 @@ pub fn materialize_with_intent(
         }),
     };
     cfg.validate().map_err(invalid)?;
-    let semantics = serde_json::json!({"compiler":COMPILER_VERSION,"programming":programming.engine_fingerprint,"host_device":device});
-    let fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(&semantics)?));
-    let initialization = serde_json::json!({
-    "radio":fingerprint,"initial_groups":compiled.initial_groups,
-    "enabled_scanlists":startup_operator.enabled_scanlists.iter().collect::<BTreeSet<_>>(),
-    "manual_talkgroups":startup_operator.manual_talkgroups.iter().collect::<BTreeSet<_>>(),
-    "selection_mode":startup_operator.selection_mode,
-    });
-    let initialization_fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(&initialization)?));
+    let engine_settings = serde_json::json!({"programming":programming.engine_settings,"host_device":device});
     Ok(EffectiveStation {
         engine_toml: old::to_toml_string(&cfg).map_err(invalid)?,
-        engine_fingerprint: fingerprint,
-        initialization_fingerprint,
-        programming_fingerprint: programming.engine_fingerprint,
+        engine_settings,
         network_duplex: network_duplex(document),
         startup_operator,
         initial_groups: compiled.initial_groups,
@@ -1110,10 +1098,42 @@ pub fn migrate_document_v1(text: &str) -> Result<ImportResult> {
     let host_device: DeviceConfig = serde_json::from_value(device)?;
     validate_device(&host_device, &TargetProfile::default())?;
     root.insert("schema_version".into(), DOCUMENT_VERSION.into());
-    let cp = root
-        .get_mut("codeplug")
-        .and_then(serde_json::Value::as_object_mut)
-        .ok_or_else(|| invalid("v1 codeplug missing"))?;
+    let cp = root.get_mut("codeplug").ok_or_else(|| invalid("v1 codeplug missing"))?;
+    migrate_codeplug_value(cp)?;
+    let document: StationDocument = serde_json::from_value(value)?;
+    compile(&document, &TargetProfile::default())?;
+    Ok(ImportResult {
+        document,
+        host_device: Some(host_device),
+        warnings: vec![
+            "v1 hardware extracted as host_device; host TOML must explicitly adopt it".into(),
+            "v1 global duplex copied explicitly into every network; stable IDs and empty startup choices preserved".into(),
+        ],
+    })
+}
+
+/// Convert only portable programming; the host validates it against the real base subscriber/target.
+pub fn migrate_codeplug_v1(text: &str) -> Result<PortableImportResult> {
+    if text.len() > MAX_DOCUMENT_BYTES {
+        return Err(crate::Error::Quota("v1 codeplug bytes"));
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct LegacyPortable {
+        schema_version: u32,
+        codeplug: serde_json::Value,
+    }
+    let mut portable: LegacyPortable = serde_json::from_str(text)?;
+    if portable.schema_version != 1 {
+        return Err(invalid("expected explicit portable codeplug version 1"));
+    }
+    migrate_codeplug_value(&mut portable.codeplug)?;
+    Ok(PortableImportResult {codeplug:serde_json::from_value(portable.codeplug)?,
+        warnings:vec!["v1 global duplex copied into every network; validate this codeplug with the station's real subscriber and target before saving".into()]})
+}
+
+fn migrate_codeplug_value(value: &mut serde_json::Value) -> Result<()> {
+    let cp = value.as_object_mut().ok_or_else(|| invalid("v1 codeplug missing"))?;
     let duplex = cp.remove("duplex").unwrap_or_else(|| serde_json::json!({}));
     let networks = cp
         .get_mut("networks")
@@ -1131,14 +1151,5 @@ pub fn migrate_document_v1(text: &str) -> Result<ImportResult> {
         }
         fields.insert("duplex".into(), duplex.clone());
     }
-    let document: StationDocument = serde_json::from_value(value)?;
-    compile(&document, &TargetProfile::default())?;
-    Ok(ImportResult {
-        document,
-        host_device: Some(host_device),
-        warnings: vec![
-            "v1 hardware extracted as host_device; host TOML must explicitly adopt it".into(),
-            "v1 global duplex copied explicitly into every network; stable IDs and empty startup choices preserved".into(),
-        ],
-    })
+    Ok(())
 }

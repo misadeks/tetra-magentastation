@@ -46,7 +46,7 @@ attach_groups=[0,25]
 }
 
 #[test]
-fn fingerprints_separate_metadata_from_engine_semantics() {
+fn settings_comparison_separates_metadata_from_engine_semantics() {
     let mut doc = document();
     doc.codeplug.folders.push(Folder {
         id: "f".into(),
@@ -57,17 +57,17 @@ fn fingerprints_separate_metadata_from_engine_semantics() {
     doc.codeplug.folders[0].name = "After".into();
     doc.codeplug.features.home_display = Some(HomeDisplay { enabled: true, pid: 130 });
     assert_eq!(
-        before.engine_fingerprint,
-        compile(&doc, &TargetProfile::default()).unwrap().engine_fingerprint
+        before.engine_settings,
+        compile(&doc, &TargetProfile::default()).unwrap().engine_settings
     );
     doc.subscriber.issi += 1;
     assert_ne!(
-        before.engine_fingerprint,
-        compile(&doc, &TargetProfile::default()).unwrap().engine_fingerprint
+        before.engine_settings,
+        compile(&doc, &TargetProfile::default()).unwrap().engine_settings
     );
     assert_ne!(
-        before.engine_fingerprint,
-        compile(&document(), &TargetProfile::handset()).unwrap().engine_fingerprint
+        before.engine_settings,
+        compile(&document(), &TargetProfile::handset()).unwrap().engine_settings
     );
 }
 
@@ -148,7 +148,7 @@ fn initialized_engine_ack_preserves_a_different_future_boot_selection() {
     store.select_startup(&future).unwrap();
 
     let mut wrong = observed.clone();
-    wrong.engine_fingerprint = "not-the-observed-fingerprint".into();
+    wrong.operation_id = "not-the-observed-operation".into();
     assert!(matches!(store.record_initialized(&wrong), Err(Error::Conflict)));
     store.record_initialized(&observed).unwrap();
     let heads = store.heads().unwrap();

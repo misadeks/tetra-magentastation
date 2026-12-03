@@ -40,11 +40,11 @@ fn complete_example_migrates_all_supported_domains_without_authored_seed_inventi
 }
 
 #[test]
-fn labels_and_stored_hints_do_not_change_engine_fingerprint_but_acquisition_does() {
+fn labels_and_stored_hints_do_not_change_engine_settings_but_acquisition_does() {
     let mut doc = import_legacy(include_str!("../../../example_config/config-ms.toml"))
         .unwrap()
         .document;
-    let before = compile(&doc, &TargetProfile::default()).unwrap().engine_fingerprint;
+    let before = compile(&doc, &TargetProfile::default()).unwrap().engine_settings;
     for folder in &mut doc.codeplug.folders {
         folder.name.push_str(" renamed");
         folder.order += 10;
@@ -70,12 +70,12 @@ fn labels_and_stored_hints_do_not_change_engine_fingerprint_but_acquisition_does
     for gateway in &mut doc.codeplug.gateways {
         gateway.name.push_str(" renamed");
     }
-    assert_eq!(before, compile(&doc, &TargetProfile::default()).unwrap().engine_fingerprint);
+    assert_eq!(before, compile(&doc, &TargetProfile::default()).unwrap().engine_settings);
     let FrequencySource::List { frequencies_hz } = &mut doc.codeplug.frequency_lists[0].source else {
         panic!()
     };
     frequencies_hz.reverse();
-    assert_ne!(before, compile(&doc, &TargetProfile::default()).unwrap().engine_fingerprint);
+    assert_ne!(before, compile(&doc, &TargetProfile::default()).unwrap().engine_settings);
 }
 
 #[test]

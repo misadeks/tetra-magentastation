@@ -84,7 +84,7 @@ fn network_duplex_is_explicit_scoped_and_part_of_the_effective_snapshot() {
     let mut edited = doc.clone();
     edited.codeplug.networks[1].duplex.insert(7, 11_000_000);
     let changed = materialize_engine(&edited, &TargetProfile::default(), &device(), None).unwrap();
-    assert_ne!(compiled.engine_fingerprint, changed.engine_fingerprint);
+    assert_ne!(compiled.engine_settings, changed.engine_settings);
     edited.codeplug.networks[1].duplex.insert(8, 12_000_000);
     assert!(compile(&edited, &TargetProfile::default()).is_err());
     assert!(tetra_station::export_legacy(&doc).is_err());
@@ -94,7 +94,7 @@ fn network_duplex_is_explicit_scoped_and_part_of_the_effective_snapshot() {
 }
 
 #[test]
-fn host_hardware_changes_only_effective_fingerprint_and_bootstrap_may_inhibit_engine() {
+fn host_hardware_changes_actual_settings_without_modifying_programming() {
     let imported = import_legacy(include_str!("../../../example_config/config-ms.toml")).unwrap();
     let hardware = imported.host_device.unwrap();
     let compiled = compile(&imported.document, &TargetProfile::default()).unwrap();
@@ -103,8 +103,8 @@ fn host_hardware_changes_only_effective_fingerprint_and_bootstrap_may_inhibit_en
     let mut changed_hardware = hardware.clone();
     changed_hardware.soapysdr.as_mut().unwrap().ppm_error += 1.0;
     let changed = materialize_engine(&imported.document, &TargetProfile::default(), &changed_hardware, None).unwrap();
-    assert_eq!(actual.programming_fingerprint, changed.programming_fingerprint);
-    assert_ne!(actual.engine_fingerprint, changed.engine_fingerprint);
+    assert_eq!(actual.engine_settings["programming"], changed.engine_settings["programming"]);
+    assert_ne!(actual.engine_settings, changed.engine_settings);
     assert!(actual.stack_config().unwrap().phy_io.soapysdr.is_some());
     assert!(!serde_json::to_string(&imported.document).unwrap().contains("\"device\""));
     let fragment = tetra_station::host_device_toml(&hardware).unwrap();
@@ -190,14 +190,14 @@ fn last_valid_falls_back_explicitly_but_same_host_restart_preserves_current_inte
     doc.codeplug.startup.choice = StartupChoice::Programmed { home: fallback };
     let carry = materialize_with_intent(&doc, &TargetProfile::default(), &device(), &remembered).unwrap();
     assert_eq!(carry.startup_operator, remembered);
-    assert_eq!(carry.engine_fingerprint, chosen.engine_fingerprint);
-    assert_eq!(carry.initialization_fingerprint, chosen.initialization_fingerprint);
+    assert_eq!(carry.engine_settings, chosen.engine_settings);
+    assert_eq!(carry.initial_groups, chosen.initial_groups);
     let metadata = OperatorState {
         selected_talkgroup: Some("first".into()),
         ..remembered
     };
     let metadata_only = materialize_with_intent(&doc, &TargetProfile::default(), &device(), &metadata).unwrap();
-    assert_eq!(carry.engine_fingerprint, metadata_only.engine_fingerprint);
+    assert_eq!(carry.engine_settings, metadata_only.engine_settings);
     assert_eq!(metadata_only.startup_operator.selected_talkgroup.as_deref(), Some("first"));
 }
 
@@ -212,8 +212,8 @@ fn live_intent_and_future_startup_changes_do_not_change_immutable_radio_identity
         ..Default::default()
     };
     let with_live_intent = materialize_with_intent(&doc, &TargetProfile::default(), &device(), &current).unwrap();
-    assert_eq!(with_live_intent.engine_fingerprint, initialized.engine_fingerprint);
-    assert_ne!(with_live_intent.initialization_fingerprint, initialized.initialization_fingerprint);
+    assert_eq!(with_live_intent.engine_settings, initialized.engine_settings);
+    assert_ne!(with_live_intent.initial_groups, initialized.initial_groups);
     doc.codeplug.folders[0].name = "Renamed while active".into();
     doc.codeplug.startup.choice = StartupChoice::Programmed {
         home: HomeSelection {
@@ -222,30 +222,30 @@ fn live_intent_and_future_startup_changes_do_not_change_immutable_radio_identity
         },
     };
     let metadata_apply = materialize_with_intent(&doc, &TargetProfile::default(), &device(), &current).unwrap();
-    assert_eq!(metadata_apply.engine_fingerprint, initialized.engine_fingerprint);
+    assert_eq!(metadata_apply.engine_settings, initialized.engine_settings);
     assert_eq!(metadata_apply.startup_operator, current);
-    assert_eq!(
-        metadata_apply.initialization_fingerprint,
-        with_live_intent.initialization_fingerprint
-    );
+    assert_eq!(metadata_apply.initial_groups, with_live_intent.initial_groups);
     let cold = materialize_engine(&doc, &TargetProfile::default(), &device(), Some(&current)).unwrap();
     assert_eq!(cold.startup_operator.selected_talkgroup.as_deref(), Some("first"));
-    assert_eq!(cold.engine_fingerprint, metadata_apply.engine_fingerprint);
-    assert_ne!(cold.initialization_fingerprint, metadata_apply.initialization_fingerprint);
+    assert_eq!(cold.engine_settings, metadata_apply.engine_settings);
+    assert_ne!(
+        cold.startup_operator.manual_talkgroups,
+        metadata_apply.startup_operator.manual_talkgroups
+    );
     doc.codeplug.startup.enabled_scanlists = vec!["monitor".into()];
     assert_ne!(
         materialize_with_intent(&doc, &TargetProfile::default(), &device(), &current)
             .unwrap()
-            .engine_fingerprint,
-        initialized.engine_fingerprint
+            .engine_settings,
+        initialized.engine_settings
     );
     doc.codeplug.startup.enabled_scanlists.clear();
     doc.codeplug.networks[1].duplex.insert(7, 12_000_000);
     assert_ne!(
         materialize_with_intent(&doc, &TargetProfile::default(), &device(), &current)
             .unwrap()
-            .engine_fingerprint,
-        initialized.engine_fingerprint
+            .engine_settings,
+        initialized.engine_settings
     );
 }
 
@@ -361,6 +361,34 @@ fn explicit_v1_json_migration_preserves_hardware_and_global_duplex_as_separate_a
 }
 
 #[test]
+fn portable_v1_import_uses_real_station_identity_without_any_host_hardware_input() {
+    let mut actual = document();
+    actual.subscriber.issi = 42;
+    let before = actual.subscriber.clone();
+    let mut old = serde_json::to_value(actual.portable_codeplug()).unwrap();
+    old["schema_version"] = 1.into();
+    old["codeplug"]["duplex"] = serde_json::json!({"7":9_400_000});
+    for network in old["codeplug"]["networks"].as_array_mut().unwrap() {
+        network.as_object_mut().unwrap().remove("duplex");
+    }
+    old["codeplug"]["startup"].as_object_mut().unwrap().remove("choice");
+    let migrated = tetra_station::migrate_codeplug_v1(&old.to_string()).unwrap();
+    actual.codeplug = migrated.codeplug;
+    assert_eq!(actual.subscriber, before);
+    assert!(
+        actual
+            .codeplug
+            .networks
+            .iter()
+            .all(|network| network.duplex.get(&7) == Some(&9_400_000))
+    );
+    assert!(!migrated.warnings.is_empty());
+    compile(&actual, &TargetProfile::default()).unwrap();
+    old["device"] = serde_json::json!({"backend":"None"});
+    assert!(tetra_station::migrate_codeplug_v1(&old.to_string()).is_err());
+}
+
+#[test]
 fn per_network_settings_and_effective_activation_roundtrip_without_mutating_shared_data() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("station.db");
@@ -375,8 +403,7 @@ fn per_network_settings_and_effective_activation_roundtrip_without_mutating_shar
     let mut store = Store::initialize(&db, &binding, &doc, &TargetProfile::default()).unwrap();
     let head = store.heads().unwrap();
     let effective = materialize_engine(&doc, &TargetProfile::default(), &device(), None).unwrap();
-    let selection = store.select_apply_effective(&head.saved, "effective-apply", &effective).unwrap();
-    assert_eq!(selection.engine_fingerprint, effective.engine_fingerprint);
+    let selection = store.select_apply(&head.saved, "apply-settings").unwrap();
     store.record_initialized(&selection).unwrap();
     store
         .record_gap(&RecordingGap {
@@ -389,15 +416,38 @@ fn per_network_settings_and_effective_activation_roundtrip_without_mutating_shar
         .unwrap();
     let cursor = store.sync_status().unwrap().head;
     assert_eq!(store.read_revision(&head.saved).unwrap(), doc);
-    let mut other = effective.clone();
-    other.programming_fingerprint = "different".into();
-    assert!(matches!(
-        store.select_apply_effective(&head.saved, "bad", &other),
-        Err(Error::Validation(_))
-    ));
+    assert_eq!(selection.revision, head.saved);
+    assert_eq!(
+        store.compiled_revision(&head.saved).unwrap().initial_groups,
+        effective.initial_groups
+    );
     drop(store);
     let reopened = Store::open(&db, &binding).unwrap();
     assert_eq!(reopened.read_revision(&head.saved).unwrap(), doc);
     assert_eq!(reopened.sync_status().unwrap().head, cursor);
     assert!(reopened.legacy_devices().unwrap().is_empty());
+}
+
+#[test]
+fn revision_snapshot_preserves_complete_document_order_and_compiles_only_when_requested() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("station.db");
+    let binding = dir.path().join("binding");
+    let mut doc = document();
+    doc.codeplug.talkgroups.reverse();
+    doc.codeplug.networks.reverse();
+    let store = Store::initialize(&db, &binding, &doc, &TargetProfile::default()).unwrap();
+    let saved = store.heads().unwrap().saved;
+    assert_eq!(store.read_revision(&saved).unwrap(), doc);
+    let expected = compile(&doc, &TargetProfile::default()).unwrap();
+    assert_eq!(store.compiled_revision(&saved).unwrap().engine_settings, expected.engine_settings);
+    drop(store);
+    let c = rusqlite::Connection::open(&db).unwrap();
+    let (json, target): (String, String) = c
+        .query_row("SELECT document,target FROM revisions WHERE id=?", [&saved.revision_id], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(serde_json::from_str::<StationDocument>(&json).unwrap(), doc);
+    assert_eq!(serde_json::from_str::<TargetProfile>(&target).unwrap(), TargetProfile::default());
 }

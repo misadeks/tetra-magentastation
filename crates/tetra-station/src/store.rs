@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::{
     Error, Result, StationDocument,
-    compiler::{CompiledStation, EffectiveStation, TargetProfile, compile},
+    compiler::{CompiledStation, TargetProfile, compile},
     invalid,
     model::*,
 };
@@ -54,7 +54,6 @@ pub struct Heads {
 pub struct ApplySelection {
     pub operation_id: String,
     pub revision: RevisionToken,
-    pub engine_fingerprint: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -152,7 +151,21 @@ fn configure(connection: &Connection) -> Result<()> {
 }
 
 fn verify(connection: &Connection, binding: &StoreBinding) -> Result<()> {
-    verify_version(connection, binding, SCHEMA_VERSION)
+    verify_version(connection, binding, SCHEMA_VERSION)?;
+    if !snapshot_schema(connection)? {
+        return Err(invalid(
+            "legacy relational revisions require explicit offline migration before opening",
+        ));
+    }
+    Ok(())
+}
+
+fn snapshot_schema(c: &Connection) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('revisions') WHERE name='document')",
+        [],
+        |r| r.get(0),
+    )?)
 }
 
 fn verify_version(connection: &Connection, binding: &StoreBinding, expected: i64) -> Result<()> {
@@ -186,18 +199,25 @@ fn parse<T: serde::de::DeserializeOwned>(value: String) -> Result<T> {
 }
 
 impl Store {
-    /// Explicit offline v1 migration. A protected SQLite backup precedes the transaction.
-    /// Host device settings remain archival migration evidence, never runtime authority.
+    /// Explicit offline migration of relational v1/early-v2 stores to document snapshots.
+    /// A protected SQLite backup precedes the transaction; shared data and revision IDs survive.
     pub fn migrate_v1(database: &Path, binding_path: &Path, target: &TargetProfile) -> Result<StoreMigration> {
         let binding = read_binding(binding_path)?;
         if binding.state != BindingState::Ready {
             return Err(Error::ProvisioningPending);
         }
         let mut c = connection(database)?;
-        verify_version(&c, &binding, 1)?;
+        let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if !matches!(version, 1 | 2) {
+            return Err(Error::Schema(version));
+        }
+        verify_version(&c, &binding, version)?;
+        if snapshot_schema(&c)? {
+            return Err(invalid("store already uses document snapshots"));
+        }
         configure(&c)?;
         let mut backup_name = database.as_os_str().to_os_string();
-        backup_name.push(format!(".schema1-{}.backup", Uuid::new_v4()));
+        backup_name.push(format!(".schema{version}-{}.backup", Uuid::new_v4()));
         let backup = PathBuf::from(backup_name);
         restricted_file(&backup)?.sync_all()?;
         let mut destination = connection(&backup)?;
@@ -205,7 +225,7 @@ impl Store {
             let job = rusqlite::backup::Backup::new(&c, &mut destination)?;
             job.run_to_completion(64, Duration::from_millis(5), None)?;
         }
-        verify_version(&destination, &binding, 1)?;
+        verify_version(&destination, &binding, version)?;
         drop(destination);
         OpenOptions::new().read(true).write(true).open(&backup)?.sync_all()?;
         sync_parent(&backup)?;
@@ -216,45 +236,73 @@ impl Store {
         let mut snapshots = Vec::new();
         let mut legacy_devices = Vec::new();
         for id in ids {
-            let document = read_document(&c, &id)?;
-            let compiled = compile(&document, target)?;
-            let (backend, programming): (String, Option<String>) =
-                c.query_row("SELECT backend,programming FROM device WHERE revision_id=?", [&id], |r| {
-                    Ok((r.get(0)?, r.get(1)?))
-                })?;
-            let device = DeviceConfig {
-                backend: match backend.as_str() {
-                    "None" => PhyBackend::None,
-                    "SoapySdr" => PhyBackend::SoapySdr,
-                    _ => return Err(invalid("invalid v1 stored device backend")),
-                },
-                soapysdr: programming.map(parse).transpose()?,
-            };
-            crate::compiler::validate_device(&device, target)?;
-            legacy_devices.push(LegacyDeviceRevision {
-                revision: RevisionToken {
-                    store_id: binding.store_id.clone(),
-                    recovery_epoch: binding.recovery_epoch.clone(),
-                    revision_id: id.clone(),
-                },
-                device,
-            });
-            snapshots.push((id, compiled));
+            let document = read_legacy_revision(&c, &id)?;
+            compile(&document, target)?;
+            if version == 1 {
+                let (backend, programming): (String, Option<String>) =
+                    c.query_row("SELECT backend,programming FROM device WHERE revision_id=?", [&id], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })?;
+                let device = DeviceConfig {
+                    backend: match backend.as_str() {
+                        "None" => PhyBackend::None,
+                        "SoapySdr" => PhyBackend::SoapySdr,
+                        _ => return Err(invalid("invalid v1 stored device backend")),
+                    },
+                    soapysdr: programming.map(parse).transpose()?,
+                };
+                crate::compiler::validate_device(&device, target)?;
+                legacy_devices.push(LegacyDeviceRevision {
+                    revision: RevisionToken {
+                        store_id: binding.store_id.clone(),
+                        recovery_epoch: binding.recovery_epoch.clone(),
+                        revision_id: id.clone(),
+                    },
+                    device,
+                });
+            }
+            snapshots.push((id, document));
         }
         // SQLite's documented table rebuild requires FKs off outside the transaction; verify before re-enabling.
         c.pragma_update(None, "foreign_keys", false)?;
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(include_str!("migration_v2.sql"))?;
-        for (id, compiled) in snapshots {
+        for (id, document) in snapshots {
             tx.execute(
-                "UPDATE revisions SET engine_fingerprint=?,compiled=? WHERE id=?",
-                params![compiled.engine_fingerprint, json(&compiled)?, id],
-            )?;
-            tx.execute(
-                "UPDATE applies SET engine_fingerprint=? WHERE revision_id=?",
-                params![compiled.engine_fingerprint, id],
+                "INSERT INTO revision_snapshots SELECT id,ordinal,parent,2,?,? FROM revisions WHERE id=?",
+                params![json(&document)?, json(target)?, id],
             )?;
         }
+        for legacy in &legacy_devices {
+            tx.execute(
+                "INSERT INTO legacy_host_devices VALUES(?,?)",
+                params![legacy.revision.revision_id, json(&legacy.device)?],
+            )?;
+        }
+        for table in [
+            "subscriber",
+            "revision_settings",
+            "device",
+            "networks",
+            "folders",
+            "talkgroups",
+            "frequency_lists",
+            "acquisition",
+            "scanlists",
+            "scan_members",
+            "startup_groups",
+            "startup_raw",
+            "startup_scanlists",
+            "startup_home",
+            "gateways",
+            "contacts",
+            "duplex",
+            "network_duplex",
+            "carrier_hints",
+        ] {
+            tx.execute_batch(&format!("DROP TABLE IF EXISTS {table};"))?;
+        }
+        tx.execute_batch("DROP TABLE revisions; ALTER TABLE revision_snapshots RENAME TO revisions; PRAGMA user_version=2;")?;
         let violations: i64 = tx.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0))?;
         if violations != 0 {
             return Err(invalid("v2 migration foreign-key validation failed"));
@@ -262,10 +310,33 @@ impl Store {
         tx.commit()?;
         c.pragma_update(None, "foreign_keys", true)?;
         verify(&c, &binding)?;
-        Ok(StoreMigration {backup,legacy_devices,warnings:vec![
-            "schema1 migrated to schema2 preserving immutable revision identities/heads and all shared data; engine readiness requires fresh effective-host initialization".into(),
-            "legacy global duplex copied to each network; archived legacy_host_devices is migration evidence only; explicitly configure host TOML hardware".into(),
-        ]})
+        if version == 2 {
+            legacy_devices = c
+                .prepare("SELECT revision_id,programming FROM legacy_host_devices ORDER BY revision_id")?
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
+                .map(|(id, device)| {
+                    Ok(LegacyDeviceRevision {
+                        revision: RevisionToken {
+                            store_id: binding.store_id.clone(),
+                            recovery_epoch: binding.recovery_epoch.clone(),
+                            revision_id: id,
+                        },
+                        device: parse(device)?,
+                    })
+                })
+                .collect::<Result<_>>()?;
+        }
+        Ok(StoreMigration {
+            backup,
+            legacy_devices,
+            warnings: vec![
+                "legacy programming tables replaced by validated document snapshots; revision identities, heads and shared data preserved"
+                    .into(),
+                "v1 global duplex copied to each network; legacy hardware remains migration evidence only, never host authority".into(),
+            ],
+        })
     }
 
     pub fn legacy_devices(&self) -> Result<Vec<LegacyDeviceRevision>> {
@@ -290,14 +361,14 @@ impl Store {
         if database.exists() || binding_path.exists() {
             return Err(Error::BindingMismatch);
         }
-        let compiled = compile(document, target)?;
+        compile(document, target)?;
         let binding = StoreBinding {
             store_id: Uuid::new_v4().to_string(),
             recovery_epoch: Uuid::new_v4().to_string(),
             state: BindingState::Pending,
         };
         write_binding(binding_path, &binding, true)?;
-        Self::complete_initialization(database, binding_path, binding, document, &compiled)
+        Self::complete_initialization(database, binding_path, binding, document, target)
     }
 
     /// Explicitly resume provisioning interrupted before the first DB transaction committed.
@@ -315,8 +386,8 @@ impl Store {
                 return Self::finalize_initialization(database, binding_path);
             }
         }
-        let compiled = compile(document, target)?;
-        Self::complete_initialization(database, binding_path, binding, document, &compiled)
+        compile(document, target)?;
+        Self::complete_initialization(database, binding_path, binding, document, target)
     }
 
     fn complete_initialization(
@@ -324,7 +395,7 @@ impl Store {
         binding_path: &Path,
         mut binding: StoreBinding,
         document: &StationDocument,
-        compiled: &CompiledStation,
+        target: &TargetProfile,
     ) -> Result<Self> {
         if !database.exists() {
             restricted_file(database)?.sync_all()?;
@@ -348,7 +419,7 @@ impl Store {
             params![binding.store_id, binding.recovery_epoch, Uuid::new_v4().to_string()],
         )?;
         let id = Uuid::new_v4().to_string();
-        insert_revision(&tx, &id, None, document, compiled)?;
+        insert_revision(&tx, &id, None, document, target)?;
         tx.execute("INSERT INTO station_head VALUES(1,?,?,NULL)", params![id, id])?;
         tx.commit()?;
         verify(&c, &binding)?;
@@ -501,26 +572,12 @@ impl Store {
     }
     pub fn compiled_revision(&self, token: &RevisionToken) -> Result<CompiledStation> {
         self.check_token(token)?;
-        let (text, fingerprint): (String, String) = self
+        let target: String = self
             .connection
-            .query_row(
-                "SELECT compiled,engine_fingerprint FROM revisions WHERE id=?",
-                [&token.revision_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
+            .query_row("SELECT target FROM revisions WHERE id=?", [&token.revision_id], |r| r.get(0))
             .optional()?
             .ok_or(Error::NotFound)?;
-        let stored: CompiledStation = parse(text)?;
-        let fresh = compile(&self.read_revision(token)?, &stored.target)?;
-        if fresh.engine_fingerprint != stored.engine_fingerprint
-            || fingerprint != stored.engine_fingerprint
-            || fresh.compiler_version != stored.compiler_version
-        {
-            return Err(invalid(
-                "revision compiler semantics changed or snapshot does not match relational programming; explicitly revalidate and save",
-            ));
-        }
-        Ok(fresh)
+        compile(&self.read_revision(token)?, &parse::<TargetProfile>(target)?)
     }
 
     /// Durable CAS save. Never changes boot-selected/last-good or any live projection.
@@ -533,7 +590,7 @@ impl Store {
     ) -> Result<RevisionToken> {
         self.check_token(expected)?;
         check_key(submission_key)?;
-        let compiled = compile(document, target)?;
+        compile(document, target)?;
         let payload_digest = format!("{:x}", Sha256::digest(serde_json::to_vec(&(expected, document, target))?));
         let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some((digest, id)) = tx
@@ -560,7 +617,7 @@ impl Store {
             return Err(Error::Quota("retained configuration revisions"));
         }
         let id = Uuid::new_v4().to_string();
-        insert_revision(&tx, &id, Some(&expected.revision_id), document, &compiled)?;
+        insert_revision(&tx, &id, Some(&expected.revision_id), document, target)?;
         if tx.execute(
             "UPDATE station_head SET saved=? WHERE singleton=1 AND saved=?",
             params![id, expected.revision_id],
@@ -578,46 +635,22 @@ impl Store {
 
     /// Call only after host authorization and live disruptive-operation admission.
     pub fn select_apply(&mut self, target: &RevisionToken, operation_id: &str) -> Result<ApplySelection> {
-        let compiled = self.compiled_revision(target)?;
-        self.select_apply_fingerprint(target, operation_id, &compiled.engine_fingerprint)
-    }
-
-    /// Host-only admission of a fully materialized device/startup snapshot.
-    pub fn select_apply_effective(
-        &mut self,
-        target: &RevisionToken,
-        operation_id: &str,
-        effective: &EffectiveStation,
-    ) -> Result<ApplySelection> {
-        let compiled = self.compiled_revision(target)?;
-        if compiled.engine_fingerprint != effective.programming_fingerprint
-            || effective.engine_fingerprint.len() != 64
-            || !effective.engine_fingerprint.bytes().all(|c| c.is_ascii_hexdigit())
-        {
-            return Err(invalid("effective activation does not match the selected programming revision"));
-        }
-        self.select_apply_fingerprint(target, operation_id, &effective.engine_fingerprint)
-    }
-
-    fn select_apply_fingerprint(&mut self, target: &RevisionToken, operation_id: &str, fingerprint: &str) -> Result<ApplySelection> {
         self.check_token(target)?;
         check_key(operation_id)?;
+        self.compiled_revision(target)?;
         let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some((id, digest)) = tx
-            .query_row(
-                "SELECT revision_id,engine_fingerprint FROM applies WHERE operation_id=?",
-                [operation_id],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-            )
+        if let Some(id) = tx
+            .query_row("SELECT revision_id FROM applies WHERE operation_id=?", [operation_id], |r| {
+                r.get::<_, String>(0)
+            })
             .optional()?
         {
-            if id != target.revision_id || digest != fingerprint {
+            if id != target.revision_id {
                 return Err(Error::Conflict);
             }
             return Ok(ApplySelection {
                 operation_id: operation_id.into(),
                 revision: target.clone(),
-                engine_fingerprint: digest,
             });
         }
         let unresolved: i64 = tx.query_row("SELECT count(*) FROM applies WHERE initialized=0", [], |r| r.get(0))?;
@@ -626,31 +659,27 @@ impl Store {
         }
         tx.execute("DELETE FROM applies WHERE initialized=1", [])?;
         tx.execute(
-            "INSERT INTO applies(operation_id,revision_id,engine_fingerprint) VALUES(?,?,?)",
-            params![operation_id, target.revision_id, fingerprint],
+            "INSERT INTO applies(operation_id,revision_id) VALUES(?,?)",
+            params![operation_id, target.revision_id],
         )?;
         tx.execute("UPDATE station_head SET boot_selected=? WHERE singleton=1", [&target.revision_id])?;
         tx.commit()?;
         Ok(ApplySelection {
             operation_id: operation_id.into(),
             revision: target.clone(),
-            engine_fingerprint: fingerprint.into(),
         })
     }
 
     pub fn applying(&self) -> Result<Option<ApplySelection>> {
-        let row: Option<(String, String, String)> = self
+        let row: Option<(String, String)> = self
             .connection
-            .query_row(
-                "SELECT operation_id,revision_id,engine_fingerprint FROM applies WHERE initialized=0",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
+            .query_row("SELECT operation_id,revision_id FROM applies WHERE initialized=0", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
             .optional()?;
-        Ok(row.map(|(operation_id, id, engine_fingerprint)| ApplySelection {
+        Ok(row.map(|(operation_id, id)| ApplySelection {
             operation_id,
             revision: self.token(id),
-            engine_fingerprint,
         }))
     }
 
@@ -674,8 +703,8 @@ impl Store {
         self.check_token(&selection.revision)?;
         let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = tx.execute(
-            "UPDATE applies SET initialized=1 WHERE operation_id=? AND revision_id=? AND engine_fingerprint=?",
-            params![selection.operation_id, selection.revision.revision_id, selection.engine_fingerprint],
+            "UPDATE applies SET initialized=1 WHERE operation_id=? AND revision_id=?",
+            params![selection.operation_id, selection.revision.revision_id],
         )?;
         if changed != 1 {
             return Err(Error::Conflict);
@@ -857,102 +886,28 @@ fn prune_revisions(tx: &Transaction<'_>, live_pin: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-fn insert_revision(tx: &Transaction<'_>, id: &str, parent: Option<&str>, d: &StationDocument, compiled: &CompiledStation) -> Result<()> {
-    let c = &d.codeplug;
+fn insert_revision(tx: &Transaction<'_>, id: &str, parent: Option<&str>, document: &StationDocument, target: &TargetProfile) -> Result<()> {
     tx.execute(
-        "INSERT INTO revisions VALUES(?,(SELECT COALESCE(MAX(ordinal),0)+1 FROM revisions),?,2,?,?,?,?)",
-        params![id, parent, c.id, c.home_network, compiled.engine_fingerprint, json(compiled)?],
+        "INSERT INTO revisions VALUES(?,(SELECT COALESCE(MAX(ordinal),0)+1 FROM revisions),?,2,?,?)",
+        params![id, parent, json(document)?, json(target)?],
     )?;
-    tx.execute(
-        "INSERT INTO subscriber VALUES(?,?,?,?)",
-        params![
-            id,
-            d.subscriber.issi,
-            d.subscriber.subscriber_class,
-            json(&d.subscriber.registration)?
-        ],
-    )?;
-    tx.execute(
-        "INSERT INTO revision_settings VALUES(?,?,?)",
-        params![id, json(&d.legacy_seeds)?, json(&c.features)?],
-    )?;
-    for n in &c.networks {
-        tx.execute(
-            "INSERT INTO networks VALUES(?,?,?,?,?,?,?)",
-            params![id, n.id, n.name, n.order, n.mcc, n.mnc, n.priority_hint],
-        )?;
-        for (index, hz) in &n.duplex {
-            tx.execute("INSERT INTO network_duplex VALUES(?,?,?,?)", params![id, n.id, index, hz])?;
-        }
-    }
-    for f in &c.folders {
-        tx.execute("INSERT INTO folders VALUES(?,?,?,?)", params![id, f.id, f.name, f.order])?;
-    }
-    for g in &c.talkgroups {
-        tx.execute(
-            "INSERT INTO talkgroups VALUES(?,?,?,?,?,?,?)",
-            params![id, g.id, g.name, g.order, g.gssi, g.folder, g.class_of_usage_hint],
-        )?;
-    }
-    for f in &c.frequency_lists {
-        tx.execute(
-            "INSERT INTO frequency_lists VALUES(?,?,?,?,?,?)",
-            params![id, f.id, f.name, f.order, f.dwell_ms_hint, json(&f.source)?],
-        )?;
-    }
-    for (i, f) in c.acquisition.iter().enumerate() {
-        tx.execute("INSERT INTO acquisition VALUES(?,?,?)", params![id, i as i64, f])?;
-    }
-    for s in &c.scanlists {
-        tx.execute("INSERT INTO scanlists VALUES(?,?,?,?)", params![id, s.id, s.name, s.order])?;
-        for (i, g) in s.talkgroups.iter().enumerate() {
-            tx.execute("INSERT INTO scan_members VALUES(?,?,?,?)", params![id, s.id, i as i64, g])?;
-        }
-    }
-    for (i, g) in c.startup.attach_talkgroups.iter().enumerate() {
-        tx.execute("INSERT INTO startup_groups VALUES(?,?,?)", params![id, i as i64, g])?;
-    }
-    for (i, g) in c.startup.raw_attach_groups.iter().enumerate() {
-        tx.execute("INSERT INTO startup_raw VALUES(?,?,?)", params![id, i as i64, g])?;
-    }
-    for (i, s) in c.startup.enabled_scanlists.iter().enumerate() {
-        tx.execute("INSERT INTO startup_scanlists VALUES(?,?,?)", params![id, i as i64, s])?;
-    }
-    for g in &c.gateways {
-        tx.execute(
-            "INSERT INTO gateways VALUES(?,?,?,?,?,?)",
-            params![id, g.id, g.name, g.order, g.gateway_issi, g.prefix],
-        )?;
-    }
-    for c in &c.contacts {
-        let (issi, gateway, number) = match &c.target {
-            ContactTarget::Issi { issi } => (Some(*issi), None, None),
-            ContactTarget::External { gateway, number } => (None, Some(gateway), Some(number)),
-        };
-        tx.execute(
-            "INSERT INTO contacts VALUES(?,?,?,?,?,?,?,?)",
-            params![id, c.id, c.name, c.order, c.callsign, issi, gateway, number],
-        )?;
-    }
-    let (mode, home) = match &c.startup.choice {
-        StartupChoice::Programmed { home } => ("programmed", home),
-        StartupChoice::LastValid { fallback } => ("last_valid", fallback),
-    };
-    tx.execute(
-        "INSERT INTO startup_home VALUES(?,?,?,?,?)",
-        params![id, mode, home.talkgroup, home.folder, home.scanlist],
-    )?;
-    for h in &c.legacy.carrier_hints {
-        tx.execute("INSERT INTO carrier_hints VALUES(?,?,?)", params![id, h.id, json(h)?])?;
-    }
     Ok(())
+}
+
+fn read_document(c: &Connection, id: &str) -> Result<StationDocument> {
+    let text = c
+        .query_row("SELECT document FROM revisions WHERE id=?", [id], |r| r.get(0))
+        .optional()?
+        .ok_or(Error::NotFound)?;
+    parse(text)
 }
 
 fn rows<T>(c: &Connection, sql: &str, id: &str, map: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>) -> Result<Vec<T>> {
     Ok(c.prepare(sql)?.query_map([id], map)?.collect::<rusqlite::Result<_>>()?)
 }
 
-fn read_document(c: &Connection, id: &str) -> Result<StationDocument> {
+/// Legacy relational layout reader, called only by explicit offline migration.
+fn read_legacy_revision(c: &Connection, id: &str) -> Result<StationDocument> {
     let (codeplug_id, home_network): (String, String) = c
         .query_row("SELECT codeplug_id,home_network FROM revisions WHERE id=?", [id], |r| {
             Ok((r.get(0)?, r.get(1)?))

@@ -1,43 +1,10 @@
 use tetra_station::{Error, Store, TargetProfile, import_legacy, model::*, shared::*};
 
-/// Reconstruct the released schema-1 programming tables around a real populated store.
-fn schema_one(database: &std::path::Path, hardware: &DeviceConfig) {
+fn relational_store(database: &std::path::Path, hardware: &DeviceConfig, version: i64) {
     let c = rusqlite::Connection::open(database).unwrap();
     c.pragma_update(None, "foreign_keys", false).unwrap();
     let tx = c.unchecked_transaction().unwrap();
-    tx.execute_batch("
-        CREATE TABLE device (
-            revision_id TEXT PRIMARY KEY REFERENCES revisions(id) ON DELETE CASCADE,
-            backend TEXT NOT NULL CHECK(backend IN ('None','SoapySdr')),
-            programming TEXT CHECK(programming IS NULL OR json_valid(programming)),
-            seeds TEXT NOT NULL CHECK(json_valid(seeds)), features TEXT NOT NULL CHECK(json_valid(features))
-        ) STRICT;
-        INSERT INTO device SELECT revision_id,'None',NULL,seeds,features FROM revision_settings;
-        DROP TABLE revision_settings;
-        DROP TABLE legacy_host_devices;
-        CREATE TABLE duplex (
-            revision_id TEXT NOT NULL REFERENCES revisions(id) ON DELETE CASCADE,
-            idx INTEGER NOT NULL CHECK(idx BETWEEN 0 AND 7), hz INTEGER NOT NULL CHECK(hz>=0),
-            PRIMARY KEY(revision_id,idx)
-        ) STRICT;
-        INSERT INTO duplex SELECT revision_id,idx,MAX(hz) FROM network_duplex GROUP BY revision_id,idx;
-        DROP TABLE network_duplex;
-        DROP TABLE startup_home;
-        CREATE TABLE revisions_v1 (
-            id TEXT PRIMARY KEY, ordinal INTEGER NOT NULL UNIQUE,
-            parent TEXT REFERENCES revisions(id) ON DELETE SET NULL,
-            model_version INTEGER NOT NULL CHECK(model_version=1),
-            codeplug_id TEXT NOT NULL, home_network TEXT NOT NULL, engine_fingerprint TEXT NOT NULL,
-            compiled TEXT NOT NULL CHECK(json_valid(compiled)),
-            FOREIGN KEY(id,home_network) REFERENCES networks(revision_id,id) DEFERRABLE INITIALLY DEFERRED
-        ) STRICT;
-        INSERT INTO revisions_v1 SELECT id,ordinal,parent,1,codeplug_id,home_network,engine_fingerprint,compiled FROM revisions;
-        DROP TABLE revisions;
-        ALTER TABLE revisions_v1 RENAME TO revisions;
-        UPDATE revisions SET engine_fingerprint='v1-stale-cache',compiled=json_set(compiled,'$.compiler_version','tetra-station-engine/1','$.engine_fingerprint','v1-stale-cache');
-        UPDATE applies SET engine_fingerprint='v1-stale-cache';
-        PRAGMA user_version=1;
-    ").unwrap();
+    tx.execute_batch(include_str!("fixtures/relational_v1.sql")).unwrap();
     let backend = match hardware.backend {
         PhyBackend::None => "None",
         PhyBackend::SoapySdr => "SoapySdr",
@@ -48,6 +15,22 @@ fn schema_one(database: &std::path::Path, hardware: &DeviceConfig) {
         rusqlite::params![backend, hardware.soapysdr.as_ref().map(|d| serde_json::to_string(d).unwrap())],
     )
     .unwrap();
+    if version == 2 {
+        tx.execute_batch("
+            CREATE TABLE revision_settings AS SELECT revision_id,seeds,features FROM device;
+            CREATE TABLE legacy_host_devices AS SELECT revision_id,json_object('backend',backend,'soapysdr',json(programming)) programming FROM device;
+            CREATE TABLE network_duplex AS SELECT r.id revision_id,n.value->>'$.id' network_id,
+                CAST(d.key AS INTEGER) idx,d.value hz FROM old_documents r,json_each(r.document,'$.codeplug.networks') n,json_each(n.value,'$.duplex') d;
+            CREATE TABLE startup_home AS SELECT id revision_id,document->>'$.codeplug.startup.choice.mode' mode,
+                COALESCE(document->>'$.codeplug.startup.choice.home.talkgroup',document->>'$.codeplug.startup.choice.fallback.talkgroup') talkgroup_id,
+                COALESCE(document->>'$.codeplug.startup.choice.home.folder',document->>'$.codeplug.startup.choice.fallback.folder') folder_id,
+                COALESCE(document->>'$.codeplug.startup.choice.home.scanlist',document->>'$.codeplug.startup.choice.fallback.scanlist') scanlist_id
+                FROM old_documents;
+            DROP TABLE device;
+            DROP TABLE duplex;
+            PRAGMA user_version=2;
+        ").unwrap();
+    }
     tx.commit().unwrap();
 }
 
@@ -112,7 +95,7 @@ fn offline_schema_migration_keeps_revision_identity_heads_shared_data_and_hardwa
     let cursor = store.sync_status().unwrap();
     let binding_before = std::fs::read(&binding).unwrap();
     drop(store);
-    schema_one(&db, &hardware);
+    relational_store(&db, &hardware, 1);
     assert!(matches!(Store::open(&db, &binding), Err(Error::Schema(1))));
     let migration = Store::migrate_v1(&db, &binding, &TargetProfile::default()).unwrap();
     assert!(migration.backup.is_file());
@@ -132,7 +115,10 @@ fn offline_schema_migration_keeps_revision_identity_heads_shared_data_and_hardwa
     assert_eq!(heads.boot_selected, original.boot_selected);
     assert_eq!(heads.last_good, Some(original.saved));
     assert_eq!(reopened.read_revision(&saved).unwrap(), doc);
-    assert_ne!(reopened.compiled_revision(&saved).unwrap().engine_fingerprint, "v1-stale-cache");
+    assert_eq!(
+        reopened.compiled_revision(&saved).unwrap().stack_config().unwrap().ms.unwrap().issi,
+        doc.subscriber.issi
+    );
     assert_eq!(reopened.message(&message.id).unwrap().body, message.body);
     assert_eq!(reopened.message(&message.id).unwrap().outbox.unwrap().state, OutboxState::Queued);
     assert_eq!(reopened.operator_state().unwrap().version, operator.version);
@@ -149,7 +135,7 @@ fn invalid_v1_network_graph_is_not_silently_reset_or_stripped_of_global_duplex()
     let import = import_legacy(include_str!("../../../example_config/config-offline.toml")).unwrap();
     let store = Store::initialize(&db, &binding, &import.document, &TargetProfile::default()).unwrap();
     drop(store);
-    schema_one(&db, import.host_device.as_ref().unwrap());
+    relational_store(&db, import.host_device.as_ref().unwrap(), 1);
     let c = rusqlite::Connection::open(&db).unwrap();
     c.pragma_update(None, "foreign_keys", false).unwrap();
     c.execute("DELETE FROM networks", []).unwrap();
@@ -160,4 +146,56 @@ fn invalid_v1_network_graph_is_not_silently_reset_or_stripped_of_global_duplex()
     assert_eq!(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
     assert_eq!(c.query_row("SELECT count(*) FROM duplex", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
     assert_eq!(c.query_row("SELECT count(*) FROM device", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+}
+
+#[test]
+fn early_relational_v2_migration_preserves_network_startup_and_user_records_without_old_caches() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("station.db");
+    let binding = dir.path().join("binding");
+    let imported = import_legacy(include_str!("../../../example_config/config-ms.toml")).unwrap();
+    let mut doc = imported.document;
+    let first = doc.codeplug.talkgroups[0].clone();
+    doc.codeplug.startup.choice = StartupChoice::LastValid {
+        fallback: HomeSelection {
+            talkgroup: Some(first.id),
+            folder: first.folder,
+            scanlist: None,
+        },
+    };
+    doc.codeplug.networks.push(Network {
+        id: "independent".into(),
+        name: None,
+        order: 1,
+        mcc: 902,
+        mnc: 100,
+        priority_hint: 0,
+        duplex: std::collections::BTreeMap::from([(7, 10_000_000)]),
+    });
+    let mut store = Store::initialize(&db, &binding, &doc, &TargetProfile::default()).unwrap();
+    let saved = store.heads().unwrap().saved;
+    let selection = store.select_apply(&saved, "pending-operation").unwrap();
+    let gap = store
+        .record_gap(&RecordingGap {
+            started: time(),
+            ended: None,
+            known_dropped: Some(3),
+            unknown_tail: false,
+            reason: "known pre-migration drops".into(),
+        })
+        .unwrap();
+    let cursor = store.sync_status().unwrap().head;
+    drop(store);
+    relational_store(&db, imported.host_device.as_ref().unwrap(), 2);
+    assert!(matches!(Store::open(&db, &binding), Err(Error::Validation(_))));
+    let migrated = Store::migrate_v1(&db, &binding, &TargetProfile::default()).unwrap();
+    assert!(migrated.backup.is_file());
+    let mut restored = Store::open(&db, &binding).unwrap();
+    assert_eq!(restored.read_revision(&saved).unwrap(), doc);
+    assert_eq!(restored.applying().unwrap(), Some(selection.clone()));
+    assert_eq!(restored.recording_gaps(1).unwrap()[0].0, gap);
+    assert_eq!(restored.sync_status().unwrap().head, cursor);
+    assert_eq!(restored.legacy_devices().unwrap()[0].device, imported.host_device.unwrap());
+    restored.record_initialized(&selection).unwrap();
+    assert_eq!(restored.heads().unwrap().last_good, Some(saved));
 }

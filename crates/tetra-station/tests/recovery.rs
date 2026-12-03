@@ -112,7 +112,7 @@ fn interrupted_restore_resumes_same_pending_epoch_and_missing_store_can_be_recov
 }
 
 #[test]
-fn foreign_keys_cannot_point_to_an_object_from_a_different_revision() {
+fn invalid_document_references_are_rejected_without_changing_saved_revision() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("station.db");
     let binding = dir.path().join("binding");
@@ -126,21 +126,21 @@ fn foreign_keys_cannot_point_to_an_object_from_a_different_revision() {
     let old = store.heads().unwrap().saved;
     doc.codeplug.folders.clear();
     let new = store.commit(&old, &doc, &TargetProfile::default(), "remove-folder").unwrap();
-    drop(store);
-    let connection = rusqlite::Connection::open(&db).unwrap();
-    connection.pragma_update(None, "foreign_keys", true).unwrap();
-    assert!(
-        connection
-            .execute(
-                "INSERT INTO talkgroups VALUES(?,'bad-group','Bad',0,123,'old-folder',NULL)",
-                [&new.revision_id]
-            )
-            .is_err()
-    );
-    let old_exists: i64 = connection
-        .query_row("SELECT count(*) FROM folders WHERE revision_id=?", [&old.revision_id], |r| r.get(0))
-        .unwrap();
-    assert_eq!(old_exists, 1);
+    doc.codeplug.talkgroups.push(tetra_station::model::Talkgroup {
+        id: "bad-group".into(),
+        name: "Bad".into(),
+        order: 0,
+        gssi: 123,
+        folder: Some("old-folder".into()),
+        class_of_usage_hint: None,
+    });
+    assert!(matches!(
+        store.commit(&new, &doc, &TargetProfile::default(), "invalid-reference"),
+        Err(Error::Validation(_))
+    ));
+    assert_eq!(store.heads().unwrap().saved, new);
+    assert_eq!(store.read_revision(&old).unwrap().codeplug.folders[0].id, "old-folder");
+    assert!(store.read_revision(&new).unwrap().codeplug.talkgroups.is_empty());
 }
 
 #[test]

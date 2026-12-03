@@ -11,8 +11,9 @@ pub mod shared;
 pub mod store;
 
 pub use compiler::{
-    CompiledStation, EffectiveStation, ImportResult, LegacyExport, NetworkDuplex, TargetProfile, compile, export_legacy, host_device_toml,
-    import_legacy, materialize_engine, materialize_with_intent, migrate_document_v1, resolve_startup,
+    CompiledStation, EffectiveStation, ImportResult, LegacyExport, NetworkDuplex, PortableImportResult, TargetProfile, compile,
+    export_legacy, host_device_toml, import_legacy, materialize_engine, materialize_with_intent, migrate_codeplug_v1, migrate_document_v1,
+    resolve_startup,
 };
 pub use model::StationDocument;
 pub use store::{Heads, RevisionToken, Store, StoreBinding};
