@@ -79,3 +79,56 @@ binding, journals, backups and exports with service-account filesystem controls.
 New files use owner-only Unix modes; Windows deployments must supply protected
 directory ACLs. Directory durability depends on the platform/filesystem/VFS.
 Ordinary host tests do not qualify physical power-cut behavior or flash latency.
+
+## Shared messages, calls and operator intent
+
+`shared` defines exact byte/bit SDS payloads, clock-quality-tagged observations,
+stable message/attempt/call-history IDs and versioned shared read/delete state.
+Creation sequences, not UTC or protocol IDs, order history. Call IDs and eight-bit
+SDS references are correlation evidence only. Configuration rollback does not
+touch these tables.
+
+`submit_outgoing` commits a message, outbox receipt and journal delta before
+returning queued acceptance. Its submission key is scoped to the advertised
+submission epoch. Identical address/payload bytes return the original record,
+even with a different retry observation timestamp; conflicting reuse fails.
+`begin_dispatch` durably acquires custody before radio handoff. Only queued
+custody can be cancelled atomically; later cancellation is too late, not radio
+abort. Admission, handle-correlated local transfer results and peer delivery/read
+reports are distinct evidence. The library never produces transmission success
+from admission.
+
+`quarantine_inflight` must run on engine replacement/crash before dispatch resumes.
+Unknown sends are not in `queued_outgoing`; `queue_retry` requires explicit
+duplicate-delivery-risk acknowledgement. Restores also quarantine old queued
+submissions because they may have been sent after the backup. A remote report
+must match a durable attempt, engine generation, reference and destination; the
+host must still establish protocol-context certainty. Reference reuse within an
+engine generation is rejected for remote-report tracking rather than guessed.
+No exactly-once over-the-air claim follows from durable local deduplication.
+
+`messages_page`/`calls_page` use a bounded keyset and store/epoch/dataset boundary.
+Capture the boundary journal high-water mark, finish paging, then request
+`changes` from that cursor. Bodies can be newer than that boundary; compare
+per-record versions and apply tombstones idempotently. Journal pruning and
+restores explicitly invalidate stale cursors with `ResyncRequired`.
+
+Hard quotas are 10,000 message records, 64 MiB encoded message bodies, 10,000
+call records, 16 attempts per message and 20,000 retained journal entries.
+`retain` explicitly tombstones old **read/resolved** messages and ended calls;
+unread, queued and uncertain outgoing bodies are protected. Current submission
+receipts survive payload deletion. Explicit `close_submission_epoch` closes the
+dedup retry horizon before obsolete receipts can be pruned; old keys then fail
+closed. Exhaustion fails honestly instead of silently evicting protected data.
+Deletion is not secure erasure of SQLite pages, storage hardware or backups.
+
+Portable `OperatorState` is independently CAS-versioned and validated against a
+specific document. Selections/remembered list intent are not startup programming,
+actual affiliations or permission to resume after cold boot. There are no
+persisted PTT/grant/call-control fields. `record_gap` distinguishes known drops
+from unknown crash tails; it does not fabricate loss counts.
+
+The host owns bounded nonblocking semantic capture, fair writer scheduling,
+finite batching/queue-age budgets, engine-generation fencing, real lower-layer
+completion evidence and permission checks. These synchronous APIs do not
+themselves qualify radio timing, flash latency, delivery correlation or trust.

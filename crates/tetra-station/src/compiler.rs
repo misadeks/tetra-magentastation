@@ -70,6 +70,78 @@ pub struct ImportResult {
     pub warnings: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LegacyExport {
+    pub toml: String,
+    pub warnings: Vec<String>,
+}
+
+/// Explicit compatibility export. Native JSON is required to preserve all stable identities.
+pub fn export_legacy(document: &StationDocument) -> Result<LegacyExport> {
+    let compiled = compile(document, &TargetProfile::default())?;
+    let cp = &document.codeplug;
+    if cp.acquisition.len() != cp.frequency_lists.len() {
+        return Err(invalid(
+            "legacy export cannot represent inactive acquisition lists; use native StationDocument export",
+        ));
+    }
+    let mut cfg = compiled.stack_config()?;
+    for (i, s) in cfg.codeplug.scanlists.iter_mut().enumerate() {
+        let source = cp
+            .scanlists
+            .iter()
+            .find(|source| source.id == s.name)
+            .ok_or_else(|| invalid("compiled scanlist identity mismatch"))?;
+        s.name = source.name.clone();
+        s.order = i as u32;
+    }
+    cfg.codeplug.frequency_lists = cp
+        .acquisition
+        .iter()
+        .map(|id| {
+            let f = cp
+                .frequency_lists
+                .iter()
+                .find(|f| &f.id == id)
+                .ok_or_else(|| invalid("acquisition reference is missing"))?;
+            let (mode, frequencies, range) = match &f.source {
+                FrequencySource::List { frequencies_hz } => (old::FrequencyListMode::List, frequencies_hz.clone(), None),
+                FrequencySource::Range {
+                    band,
+                    start_carrier,
+                    stop_carrier,
+                    step,
+                    offsets_hz,
+                } => (
+                    old::FrequencyListMode::Range,
+                    Vec::new(),
+                    Some(old::CfgFrequencyRange {
+                        band: *band,
+                        start_carrier: *start_carrier,
+                        stop_carrier: *stop_carrier,
+                        step: *step,
+                        offsets: offsets_hz.clone(),
+                    }),
+                ),
+            };
+            Ok(old::CfgFrequencyList {
+                name: f.name.clone(),
+                mode,
+                frequencies,
+                range,
+                dwell_ms: f.dwell_ms_hint,
+            })
+        })
+        .collect::<Result<_>>()?;
+    cfg.codeplug.validate().map_err(invalid)?;
+    let mut warnings = compiled.warnings;
+    warnings.push("legacy 0.7 cannot preserve new stable object IDs or separate startup reference forms; native StationDocument JSON is the lossless format".into());
+    Ok(LegacyExport {
+        toml: old::to_toml_string(&cfg).map_err(invalid)?,
+        warnings,
+    })
+}
+
 fn ids<'a>(values: impl Iterator<Item = &'a str>) -> Result<()> {
     let mut seen = HashSet::new();
     for id in values {
@@ -99,13 +171,26 @@ fn ordered<T>(items: &[T], key: impl Fn(&T) -> (u32, &str)) -> Vec<&T> {
 }
 
 /// Validate before materializing any legacy range. Every expansion has a fixed work bound.
-fn frequencies(source: &FrequencySource) -> Result<Vec<u32>> {
+fn frequencies(source: &FrequencySource, capacity: usize) -> Result<Vec<u32>> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push = |frequency| {
+        if seen.insert(frequency) {
+            if out.len() == capacity {
+                return Err(invalid("frequency list expansion exceeds target capacity"));
+            }
+            out.push(frequency);
+        }
+        Ok(())
+    };
     match source {
         FrequencySource::List { frequencies_hz } => {
             if frequencies_hz.is_empty() || frequencies_hz.len() > MAX_OBJECTS || frequencies_hz.contains(&0) {
                 return Err(invalid("frequency list must contain 1..=4096 positive frequencies"));
             }
-            Ok(frequencies_hz.clone())
+            for frequency in frequencies_hz {
+                push(*frequency)?;
+            }
         }
         FrequencySource::Range {
             band,
@@ -124,21 +209,20 @@ fn frequencies(source: &FrequencySource) -> Result<Vec<u32>> {
                 return Err(invalid("frequency range exceeds band/carrier/step/offset bounds"));
             }
             let offsets: &[i16] = if offsets_hz.is_empty() { &[0] } else { offsets_hz };
-            let mut out = Vec::new();
             for carrier in (*start_carrier..=*stop_carrier).step_by(usize::from(*step)) {
                 for offset in offsets {
                     let hz = i64::from(*band) * 100_000_000 + i64::from(carrier) * 25_000 + i64::from(*offset);
-                    out.push(
+                    push(
                         u32::try_from(hz)
                             .ok()
                             .filter(|v| *v > 0)
                             .ok_or_else(|| invalid("nonpositive range frequency"))?,
-                    );
+                    )?;
                 }
             }
-            Ok(out)
         }
     }
+    Ok(out)
 }
 
 pub fn compile(document: &StationDocument, target: &TargetProfile) -> Result<CompiledStation> {
@@ -193,7 +277,7 @@ pub fn compile(document: &StationDocument, target: &TargetProfile) -> Result<Com
 
     let mut expanded = HashMap::new();
     for list in &cp.frequency_lists {
-        expanded.insert(list.id.as_str(), frequencies(&list.source)?);
+        expanded.insert(list.id.as_str(), frequencies(&list.source, target.max_scan_candidates)?);
     }
     let mut candidates = Vec::new();
     let mut candidate_set = HashSet::new();
@@ -465,6 +549,16 @@ pub fn import_legacy(text: &str) -> Result<ImportResult> {
         return Err(crate::Error::Quota("legacy import bytes"));
     }
     let raw: toml::Value = toml::from_str(text)?;
+    if let Some(soapy) = raw.get("phy_io").and_then(|p| p.get("soapysdr")) {
+        for field in ["tx_freq", "rx_freq"] {
+            if let Some(value) = soapy.get(field) {
+                let hz = value.as_float().or_else(|| value.as_integer().map(|v| v as f64));
+                if hz.is_none_or(|v| !v.is_finite() || v <= 0.0) {
+                    return Err(invalid("authored legacy frequency must be finite and positive; omit an unset seed"));
+                }
+            }
+        }
+    }
     if let Some(lists) = raw.get("frequency_list").and_then(toml::Value::as_array) {
         for list in lists {
             if let Some(offsets) = list.get("range").and_then(|r| r.get("offsets")).and_then(toml::Value::as_array)

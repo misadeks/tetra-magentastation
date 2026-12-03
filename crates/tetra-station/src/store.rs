@@ -119,11 +119,15 @@ fn connection(path: &Path) -> Result<Connection> {
     }
     let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
     connection.busy_timeout(Duration::from_secs(2))?;
+    connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;")?;
     Ok(connection)
 }
 
 fn configure(connection: &Connection) -> Result<()> {
-    connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=DELETE; PRAGMA synchronous=EXTRA; PRAGMA trusted_schema=OFF;")?;
+    connection.execute_batch(
+        "PRAGMA foreign_keys=ON; PRAGMA journal_mode=DELETE; PRAGMA synchronous=EXTRA; PRAGMA trusted_schema=OFF;
+        PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT;",
+    )?;
     let fk: i64 = connection.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
     let sync: i64 = connection.query_row("PRAGMA synchronous", [], |r| r.get(0))?;
     let journal: String = connection.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
@@ -394,6 +398,20 @@ impl Store {
             revision: self.token(id),
             engine_fingerprint,
         }))
+    }
+
+    /// Explicit maintenance selection for the next start; never starts an engine or fakes readiness.
+    pub fn select_startup(&mut self, target: &RevisionToken) -> Result<()> {
+        self.check_token(target)?;
+        self.compiled_revision(target)?;
+        let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let unresolved: i64 = tx.query_row("SELECT count(*) FROM applies WHERE initialized=0", [], |r| r.get(0))?;
+        if unresolved != 0 {
+            return Err(Error::Conflict);
+        }
+        tx.execute("UPDATE station_head SET boot_selected=? WHERE singleton=1", [&target.revision_id])?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Historical last-good evidence only. Host must first verify a fresh matching engine ACK.

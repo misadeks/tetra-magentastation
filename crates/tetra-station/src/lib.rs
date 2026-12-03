@@ -10,7 +10,7 @@ pub mod model;
 pub mod shared;
 pub mod store;
 
-pub use compiler::{CompiledStation, ImportResult, TargetProfile, compile, import_legacy};
+pub use compiler::{CompiledStation, ImportResult, LegacyExport, TargetProfile, compile, export_legacy, import_legacy};
 pub use model::StationDocument;
 pub use store::{Heads, RevisionToken, Store, StoreBinding};
 
