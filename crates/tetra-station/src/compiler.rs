@@ -1,0 +1,694 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tetra_config::magentastation as old;
+
+use crate::{Result, invalid, model::*};
+
+pub const COMPILER_VERSION: &str = "tetra-station-engine/1";
+
+/// Deployment constraints are trusted host input, not remotely editable programming.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TargetProfile {
+    pub target_id: String,
+    pub max_scan_candidates: usize,
+    pub max_initial_groups: usize,
+    pub min_frequency_hz: u32,
+    pub max_frequency_hz: u32,
+    pub allowed_sample_rates: Vec<u32>,
+    pub gain_limits: BTreeMap<String, (f64, f64)>,
+}
+
+impl Default for TargetProfile {
+    fn default() -> Self {
+        Self {
+            target_id: "hosted-ms-v1".into(),
+            max_scan_candidates: 256,
+            max_initial_groups: 63,
+            min_frequency_hz: 1,
+            max_frequency_hz: u32::MAX,
+            allowed_sample_rates: Vec::new(),
+            gain_limits: BTreeMap::new(),
+        }
+    }
+}
+
+impl TargetProfile {
+    pub fn handset() -> Self {
+        Self {
+            target_id: "handset-ms-v1".into(),
+            max_scan_candidates: 16,
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompiledStation {
+    /// Internal adapter format only. It never contains host credentials or listener policy.
+    pub engine_toml: String,
+    pub engine_fingerprint: String,
+    pub compiler_version: String,
+    pub target: TargetProfile,
+    pub scan_candidates_hz: Vec<u32>,
+    pub initial_groups: Vec<u32>,
+    pub warnings: Vec<String>,
+}
+
+impl CompiledStation {
+    pub fn stack_config(&self) -> Result<old::StackConfig> {
+        old::from_toml_str(&self.engine_toml).map_err(|_| invalid("compiled engine snapshot failed validation"))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImportResult {
+    pub document: StationDocument,
+    pub warnings: Vec<String>,
+}
+
+fn ids<'a>(values: impl Iterator<Item = &'a str>) -> Result<()> {
+    let mut seen = HashSet::new();
+    for id in values {
+        if id.is_empty() || id.len() > 128 || id.trim() != id || id.chars().any(char::is_control) || !seen.insert(id) {
+            return Err(invalid(
+                "stable IDs must be unique, nonempty, at most 128 bytes and contain no control characters",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn unique_refs(values: &[String], exists: impl Fn(&str) -> bool, path: &str) -> Result<()> {
+    let mut seen = HashSet::new();
+    for value in values {
+        if !exists(value) || !seen.insert(value) {
+            return Err(invalid(format!("{path}: duplicate or dangling reference")));
+        }
+    }
+    Ok(())
+}
+
+fn ordered<T>(items: &[T], key: impl Fn(&T) -> (u32, &str)) -> Vec<&T> {
+    let mut result: Vec<_> = items.iter().collect();
+    result.sort_by(|a, b| key(a).cmp(&key(b)));
+    result
+}
+
+/// Validate before materializing any legacy range. Every expansion has a fixed work bound.
+fn frequencies(source: &FrequencySource) -> Result<Vec<u32>> {
+    match source {
+        FrequencySource::List { frequencies_hz } => {
+            if frequencies_hz.is_empty() || frequencies_hz.len() > MAX_OBJECTS || frequencies_hz.contains(&0) {
+                return Err(invalid("frequency list must contain 1..=4096 positive frequencies"));
+            }
+            Ok(frequencies_hz.clone())
+        }
+        FrequencySource::Range {
+            band,
+            start_carrier,
+            stop_carrier,
+            step,
+            offsets_hz,
+        } => {
+            if *band > 8
+                || *stop_carrier > 3999
+                || start_carrier >= stop_carrier
+                || *step == 0
+                || offsets_hz.len() > 4
+                || offsets_hz.iter().any(|o| !old::LEGAL_FREQ_OFFSETS_HZ.contains(o))
+            {
+                return Err(invalid("frequency range exceeds band/carrier/step/offset bounds"));
+            }
+            let offsets: &[i16] = if offsets_hz.is_empty() { &[0] } else { offsets_hz };
+            let mut out = Vec::new();
+            for carrier in (*start_carrier..=*stop_carrier).step_by(usize::from(*step)) {
+                for offset in offsets {
+                    let hz = i64::from(*band) * 100_000_000 + i64::from(carrier) * 25_000 + i64::from(*offset);
+                    out.push(
+                        u32::try_from(hz)
+                            .ok()
+                            .filter(|v| *v > 0)
+                            .ok_or_else(|| invalid("nonpositive range frequency"))?,
+                    );
+                }
+            }
+            Ok(out)
+        }
+    }
+}
+
+pub fn compile(document: &StationDocument, target: &TargetProfile) -> Result<CompiledStation> {
+    if document.schema_version != DOCUMENT_VERSION || serde_json::to_vec(document)?.len() > MAX_DOCUMENT_BYTES {
+        return Err(invalid("unsupported document version or document exceeds 768 KiB"));
+    }
+    if target.target_id.is_empty()
+        || target.max_scan_candidates == 0
+        || target.max_scan_candidates > 256
+        || target.max_initial_groups == 0
+        || target.max_initial_groups > 63
+        || target.min_frequency_hz == 0
+        || target.min_frequency_hz > target.max_frequency_hz
+    {
+        return Err(invalid("invalid target profile or capacity exceeds implemented core"));
+    }
+    let cp = &document.codeplug;
+    ids(std::iter::once(cp.id.as_str()))?;
+    let count = cp.networks.len()
+        + cp.folders.len()
+        + cp.talkgroups.len()
+        + cp.frequency_lists.len()
+        + cp.scanlists.len()
+        + cp.gateways.len()
+        + cp.contacts.len()
+        + cp.legacy.carrier_hints.len();
+    if count > MAX_OBJECTS {
+        return Err(crate::Error::Quota("codeplug objects"));
+    }
+    ids(cp.networks.iter().map(|x| x.id.as_str()))?;
+    ids(cp.folders.iter().map(|x| x.id.as_str()))?;
+    ids(cp.talkgroups.iter().map(|x| x.id.as_str()))?;
+    ids(cp.frequency_lists.iter().map(|x| x.id.as_str()))?;
+    ids(cp.scanlists.iter().map(|x| x.id.as_str()))?;
+    ids(cp.gateways.iter().map(|x| x.id.as_str()))?;
+    ids(cp.contacts.iter().map(|x| x.id.as_str()))?;
+    ids(cp.legacy.carrier_hints.iter().map(|x| x.id.as_str()))?;
+    let home = cp
+        .networks
+        .iter()
+        .find(|x| x.id == cp.home_network)
+        .ok_or_else(|| invalid("codeplug.home_network: dangling reference"))?;
+    let tg: HashMap<_, _> = cp.talkgroups.iter().map(|x| (x.id.as_str(), x.gssi)).collect();
+    let resolve = |id: &str| tg.get(id).copied().ok_or_else(|| invalid("talkgroup reference is dangling"));
+    unique_refs(&cp.acquisition, |id| cp.frequency_lists.iter().any(|x| x.id == id), "acquisition")?;
+    unique_refs(&cp.startup.attach_talkgroups, |id| tg.contains_key(id), "startup.attach_talkgroups")?;
+    unique_refs(
+        &cp.startup.enabled_scanlists,
+        |id| cp.scanlists.iter().any(|x| x.id == id),
+        "startup.enabled_scanlists",
+    )?;
+
+    let mut expanded = HashMap::new();
+    for list in &cp.frequency_lists {
+        expanded.insert(list.id.as_str(), frequencies(&list.source)?);
+    }
+    let mut candidates = Vec::new();
+    let mut candidate_set = HashSet::new();
+    for id in &cp.acquisition {
+        for &hz in &expanded[id.as_str()] {
+            if hz < target.min_frequency_hz || hz > target.max_frequency_hz {
+                return Err(invalid("acquisition frequency outside deployment target"));
+            }
+            if candidate_set.insert(hz) {
+                if candidates.len() == target.max_scan_candidates {
+                    return Err(invalid("deduplicated scan candidates exceed target capacity"));
+                }
+                candidates.push(hz);
+            }
+        }
+    }
+    let seed = &document.legacy_seeds;
+    for hz in [seed.initial_downlink_hz, seed.initial_uplink_hz].into_iter().flatten() {
+        if !hz.is_finite() || hz < f64::from(target.min_frequency_hz) || hz > f64::from(target.max_frequency_hz) {
+            return Err(invalid("authored frequency seed is not finite/positive or outside target"));
+        }
+    }
+    if seed.cell.band > 8
+        || seed.cell.main_carrier > 3999
+        || seed.cell.duplex_index > 7
+        || seed.cell.colour_code > 63
+        || !old::LEGAL_FREQ_OFFSETS_HZ.contains(&seed.cell.offset_hz)
+    {
+        return Err(invalid("legacy cell seed exceeds RF field bounds"));
+    }
+    let soapy = document
+        .device
+        .soapysdr
+        .as_ref()
+        .map(|d| -> Result<_> {
+            if !d.ppm_error.is_finite() || d.sample_rate.is_some_and(|v| !v.is_finite() || v <= 0.0) {
+                return Err(invalid("device rate/calibration must be finite and rate positive"));
+            }
+            if !target.allowed_sample_rates.is_empty()
+                && !d
+                    .sample_rate
+                    .is_some_and(|rate| target.allowed_sample_rates.iter().any(|v| f64::from(*v) == rate))
+            {
+                return Err(invalid("sample rate is not explicitly allowed by deployment target"));
+            }
+            for (direction, gains) in [("rx", &d.rx_gains), ("tx", &d.tx_gains)] {
+                for (name, value) in gains {
+                    if name.is_empty() || !value.is_finite() {
+                        return Err(invalid("gain names must be nonempty and values finite"));
+                    }
+                    if let Some((min, max)) = target.gain_limits.get(&format!("{direction}:{name}"))
+                        && (!min.is_finite() || !max.is_finite() || min > max || value < min || value > max)
+                    {
+                        return Err(invalid("gain violates deployment restriction"));
+                    }
+                }
+            }
+            let derived = seed.initial_downlink_hz.is_none() && !candidates.is_empty();
+            Ok(old::CfgSoapySdr {
+                ul_freq: seed.initial_uplink_hz.unwrap_or(0.0),
+                dl_freq: seed
+                    .initial_downlink_hz
+                    .unwrap_or_else(|| candidates.first().copied().map(f64::from).unwrap_or(0.0)),
+                dl_freq_seeded: derived,
+                ppm_err: d.ppm_error,
+                device: d.selector.clone(),
+                fs: d.sample_rate,
+                rx_ch: d.rx_channel,
+                tx_ch: d.tx_channel,
+                rx_ant: d.rx_antenna.clone(),
+                tx_ant: d.tx_antenna.clone(),
+                rx_gains: d.rx_gains.clone().into_iter().collect(),
+                tx_gains: d.tx_gains.clone().into_iter().collect(),
+            })
+        })
+        .transpose()?;
+    if document.device.soapysdr.is_none() && (seed.initial_downlink_hz.is_some() || seed.initial_uplink_hz.is_some()) {
+        return Err(invalid("frequency seeds require a Soapy device record"));
+    }
+    let mut base = cp.startup.raw_attach_groups.clone();
+    for id in &cp.startup.attach_talkgroups {
+        base.push(resolve(id)?);
+    }
+    let lists: Vec<_> = ordered(&cp.scanlists, |x| (x.order, &x.id))
+        .into_iter()
+        .map(|x| {
+            unique_refs(&x.talkgroups, |id| tg.contains_key(id), "scanlist.talkgroups")?;
+            Ok(old::CfgScanlist {
+                name: x.id.clone(),
+                talkgroups: x.talkgroups.iter().map(|id| resolve(id)).collect::<Result<_>>()?,
+                active: cp.startup.enabled_scanlists.contains(&x.id),
+                order: x.order,
+            })
+        })
+        .collect::<Result<_>>()?;
+    let codeplug = old::CfgCodeplug {
+        folders: cp
+            .folders
+            .iter()
+            .map(|x| old::CfgFolder {
+                id: x.id.clone(),
+                name: x.name.clone(),
+                order: x.order,
+            })
+            .collect(),
+        talkgroups: cp
+            .talkgroups
+            .iter()
+            .map(|x| old::CfgTalkgroup {
+                gssi: x.gssi,
+                name: x.name.clone(),
+                folder: x.folder.clone(),
+                class_of_usage: x.class_of_usage_hint,
+                order: x.order,
+            })
+            .collect(),
+        networks: ordered(&cp.networks, |x| (x.order, &x.id))
+            .into_iter()
+            .map(|x| old::CfgNetwork {
+                mcc: x.mcc,
+                mnc: x.mnc,
+                name: x.name.clone(),
+                priority: x.priority_hint,
+            })
+            .collect(),
+        frequency_lists: cp
+            .acquisition
+            .iter()
+            .map(|id| old::CfgFrequencyList {
+                name: id.clone(),
+                mode: old::FrequencyListMode::List,
+                frequencies: expanded[id.as_str()].clone(),
+                range: None,
+                dwell_ms: 1000,
+            })
+            .collect(),
+        scanlists: lists,
+        gateways: cp
+            .gateways
+            .iter()
+            .map(|x| old::CfgGateway {
+                id: x.id.clone(),
+                name: x.name.clone(),
+                gateway_issi: x.gateway_issi,
+                prefix: x.prefix.clone(),
+            })
+            .collect(),
+        contacts: cp
+            .contacts
+            .iter()
+            .map(|x| old::CfgContact {
+                name: x.name.clone(),
+                callsign: x.callsign.clone(),
+                order: x.order,
+                target: match &x.target {
+                    ContactTarget::Issi { issi } => old::CfgContactTarget::Issi(*issi),
+                    ContactTarget::External { gateway, number } => old::CfgContactTarget::Phone {
+                        gateway: gateway.clone(),
+                        number: number.clone(),
+                    },
+                },
+            })
+            .collect(),
+        home_display: cp.features.home_display.as_ref().map(|x| old::CfgHomeDisplay {
+            enabled: x.enabled,
+            pid: x.pid,
+        }),
+        carrier_overrides: cp
+            .legacy
+            .carrier_hints
+            .iter()
+            .map(|x| old::CfgCarrierOverride {
+                name: x.name.clone(),
+                freq_band: x.band,
+                main_carrier: x.carrier,
+                freq_offset_hz: x.offset_hz,
+                colour_code: x.colour_code,
+                duplex_index: x.duplex_index,
+                custom_duplex_spacing: x.custom_duplex_spacing,
+                rx_only: x.rx_only_hint,
+            })
+            .collect(),
+    };
+    codeplug.validate().map_err(invalid)?;
+    for list in &cp.frequency_lists {
+        if list.name.trim().is_empty() || list.dwell_ms_hint == 0 {
+            return Err(invalid("frequency list label/dwell hint invalid"));
+        }
+    }
+    let c = &seed.cell;
+    let cfg = old::StackConfig {
+        stack_mode: old::StackMode::Ms,
+        debug_log: None,
+        control: None,
+        telemetry: None,
+        interface: Default::default(),
+        phy_io: old::CfgPhyIo {
+            backend: document.device.backend,
+            soapysdr: soapy,
+        },
+        net: old::CfgNetInfo {
+            mcc: home.mcc,
+            mnc: home.mnc,
+        },
+        cell: old::CfgCellInfo {
+            main_carrier: c.main_carrier,
+            freq_band: c.band,
+            freq_offset_hz: c.offset_hz,
+            duplex_spacing_id: c.duplex_index,
+            custom_duplex_spacing: c.custom_duplex_spacing,
+            reverse_operation: c.reverse_operation,
+            location_area: c.location_area,
+            colour_code: c.colour_code,
+        },
+        duplex_table: old::duplex_dto_to_cfg(old::DuplexTableDto {
+            overrides: Some(cp.duplex.iter().map(|(i, hz)| (*i, *hz)).collect()),
+            extra: HashMap::new(),
+        })
+        .map_err(invalid)?,
+        ms: Some(old::CfgMs {
+            issi: document.subscriber.issi,
+            subscriber_class: document.subscriber.subscriber_class,
+            attach_groups: base,
+            registration: document.subscriber.registration.clone(),
+        }),
+        codeplug,
+    };
+    cfg.validate().map_err(invalid)?;
+    let initial_groups: Vec<_> = cfg.initial_groups().map_err(invalid)?.iter().copied().collect();
+    if initial_groups.len() > target.max_initial_groups {
+        return Err(invalid("initial affiliation exceeds deployment target capacity"));
+    }
+    // Effective projection is explicit: presentation and stored-only hints never enter it.
+    let networks: BTreeSet<_> = cp.networks.iter().map(|n| (n.mcc, n.mnc)).collect();
+    let groups: BTreeMap<_, _> = cp.talkgroups.iter().map(|g| (&g.id, g.gssi)).collect();
+    let scanlists: Vec<_> = cfg.codeplug.scanlists.iter().map(|s| (&s.name, &s.talkgroups, s.active)).collect();
+    let semantics = serde_json::json!({
+        "compiler":COMPILER_VERSION,"target":target,"subscriber":document.subscriber,
+        "device":document.device,"seeds":seed,"duplex":cp.duplex,
+        "home":[home.mcc,home.mnc],"networks":networks,"candidates":candidates,
+        "groups":groups,"scanlists":scanlists,"base_groups":cfg.ms.as_ref().map(|m| &m.attach_groups)
+    });
+    let engine_fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(&semantics)?));
+    let mut warnings = Vec::new();
+    if cp.networks.iter().any(|n| n.priority_hint != 0)
+        || cp.frequency_lists.iter().any(|f| f.dwell_ms_hint != 1000)
+        || !cp.legacy.carrier_hints.is_empty()
+        || cp.talkgroups.iter().any(|g| g.class_of_usage_hint.is_some())
+    {
+        warnings.push("priority/dwell/carrier/class-of-usage hints are stored only; rx_only is not TX inhibition".into());
+    }
+    if cp.startup.raw_attach_groups.contains(&0) {
+        warnings.push("legacy raw startup GSSI zero is retained (core accepts it); it is not a valid programmed talkgroup".into());
+    }
+    Ok(CompiledStation {
+        engine_toml: old::to_toml_string(&cfg).map_err(invalid)?,
+        engine_fingerprint,
+        compiler_version: COMPILER_VERSION.into(),
+        target: target.clone(),
+        scan_candidates_hz: candidates,
+        initial_groups,
+        warnings,
+    })
+}
+
+/// Legacy parsing is migration only, never a fallback for an absent store.
+pub fn import_legacy(text: &str) -> Result<ImportResult> {
+    if text.len() > MAX_DOCUMENT_BYTES {
+        return Err(crate::Error::Quota("legacy import bytes"));
+    }
+    let raw: toml::Value = toml::from_str(text)?;
+    if let Some(lists) = raw.get("frequency_list").and_then(toml::Value::as_array) {
+        for list in lists {
+            if let Some(offsets) = list.get("range").and_then(|r| r.get("offsets")).and_then(toml::Value::as_array)
+                && offsets.len() > 4
+            {
+                return Err(invalid("legacy range offset count exceeds bounded compiler input"));
+            }
+        }
+    }
+    let cfg = old::from_toml_str(text).map_err(|_| invalid("legacy 0.6/0.7 configuration failed validation"))?;
+    let ms = cfg.ms.as_ref().ok_or_else(|| invalid("legacy subscriber is required"))?;
+    let c = &cfg.codeplug;
+    let group_id = |gssi: u32| format!("tg-{gssi:06x}");
+    let mut networks: Vec<_> = c
+        .networks
+        .iter()
+        .enumerate()
+        .map(|(i, n)| Network {
+            id: format!("net-{}-{}", n.mcc, n.mnc),
+            name: n.name.clone(),
+            order: i as u32,
+            mcc: n.mcc,
+            mnc: n.mnc,
+            priority_hint: n.priority,
+        })
+        .collect();
+    let home_network = format!("net-{}-{}", cfg.net.mcc, cfg.net.mnc);
+    if !networks.iter().any(|n| n.id == home_network) {
+        networks.push(Network {
+            id: home_network.clone(),
+            name: None,
+            order: networks.len() as u32,
+            mcc: cfg.net.mcc,
+            mnc: cfg.net.mnc,
+            priority_hint: 0,
+        });
+    }
+    let frequency_lists: Vec<_> = c
+        .frequency_lists
+        .iter()
+        .enumerate()
+        .map(|(i, f)| FrequencyList {
+            id: format!("fl-{i}"),
+            name: f.name.clone(),
+            order: i as u32,
+            dwell_ms_hint: f.dwell_ms,
+            source: match f.mode {
+                old::FrequencyListMode::List => FrequencySource::List {
+                    frequencies_hz: f.frequencies.clone(),
+                },
+                old::FrequencyListMode::Range => {
+                    let r = f.range.as_ref().expect("legacy validated range");
+                    FrequencySource::Range {
+                        band: r.band,
+                        start_carrier: r.start_carrier,
+                        stop_carrier: r.stop_carrier,
+                        step: r.step,
+                        offsets_hz: r.offsets.clone(),
+                    }
+                }
+            },
+        })
+        .collect();
+    let scanlists: Vec<_> = c
+        .scanlists_sorted()
+        .into_iter()
+        .enumerate()
+        .map(|(i, s)| Scanlist {
+            id: format!("sl-{i}"),
+            name: s.name.clone(),
+            order: i as u32,
+            talkgroups: s.talkgroups.iter().map(|g| group_id(*g)).collect(),
+        })
+        .collect();
+    let enabled_scanlists = c
+        .scanlists_sorted()
+        .into_iter()
+        .enumerate()
+        .filter(|(_, s)| s.active)
+        .map(|(i, _)| format!("sl-{i}"))
+        .collect();
+    let s = cfg.phy_io.soapysdr.as_ref();
+    let seed = &cfg.cell;
+    let document = StationDocument {
+        schema_version: DOCUMENT_VERSION,
+        subscriber: Subscriber {
+            issi: ms.issi,
+            subscriber_class: ms.subscriber_class,
+            registration: ms.registration.clone(),
+        },
+        device: Device {
+            backend: cfg.phy_io.backend,
+            soapysdr: s.map(|s| SoapyDevice {
+                selector: s.device.clone(),
+                sample_rate: s.fs,
+                ppm_error: s.ppm_err,
+                rx_channel: s.rx_ch,
+                tx_channel: s.tx_ch,
+                rx_antenna: s.rx_ant.clone(),
+                tx_antenna: s.tx_ant.clone(),
+                rx_gains: s.rx_gains.clone().into_iter().collect(),
+                tx_gains: s.tx_gains.clone().into_iter().collect(),
+            }),
+        },
+        legacy_seeds: LegacySeeds {
+            initial_downlink_hz: s.and_then(|s| (s.dl_freq > 0.0 && !s.dl_freq_seeded).then_some(s.dl_freq)),
+            initial_uplink_hz: s.and_then(|s| (s.ul_freq > 0.0).then_some(s.ul_freq)),
+            cell: CellSeed {
+                main_carrier: seed.main_carrier,
+                band: seed.freq_band,
+                offset_hz: seed.freq_offset_hz,
+                duplex_index: seed.duplex_spacing_id,
+                custom_duplex_spacing: seed.custom_duplex_spacing,
+                reverse_operation: seed.reverse_operation,
+                location_area: seed.location_area,
+                colour_code: seed.colour_code,
+            },
+        },
+        codeplug: Codeplug {
+            id: "legacy-codeplug".into(),
+            home_network,
+            networks,
+            folders: c
+                .folders_sorted()
+                .into_iter()
+                .enumerate()
+                .map(|(i, f)| Folder {
+                    id: f.id.clone(),
+                    name: f.name.clone(),
+                    order: i as u32,
+                })
+                .collect(),
+            talkgroups: {
+                let mut groups: Vec<_> = c.talkgroups.iter().collect();
+                groups.sort_by_key(|g| (g.order, &g.name, g.gssi));
+                groups
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, g)| Talkgroup {
+                        id: group_id(g.gssi),
+                        name: g.name.clone(),
+                        order: i as u32,
+                        gssi: g.gssi,
+                        folder: g.folder.clone(),
+                        class_of_usage_hint: g.class_of_usage,
+                    })
+                    .collect()
+            },
+            acquisition: frequency_lists.iter().map(|f| f.id.clone()).collect(),
+            frequency_lists,
+            scanlists,
+            startup: Startup {
+                attach_talkgroups: Vec::new(),
+                raw_attach_groups: ms.attach_groups.clone(),
+                enabled_scanlists,
+            },
+            gateways: c
+                .gateways
+                .iter()
+                .enumerate()
+                .map(|(i, g)| Gateway {
+                    id: g.id.clone(),
+                    name: g.name.clone(),
+                    order: i as u32,
+                    gateway_issi: g.gateway_issi,
+                    prefix: g.prefix.clone(),
+                })
+                .collect(),
+            contacts: c
+                .contacts_sorted()
+                .into_iter()
+                .enumerate()
+                .map(|(i, c)| Contact {
+                    id: format!("contact-{i}"),
+                    name: c.name.clone(),
+                    order: i as u32,
+                    callsign: c.callsign.clone(),
+                    target: match &c.target {
+                        old::CfgContactTarget::Issi(issi) => ContactTarget::Issi { issi: *issi },
+                        old::CfgContactTarget::Phone { number, gateway } => ContactTarget::External {
+                            number: number.clone(),
+                            gateway: gateway.clone(),
+                        },
+                    },
+                })
+                .collect(),
+            duplex: cfg
+                .duplex_table
+                .entries()
+                .iter()
+                .enumerate()
+                .filter_map(|(i, hz)| hz.map(|hz| (i as u8, hz)))
+                .collect(),
+            features: Features {
+                home_display: c.home_display.map(|h| HomeDisplay {
+                    enabled: h.enabled,
+                    pid: h.pid,
+                }),
+            },
+            legacy: LegacyHints {
+                carrier_hints: c
+                    .carrier_overrides
+                    .iter()
+                    .enumerate()
+                    .map(|(i, h)| CarrierHint {
+                        id: format!("hint-{i}"),
+                        name: h.name.clone(),
+                        order: i as u32,
+                        band: h.freq_band,
+                        carrier: h.main_carrier,
+                        offset_hz: h.freq_offset_hz,
+                        colour_code: h.colour_code,
+                        duplex_index: h.duplex_index,
+                        custom_duplex_spacing: h.custom_duplex_spacing,
+                        rx_only_hint: h.rx_only,
+                    })
+                    .collect(),
+            },
+        },
+    };
+    let compiled = compile(&document, &TargetProfile::default())?;
+    let mut warnings = compiled.warnings;
+    if cfg.control.is_some() || cfg.telemetry.is_some() || raw.get("interface").is_some() || cfg.debug_log.is_some() {
+        warnings.push("host listener/logging/legacy transport and credentials are excluded; provision host TOML and protected credential references separately".into());
+    }
+    Ok(ImportResult { document, warnings })
+}

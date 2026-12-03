@@ -6,6 +6,7 @@ members = [
     "crates/tetra-core",
     "crates/tetra-saps",
     "crates/tetra-config",
+    "crates/tetra-station",
     "crates/tetra-pdus",
     "crates/tetra-entities",
     "crates/tetra-ms-types",
@@ -27,6 +28,7 @@ license = "Apache-2.0"
 # Internal crates
 tetra-core = { path = "crates/tetra-core" }
 tetra-config = { path = "crates/tetra-config" }
+tetra-station = { path = "crates/tetra-station" }
 tetra-saps = { path = "crates/tetra-saps" }
 tetra-pdus = { path = "crates/tetra-pdus" }
 tetra-entities = { path = "crates/tetra-entities" }

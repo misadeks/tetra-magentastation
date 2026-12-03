@@ -1,0 +1,81 @@
+# Station authority
+
+`tetra-station` is a **std-only, host-owned** library. It does not depend on
+`tetra-entities`, run a service, operate hardware, or change the portable C ABI.
+Keep its synchronous compilation, filesystem and SQLite calls in a bounded host
+worker, never on a radio-processing thread.
+
+## Programming
+
+`StationDocument` is the version-1 JSON/TOML aggregate. Stable IDs identify
+networks, folders, talkgroups, acquisition lists, scanlists, gateways and
+contacts; labels are not references. `compile(document, target)` validates the
+complete graph and effective target limits before producing an internal legacy
+engine TOML snapshot and deterministic engine fingerprint. Explicit acquisition
+order controls scanning. Empty startup memberships remain empty.
+
+The fingerprint includes compiler/target semantics, subscriber/device settings,
+home/allowed networks, acquisition and group policy. Presentation and explicitly
+stored-only legacy hints do not restart an otherwise matching initialized engine.
+The generic target is not hardware qualification; trusted deployments should
+provide their rate/frequency/gain restrictions.
+
+`import_legacy` explicitly migrates validated 0.6/0.7 input with deterministic IDs,
+preserving inverted legacy frequency names (`tx_freq` means downlink), authored
+seeds, raw startup groups and registration policy. Warnings label unsupported
+priority/dwell/carrier/class hints; `rx_only` does **not** inhibit transmission.
+Host endpoints, logging and credentials are excluded and must be provisioned
+separately. `portable_codeplug()` excludes subscriber identity, PHY programming,
+host settings, credentials and shared history.
+
+## Host bootstrap
+
+`HostConfig::load` reads authoritative host TOML and resolves every relative path
+against that file's directory. It contains database and external binding paths,
+management listener/editor/origins/served authorities, protected token/TLS file
+references, logging, recovery and supervisor policy. Radio programming never
+duplicates these fields. `status()` omits credentials and credential locations.
+Non-loopback listeners require explicit authentication and TLS references; the
+host must still implement authority/origin validation, permission checks, TLS and
+browser-supported trust/enrollment. References alone do not provide TLS.
+
+## Provisioning and revisions
+
+`Store::open` never creates or repairs an absent/corrupt/mismatched database.
+Explicit `initialize` writes a pending protected external identity binding before
+creating the database, then publishes the ready binding after commit. Interrupted
+publication requires explicit `finalize_initialization`; existing unbound v1
+stores require explicit `adopt`. Never remove a pending binding and automatically
+initialize a new radio identity.
+
+Each store uses one connection/writer, verified foreign keys, rollback journal
+`DELETE` and `synchronous=EXTRA`. Typed revision-scoped tables and composite
+foreign keys keep references within an immutable revision. Leaf registration,
+device and range values use typed serde encoding, not an old-TOML database blob.
+Revisions retain bounded rollback history and selected/pinned heads.
+
+`commit(expected_saved, document, target, submission_key)` atomically records the
+complete validated revision, CAS saved head and durable receipt. Save cannot
+change boot-selected or last-good. Retry a lost response with the identical key
+and payload; stale bases conflict. `select_apply(exact_revision, operation_id)`
+pins and selects only that admitted immutable target; later saves do not retarget
+it. `record_initialized` records historical last-good only. The host must verify
+matching fresh engine generation/initialization evidence before calling it, and
+keep live active readiness in RAM. Metadata-only Apply still requires that live
+evidence. Restart reads **boot-selected**, not latest saved.
+
+## Backup and recovery
+
+`backup` uses SQLite's online backup API to a new protected destination. Full
+backups contain the shared station dataset, not host credentials. Close/quiesce
+all store connections before `restore`; restoration uses SQLite's recovery API,
+publishes a pending external binding, rotates the recovery/submission epochs and
+quarantines uncertain pending sends. Old tokens/cursors cannot address the new
+generation. IDs use UUIDs, not rolled-back counters. A pending restore remains a
+visible recovery condition if either artifact cannot be completed.
+
+SQLite is not encryption or an authorization boundary. Protect the database,
+binding, journals, backups and exports with service-account filesystem controls.
+New files use owner-only Unix modes; Windows deployments must supply protected
+directory ACLs. Directory durability depends on the platform/filesystem/VFS.
+Ordinary host tests do not qualify physical power-cut behavior or flash latency.
