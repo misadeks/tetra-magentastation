@@ -587,6 +587,7 @@ pub fn run() -> Result<(), String> {
     let ToEngine::Initialize {
         engine_toml,
         network_duplex,
+        frequency_limits,
         intent,
         identity,
         logging,
@@ -605,15 +606,17 @@ pub fn run() -> Result<(), String> {
         .map(|network| {
             let mut table = tetra_core::freqs::DuplexTable::default();
             for (index, spacing) in network.overrides {
-                if index > 7 {
-                    return Err("invalid compiled network duplex index".to_string());
+                if index > 7 || table.entries()[usize::from(index)].is_some() {
+                    return Err("duplicate or invalid compiled network duplex index".to_string());
                 }
                 table.set(index, Some(spacing));
             }
             Ok((network.mcc, network.mnc, table))
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let mut config = SharedConfig::from_parts(config, None).with_network_duplex_policies(policies)?;
+    let mut config = SharedConfig::from_parts(config, None)
+        .with_network_duplex_policies(policies)?
+        .with_frequency_limits(frequency_limits.0, frequency_limits.1)?;
     let _logs = super::logging::initialize(&logging, "radio.log")?;
     let running = Arc::new(AtomicBool::new(true));
     let signal = running.clone();

@@ -198,9 +198,27 @@ pub struct SharedConfig {
     /// Mutable state guarded with RwLock (write by the stack, read by others).
     state: Arc<RwLock<StackState>>,
     network_duplex: Arc<Option<BTreeMap<(u16, u16), DuplexTable>>>,
+    frequency_limits: Option<(u32, u32)>,
 }
 
 impl SharedConfig {
+    pub fn with_frequency_limits(mut self, min: u32, max: u32) -> Result<Self, String> {
+        if min == 0 || min > max {
+            return Err("invalid host radio frequency limits".into());
+        }
+        self.frequency_limits = Some((min, max));
+        Ok(self)
+    }
+
+    pub fn check_frequency(&self, hz: u32) -> Result<(), String> {
+        if let Some((min, max)) = self.frequency_limits
+            && !(min..=max).contains(&hz)
+        {
+            return Err(format!("frequency {hz} Hz is outside configured radio limits {min}..{max} Hz"));
+        }
+        Ok(())
+    }
+
     /// Hosted immutable policy. None preserves explicit legacy global-table behavior.
     pub fn with_network_duplex_policies(mut self, policies: Vec<(u16, u16, DuplexTable)>) -> Result<Self, String> {
         if policies.len() > 4096 {
@@ -244,6 +262,7 @@ impl SharedConfig {
             cfg: Arc::new(RwLock::new(Arc::new(cfg))),
             state: Arc::new(RwLock::new(state.unwrap_or_default())),
             network_duplex: Arc::new(None),
+            frequency_limits: None,
         }
     }
 

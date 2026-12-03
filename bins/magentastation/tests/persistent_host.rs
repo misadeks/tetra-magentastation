@@ -45,6 +45,8 @@ config_version = "0.7"
 stack_mode = "Ms"
 [phy_io]
 backend = "None"
+[duplex_table]
+overrides = [[7, 9400000]]
 [net_info]
 mcc = 901
 mnc = 9999
@@ -258,6 +260,9 @@ fn missing_host_hardware_keeps_drafts_and_history_available_but_blocks_save_and_
     let fixture = Fixture::start_configured(true, false, 3000, false, |_| {});
     let mut editor = fixture.connect(&["management"]);
     let bootstrap = editor.ok("host.bootstrap", json!({}));
+    let asset = fixture.http("/contacts.js", &format!("127.0.0.1:{}", fixture.port), None);
+    assert!(asset.starts_with("HTTP/1.1 200"));
+    assert!(asset.ends_with(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/contacts.js"))));
     assert_eq!(bootstrap["hardware"]["configured"], false);
     assert!(bootstrap["hardware"]["device"].is_null());
     let configuration = editor.ok("config.read", json!({}));
@@ -292,6 +297,10 @@ fn explicit_v1_imports_preserve_real_subscriber_and_never_adopt_imported_hardwar
     old["device"] = json!({"backend":"None","soapysdr":null});
     old["codeplug"]["startup"].as_object_mut().unwrap().remove("choice");
     old["codeplug"]["duplex"] = json!({"7":9_400_000});
+    old["codeplug"]["contacts"] = json!([{
+        "id":"imported-contact","name":"Imported dispatch","order":0,"callsign":null,
+        "target":{"kind":"issi","issi":1000002}
+    }]);
     for network in old["codeplug"]["networks"].as_array_mut().unwrap() {
         network.as_object_mut().unwrap().remove("duplex");
     }
@@ -313,6 +322,8 @@ fn explicit_v1_imports_preserve_real_subscriber_and_never_adopt_imported_hardwar
     assert_eq!(full["document"]["schema_version"], 2);
     assert!(full["document"].get("device").is_none());
     assert_eq!(full["host_device"]["backend"], "None");
+    assert_eq!(full["contacts"][0]["id"], "imported-contact");
+    assert!(full["document"]["codeplug"].get("contacts").is_none());
     assert!(!full["import_warnings"].as_array().unwrap().is_empty());
     let portable = editor.ok(
         "maintenance.import",
@@ -322,10 +333,12 @@ fn explicit_v1_imports_preserve_real_subscriber_and_never_adopt_imported_hardwar
         }),
     );
     assert!(portable["host_device"].is_null());
+    assert_eq!(portable["contacts"][0]["id"], "imported-contact");
     assert_eq!(portable["document"]["subscriber"], before["document"]["subscriber"]);
     assert_eq!(portable["document"]["codeplug"]["networks"][0]["duplex"]["7"], 9_400_000);
     assert_eq!(editor.ok("host.bootstrap", json!({}))["hardware"], hardware);
     assert_eq!(editor.ok("config.read", json!({}))["revision"], before["revision"]);
+    assert!(editor.ok("contacts.list", json!({}))["contacts"].as_array().unwrap().is_empty());
     let export = editor.ok("maintenance.export", json!({"format":"codeplug_json"}));
     assert_eq!(export["document"]["schema_version"], 2);
     assert!(export["document"].get("subscriber").is_none());
@@ -391,7 +404,7 @@ fn startup_home_live_intent_metadata_and_cold_last_use_their_own_policies() {
     assert_eq!(admitted["radio_admission"]["network_affiliation_confirmed"], false);
     let before = editor.ok("config.read", json!({}));
     let mut edited = before["document"].clone();
-    edited["codeplug"]["contacts"][0]["name"] = json!("Metadata after live selection");
+    edited["codeplug"]["networks"][0]["name"] = json!("Metadata after live selection");
     edited["codeplug"]["startup"]["choice"] = json!({
         "mode":"programmed","home":{"talkgroup":"c","folder":"folder","scanlist":null}
     });
@@ -461,6 +474,144 @@ fn startup_home_live_intent_metadata_and_cold_last_use_their_own_policies() {
 }
 
 #[test]
+fn shared_contacts_have_own_versions_notifications_and_survive_programming_rollback() {
+    let fixture = Fixture::start(true);
+    let mut editor = fixture.connect(&["management"]);
+    let initial = editor.ready();
+    let original = editor.ok("config.read", json!({}));
+    let first = editor.ok("contacts.list", json!({}));
+    assert!(first["contacts"].as_array().unwrap().is_empty());
+    let mut observer = fixture.connect(&["management"]);
+    let mut contact = json!({"id":"dispatch","name":"Dispatch","callsign":"DISP","target":{"kind":"issi","issi":1000002}});
+    let saved = editor.ok(
+        "contacts.save",
+        json!({"scope":first["scope"],"expected_version":0,"contact":contact}),
+    );
+    assert_eq!(saved["version"], 1);
+    assert!(saved["route_error"].is_null());
+    let event = loop {
+        let frame = Client::read(&mut observer.socket);
+        if frame["event"] == "contacts.changed" {
+            break frame;
+        }
+    };
+    assert_eq!(event["payload"]["scope"], first["scope"]);
+    assert_eq!(event["payload"]["id"], "dispatch");
+    assert_eq!(event["payload"]["version"], 1);
+    assert_eq!(editor.ok("config.read", json!({}))["revision"], original["revision"]);
+    assert_eq!(
+        editor.ok("host.status", json!({}))["engine"]["generation"],
+        initial["engine"]["generation"]
+    );
+    contact["name"] = json!("Renamed dispatch");
+    let updated = observer.ok(
+        "contacts.save",
+        json!({"scope":first["scope"],"expected_version":1,"contact":contact}),
+    );
+    assert_eq!(updated["version"], 2);
+    assert_eq!(
+        editor.call(
+            "contacts.save",
+            json!({"scope":first["scope"],"expected_version":1,"contact":contact})
+        )["error"]["code"],
+        "conflict"
+    );
+    let mut stale = first["scope"].clone();
+    stale["recovery_epoch"] = json!("old-restore");
+    assert_eq!(
+        editor.call("contacts.delete", json!({"scope":stale,"id":"dispatch","expected_version":2}))["error"]["code"],
+        "resync_required"
+    );
+    let mut programming = original["document"].clone();
+    programming["codeplug"]["networks"][0]["name"] = json!("Program label");
+    let stage = editor.ok("config.stage", json!({"document":programming,"base_revision":original["revision"]}));
+    let program = editor.ok(
+        "config.commit",
+        json!({"stage_id":stage["stage_id"],"expected_revision":original["revision"]}),
+    );
+    editor.ok("config.apply", json!({"revision":program["revision"]}));
+    editor.ready();
+    editor.ok("config.apply", json!({"revision":original["revision"]}));
+    editor.ready();
+    assert_eq!(
+        editor.ok("contacts.get", json!({"id":"dispatch"}))["contact"]["name"],
+        "Renamed dispatch"
+    );
+    let operator = editor.ok("operator.read", json!({}));
+    let mut selection = operator["state"].clone();
+    selection["selected_contact"] = json!("dispatch");
+    let selected = editor.ok("operator.update", json!({"expected_version":operator["version"],"state":selection}));
+    let deleted = editor.ok(
+        "contacts.delete",
+        json!({"scope":first["scope"],"id":"dispatch","expected_version":2}),
+    );
+    assert_eq!(deleted["version"], 3);
+    assert_eq!(deleted["deleted"], true);
+    let cleared = editor.ok("operator.read", json!({}));
+    assert!(cleared["state"]["selected_contact"].is_null());
+    assert!(cleared["version"].as_u64().unwrap() > selected["version"].as_u64().unwrap());
+    assert_eq!(editor.call("contacts.get", json!({"id":"dispatch"}))["error"]["code"], "not_found");
+    assert_eq!(
+        editor.call(
+            "contacts.save",
+            json!({"scope":first["scope"],"expected_version":0,"contact":contact})
+        )["error"]["code"],
+        "conflict"
+    );
+    assert_eq!(
+        editor.ok("host.status", json!({}))["engine"]["generation"],
+        initial["engine"]["generation"]
+    );
+}
+
+#[test]
+fn external_contact_keeps_its_gateway_reference_when_programming_changes() {
+    let fixture = Fixture::start_configured(true, false, 3000, true, |document| {
+        document.codeplug.gateways = serde_json::from_value(json!([{
+            "id":"phone-gateway","name":"Phone gateway","order":0,"gateway_issi":1000010,"prefix":null
+        }]))
+        .unwrap();
+    });
+    let mut editor = fixture.connect(&["management"]);
+    editor.ready();
+    let original = editor.ok("config.read", json!({}));
+    let scope = editor.ok("contacts.list", json!({}))["scope"].clone();
+    let contact = json!({"id":"phone","name":"Phone contact","callsign":null,
+        "target":{"kind":"external","gateway":"phone-gateway","number":"12345"}});
+    editor.ok("contacts.save", json!({"scope":scope,"expected_version":0,"contact":contact}));
+    let operator = editor.ok("operator.read", json!({}));
+    let mut selected = operator["state"].clone();
+    selected["selected_contact"] = json!("phone");
+    editor.ok("operator.update", json!({"expected_version":operator["version"],"state":selected}));
+    let mut programming = original["document"].clone();
+    programming["codeplug"]["gateways"] = json!([]);
+    let stage = editor.ok("config.stage", json!({"document":programming,"base_revision":original["revision"]}));
+    let saved = editor.ok(
+        "config.commit",
+        json!({"stage_id":stage["stage_id"],"expected_revision":original["revision"]}),
+    );
+    editor.ok("config.apply", json!({"revision":saved["revision"]}));
+    editor.ready();
+    let unavailable = editor.ok("contacts.get", json!({"id":"phone"}));
+    assert_eq!(unavailable["version"], 1);
+    assert_eq!(unavailable["contact"]["target"]["gateway"], "phone-gateway");
+    assert_eq!(unavailable["route_error"]["code"], "route_unavailable");
+    assert_eq!(
+        editor.call("contacts.save", json!({"scope":scope,"expected_version":1,"contact":contact}))["error"]["code"],
+        "validation_failed"
+    );
+    let unchanged = editor.ok("operator.read", json!({}));
+    editor.ok(
+        "operator.update",
+        json!({"expected_version":unchanged["version"],"state":unchanged["state"]}),
+    );
+    editor.ok("config.apply", json!({"revision":original["revision"]}));
+    editor.ready();
+    assert!(editor.ok("contacts.get", json!({"id":"phone"}))["route_error"].is_null());
+    assert_eq!(editor.ok("contacts.get", json!({"id":"phone"}))["version"], 1);
+}
+
+#[test]
 fn host_survives_apply_and_enforces_cas_separate_lease_and_metadata_fast_path() {
     let fixture = Fixture::start(true);
     let mut editor = fixture.connect(&["management"]);
@@ -473,7 +624,7 @@ fn host_survives_apply_and_enforces_cas_separate_lease_and_metadata_fast_path() 
     assert_eq!(second.ok("host.status", json!({}))["controller"]["held"], true);
     let base = editor.ok("config.read", json!({}));
     let mut doc = base["document"].clone();
-    doc["codeplug"]["contacts"][0]["name"] = json!("Renamed");
+    doc["codeplug"]["networks"][0]["name"] = json!("Renamed");
     let a = editor.ok("config.stage", json!({"document":doc,"base_revision":base["revision"]}));
     let b = second.ok("config.stage", json!({"document":doc,"base_revision":base["revision"]}));
     let saved = editor.ok(
@@ -488,7 +639,7 @@ fn host_survives_apply_and_enforces_cas_separate_lease_and_metadata_fast_path() 
         "conflict"
     );
     let pending = editor.ok("config.read", json!({}));
-    assert_eq!(pending["document"]["codeplug"]["contacts"][0]["name"], "Renamed");
+    assert_eq!(pending["document"]["codeplug"]["networks"][0]["name"], "Renamed");
     assert_eq!(pending["boot_selected"], base["boot_selected"]);
     assert_ne!(saved["revision"], base["revision"]);
     let applied = editor.ok("config.apply", json!({"revision":saved["revision"],"allow_disruption":false}));
@@ -867,11 +1018,16 @@ fn native_control_latency_is_measured_while_management_reads_a_large_saved_docum
     let config = editor.ok("config.read", json!({}));
     let mut document = config["document"].clone();
     for index in 0..500 {
-        document["codeplug"]["contacts"].as_array_mut().unwrap().push(json!({
-            "id":format!("load-contact-{index}"),"name":format!("Offline load contact {index}"),"order":index,
-            "callsign":null,"target":{"kind":"issi","issi":1000002+index}
+        document["codeplug"]["folders"].as_array_mut().unwrap().push(json!({
+            "id":format!("load-folder-{index}"),
+            "name":format!("Offline management-load folder with a longer label to preserve the size of the full configuration reads under test {index}"),
+            "order":index
         }));
     }
+    assert!(
+        serde_json::to_vec(&document).unwrap().len() >= 80_000,
+        "keep management read load at least as large as before"
+    );
     let stage = editor.ok("config.stage", json!({"document":document,"base_revision":config["revision"]}));
     editor.ok(
         "config.commit",
@@ -891,11 +1047,11 @@ fn native_control_latency_is_measured_while_management_reads_a_large_saved_docum
             let mut reads = 0;
             while running.load(std::sync::atomic::Ordering::Acquire) && Instant::now() < deadline {
                 assert!(
-                    reader.ok("config.read", json!({}))["document"]["codeplug"]["contacts"]
+                    reader.ok("config.read", json!({}))["document"]["codeplug"]["folders"]
                         .as_array()
                         .unwrap()
                         .len()
-                        > 500
+                        == 500
                 );
                 reads += 1;
             }

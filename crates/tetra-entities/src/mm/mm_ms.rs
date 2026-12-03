@@ -989,6 +989,10 @@ impl MmMs {
         }
 
         let candidates = self.config.config().codeplug.scan_candidate_frequencies();
+        if let Err(reason) = self.config.check_frequency(carrier_hz) {
+            self.respond(ack(false, reason));
+            return;
+        }
         if carrier_hz == 0 || (!candidates.is_empty() && !candidates.contains(&carrier_hz)) {
             self.respond(ack(
                 false,
@@ -4683,6 +4687,24 @@ order = 2\n"
             assert!(!mm.pending_scan_after_detach);
             assert!(!mm.camp_force_register);
         }
+    }
+
+    #[test]
+    fn camp_outside_host_limits_is_rejected_before_changing_radio_intent() {
+        use crate::management::ManagementCommand;
+        let (mut mm, _source, dispatcher) = ms_mm_wired();
+        mm.config = mm.config.clone().with_frequency_limits(430_000_000, 450_000_000).unwrap();
+        let mut queue = MessageQueue::new();
+        dispatcher.send(ControlCommand::Management(ManagementCommand::CampOnCell {
+            handle: 606,
+            carrier_hz: 396_000_000,
+            register: true,
+        }));
+        mm.tick_start(&mut queue, TdmaTime::default());
+        assert!(!last_mgmt_ack(&dispatcher).1);
+        assert!(queue.iter().next().is_none());
+        assert!(!mm.camp_force_register);
+        assert!(mm.config.state_read().pending_camp.is_none());
     }
 
     #[test]

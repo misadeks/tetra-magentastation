@@ -14,10 +14,19 @@ If the database cannot be opened, management stays available and the radio
 stays off. Missing hardware settings also keep the radio off; the host never
 picks a default device.
 
+Real SDR use also needs host-owned `[radio_limits]`, using `TargetProfile`:
+`target_id`, `max_scan_candidates`, `max_initial_groups`, `min_frequency_hz`,
+`max_frequency_hz`, `allowed_sample_rates`, and `gain_limits`.
+List the permitted rates and a range for each configured gain, using keys such
+as `rx:lna` or `tx:dac`. These are administrator-supplied limits, not measured
+device capabilities. The host checks them before saving or starting and the
+radio checks frequency limits before tuning. Codeplug imports and ordinary
+MMI writes cannot change them. Backend `None` is the explicit offline case.
+
 ## Connect and sign in
 
 One listener serves `/`, `/index.html`, `/styles.css`, `/app.js`, `/api.js`,
-`/model.js`, `/magentastation.svg`, and the `/ms` WebSocket connection.
+`/model.js`, `/contacts.js`, `/magentastation.svg`, and the `/ms` WebSocket connection.
 `GET /health` checks only that the listener is running. Use authenticated
 `host.health` for database and radio details.
 
@@ -194,6 +203,45 @@ the selected received network and fresh SYSINFO: use that network's override,
 or the ETSI default. Unknown networks never borrow the home/global table.
 Survey, loss of the serving cell, and retuning clear TX readiness.
 
+## Shared contacts
+
+Contacts belong to the station address book, not a codeplug version. Editing
+a contact does not save programming or restart the radio. A programming
+rollback does not roll back contacts.
+
+| Operation | Arguments | Result |
+| --- | --- | --- |
+| `contacts.list` | `scope?, after?, limit?:100` | `scope, contacts, next` |
+| `contacts.get` | `id` | one contact record |
+| `contacts.save` | `scope, expected_version, contact` | saved contact record |
+| `contacts.delete` | `scope, id, expected_version` | `scope, id, version, deleted:true` |
+
+A record is `{contact,version,route_error}`. Contact data is
+`{id,name,callsign,target}` with no display-order field.
+`target` is `{kind:"issi",issi}` or
+`{kind:"external",gateway,number}`. Use version `0` to create a new ID and
+the current row version to update or delete it.
+
+Keep the returned `scope:{store_id,recovery_epoch}` and send it back on
+writes and later pages. It prevents an old client from writing into a restored
+database. Page limits are 1..100; `next` is the next page's `after` value.
+There is no server-side search. Clients must not call a search complete until
+they have fetched the full set.
+
+`contacts.changed` sends `{scope,id,version,deleted}` after a successful write.
+Refresh after that event, a programming change, or reconnect. Keep an unsaved
+form and its original version when another client edits the same row.
+The history change list also includes the `contact` entity; use these contact
+operations to read its data.
+
+External contacts keep their gateway reference. Reads check it against the
+running program, or the boot-selected program while the radio is off. If the
+gateway is unavailable, `route_error` contains
+`{code:"route_unavailable",message}`. The host never substitutes another
+gateway. This does not block unrelated radio programming or startup. Deleting
+the selected contact clears only that selection, not current groups or
+scanlists.
+
 ## Native radio commands and speech
 
 Only one client can hold the radio controller lease. Native clients may
@@ -297,8 +345,13 @@ explicit old formats:
 | `legacy_toml` | TOML string |
 
 Portable import uses the real base subscriber; it never invents an identity
-or device. Results include `import_warnings` and nullable migration-only
-`host_device`. Extracted hardware is never installed remotely.
+or device. Results include separate `contacts`, `import_warnings`, and nullable
+migration-only `host_device`. Extracted hardware is never installed remotely.
+Imported contacts are not saved with programming. Let the user review them,
+then explicitly call `contacts.save` per row. Create-only import uses version
+`0` and reports each conflict rather than overwriting an existing contact.
+Portable address-book files use `{schema_version:1,contacts:[...]}` without
+row versions or database scope.
 
 `maintenance.backup {}` returns `{id,bytes}`.
 `maintenance.list_backups {}` returns `{backups}`.

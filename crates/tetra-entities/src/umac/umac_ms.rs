@@ -685,6 +685,8 @@ impl UmacMs {
             let offset = FreqInfo::freq_offset_id_to_hz(pdu.offset).ok_or("received SYSINFO frequency offset is invalid")?;
             let info = FreqInfo::from_components_with_table(pdu.band, pdu.carrier, offset, pdu.reverse, pdu.duplex, None, &table)?;
             let (downlink, uplink) = info.try_get_freqs().map_err(|error| error.to_string())?;
+            self.config.check_frequency(downlink)?;
+            self.config.check_frequency(uplink)?;
             Ok((info, downlink, uplink))
         })();
         let (info, downlink, ul) = match resolved {
@@ -1899,6 +1901,11 @@ impl UmacMs {
     fn rx_tlmc_tune_req(&mut self, queue: &mut MessageQueue, message: SapMsg) {
         let SapMsgInner::TlmcTuneReq(prim) = &message.msg else { panic!() };
         let carrier_hz = prim.carrier_hz;
+        if let Err(reason) = self.config.check_frequency(carrier_hz) {
+            tracing::warn!(%reason, "downlink retune rejected");
+            self.inhibit_uplink(queue, Some(reason));
+            return;
+        }
         self.derived_ul_freq = None;
         self.last_radio_sysinfo = None;
         if self.config.has_network_duplex_policies() {
@@ -3196,6 +3203,60 @@ attach_groups = []
             },
         );
         assert!(!umac.accept_downlink_address(&ssi_addr(220)));
+    }
+
+    #[test]
+    fn received_uplink_and_downlink_retunes_must_fit_the_host_radio_limits() {
+        let config = umac_with_network_duplex()
+            .config
+            .clone()
+            .with_frequency_limits(430_000_000, 450_000_000)
+            .unwrap();
+        let mut umac = UmacMs::new(config);
+        let mut queue = MessageQueue::new();
+        umac.set_radio_network(
+            &mut queue,
+            tetra_saps::tlmc::RadioNetworkContext {
+                network: Some((901, 9999)),
+                selected: true,
+            },
+        );
+        umac.maybe_retune_uplink(&mut queue, &sysinfo_rf(4, 1593, 7, false));
+        assert_eq!(tx_tunes(&queue), vec![430_425_000]);
+        let mut rejected = MessageQueue::new();
+        umac.set_radio_network(
+            &mut rejected,
+            tetra_saps::tlmc::RadioNetworkContext {
+                network: Some((901, 9998)),
+                selected: true,
+            },
+        );
+        umac.maybe_retune_uplink(&mut rejected, &sysinfo_rf(4, 1593, 7, false));
+        assert!(
+            tx_tunes(&rejected).is_empty(),
+            "visited TX below the declared minimum must not reach PHY"
+        );
+        assert_eq!(umac.derived_ul_freq, None);
+        assert!(
+            umac.config
+                .state_read()
+                .uplink_policy_error
+                .as_ref()
+                .unwrap()
+                .contains("outside configured radio limits")
+        );
+        let mut tune = MessageQueue::new();
+        umac.rx_tlmc_tune_req(
+            &mut tune,
+            SapMsg {
+                sap: Sap::TlmcSap,
+                src: TetraEntity::Mle,
+                dest: TetraEntity::Umac,
+                msg: SapMsgInner::TlmcTuneReq(tetra_saps::tlmc::TlmcTuneReq { carrier_hz: 429_000_000 }),
+            },
+        );
+        assert!(!tune.iter().any(|message| matches!(message.msg, SapMsgInner::TmvTuneReq(_))));
+        assert!(tune.iter().any(|message| matches!(message.msg, SapMsgInner::TmvTxInhibitReq)));
     }
 
     #[test]

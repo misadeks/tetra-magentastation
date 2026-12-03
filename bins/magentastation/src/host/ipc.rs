@@ -7,7 +7,7 @@ use tetra_entities::{
 };
 
 pub const MAX_IPC_BYTES: usize = 4 << 20;
-pub const IPC_VERSION: u16 = 2;
+pub const IPC_VERSION: u16 = 3;
 pub const SPEECH_MAX_AGE_MS: u64 = 120;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -39,12 +39,22 @@ pub struct EngineIdentity {
     pub operation_id: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkDuplex {
+    pub mcc: u16,
+    pub mnc: u16,
+    // Pairs avoid integer JSON map keys inside the tagged initialization message.
+    pub overrides: Vec<(u8, u32)>,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ToEngine {
     Initialize {
         engine_toml: String,
-        network_duplex: Vec<tetra_station::NetworkDuplex>,
+        network_duplex: Vec<NetworkDuplex>,
+        frequency_limits: (u32, u32),
         intent: Option<tetra_entities::net_control::channel::HostOperatorIntent>,
         identity: EngineIdentity,
         logging: tetra_station::bootstrap::LoggingConfig,
@@ -197,6 +207,39 @@ pub fn fresh(created_ms: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initialization_roundtrips_nonempty_network_duplex_overrides() {
+        let fence = Fence {
+            host_lifetime: "host".into(),
+            engine_generation: 1,
+        };
+        let mut bytes = Vec::new();
+        write(
+            &mut bytes,
+            &fence,
+            &ToEngine::Initialize {
+                engine_toml: "offline".into(),
+                network_duplex: vec![NetworkDuplex {
+                    mcc: 901,
+                    mnc: 9999,
+                    overrides: vec![(7, 9_400_000)],
+                }],
+                frequency_limits: (400_000_000, 450_000_000),
+                intent: None,
+                identity: EngineIdentity {
+                    revision: serde_json::json!({"revision_id":"one"}),
+                    operation_id: "start".into(),
+                },
+                logging: Default::default(),
+            },
+        )
+        .unwrap();
+        let ToEngine::Initialize { network_duplex, .. } = read::<ToEngine>(&mut &bytes[..], &fence).unwrap() else {
+            panic!("initialization")
+        };
+        assert_eq!(network_duplex[0].overrides, vec![(7, 9_400_000)]);
+    }
 
     #[test]
     fn ipc_rejects_stale_generations_and_unbounded_allocations() {

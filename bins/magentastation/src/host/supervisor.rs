@@ -21,6 +21,7 @@ pub struct Target {
     pub engine_toml: String,
     pub settings: Value,
     pub network_duplex: Vec<tetra_station::NetworkDuplex>,
+    pub frequency_limits: (u32, u32),
     pub warnings: Vec<String>,
     pub operation_id: String,
     pub intent: Option<tetra_entities::net_control::channel::HostOperatorIntent>,
@@ -217,7 +218,16 @@ fn spawn(
             &fence,
             &ToEngine::Initialize {
                 engine_toml: target.engine_toml.clone(),
-                network_duplex: target.network_duplex.clone(),
+                network_duplex: target
+                    .network_duplex
+                    .iter()
+                    .map(|network| ipc::NetworkDuplex {
+                        mcc: network.mcc,
+                        mnc: network.mnc,
+                        overrides: network.overrides.iter().map(|(index, hz)| (*index, *hz)).collect(),
+                    })
+                    .collect(),
+                frequency_limits: target.frequency_limits,
                 intent: target.intent.clone(),
                 identity: ipc::EngineIdentity {
                     revision: target.revision.clone(),

@@ -153,16 +153,22 @@ impl Service {
                         "selector_configured":soapy.selector.as_ref().is_some_and(|selector| !selector.is_empty())
                     })
                 });
-                let reason = tetra_station::compiler::validate_device(device, &tetra_station::TargetProfile::default())
-                    .err()
-                    .map(|error| error.to_string());
+                let fallback = tetra_station::TargetProfile::default();
+                let reason = if device.backend == tetra_config::magentastation::PhyBackend::SoapySdr && config.radio_limits.is_none() {
+                    Some("host radio_limits are required before using a real SDR".into())
+                } else {
+                    tetra_station::compiler::validate_device(device, config.radio_limits.as_ref().unwrap_or(&fallback))
+                        .err()
+                        .map(|error| error.to_string())
+                };
                 json!({"configured":true,"device":{"backend":device.backend,"soapysdr":soapy},"reason":reason})
             }
         };
         self.bootstrap = Arc::new(json!({
             "schema_version":config.schema_version,"bind":config.management.bind,"port":config.management.port,
             "editor_enabled":config.management.editor_enabled,"authentication_configured":config.management.token_file.is_some(),
-            "tls_configured":config.management.tls.is_some(),"hardware":hardware
+            "tls_configured":config.management.tls.is_some(),"hardware":hardware,
+            "radio_limits":config.radio_limits
         }));
     }
 
@@ -171,6 +177,7 @@ impl Service {
             "protocol":PROTOCOL,"document_schema":tetra_station::model::DOCUMENT_VERSION,"management":true,"controller_lease":true,
             "primitive_catalog":tetra_entities::management::MS_INTERFACE_SCHEMA_VERSION,
             "configuration_cas":true,"durable_history":true,"durable_outbox":true,
+            "shared_contacts":true,"address_book_schema":1,
             "standard_sds_transfer_result":false,
             "sds_remote_report_correlation":false,
             "sds_transfer_result_reason":"backend has no handle-correlated lower-layer transfer evidence",

@@ -92,12 +92,13 @@ impl Worker {
         running: Arc<AtomicBool>,
     ) -> thread::JoinHandle<()> {
         thread::spawn(move || {
+            let target = config.radio_limits.clone().unwrap_or_default();
             let mut worker = Self {
                 config,
                 store: None,
                 service,
                 stages: HashMap::new(),
-                target: TargetProfile::default(),
+                target,
                 history: Default::default(),
                 current_intent: None,
                 minimum_engine_generation: 0,
@@ -263,21 +264,43 @@ impl Worker {
                 "host TOML has no device configuration; explicitly provision hardware before engine startup",
             )
         })?;
-        let effective = if let Some(current) = &self.current_intent {
-            tetra_station::materialize_with_intent(&document, &self.target, device, current)
+        self.require_radio_limits()?;
+        let (startup, mut warnings) = if let Some(current) = &self.current_intent {
+            self.store()?.validate_operator_state(current, &document).map_err(storage_error)?;
+            (current.clone(), Vec::new())
         } else {
-            let remembered = self.store()?.operator_state().map_err(storage_error)?;
-            tetra_station::materialize_engine(&document, &self.target, device, Some(&remembered.state))
-        }
-        .map_err(storage_error)?;
-        let intent = runtime_intent(&document, &effective.startup_operator)?;
+            let mut remembered = self.store()?.operator_state().map_err(storage_error)?.state;
+            let mut warnings = Vec::new();
+            if matches!(
+                &document.codeplug.startup.choice,
+                tetra_station::model::StartupChoice::LastValid { .. }
+            ) && let Some(id) = &remembered.selected_contact
+            {
+                match self.store()?.contact(id) {
+                    Ok(_) => {}
+                    Err(Error::NotFound) => {
+                        remembered.selected_contact = None;
+                        warnings.push("saved contact is no longer available; contact selection cleared".into());
+                    }
+                    Err(error) => return Err(storage_error(error)),
+                }
+            }
+            let (startup, startup_warnings) = tetra_station::resolve_startup(&document, Some(&remembered)).map_err(storage_error)?;
+            self.store()?.validate_operator_state(&startup, &document).map_err(storage_error)?;
+            warnings.extend(startup_warnings);
+            (startup, warnings)
+        };
+        let mut effective = tetra_station::materialize_with_intent(&document, &self.target, device, &startup).map_err(storage_error)?;
+        warnings.append(&mut effective.warnings);
+        let intent = runtime_intent(&document, &effective.startup_operator, self.target.max_initial_groups)?;
         Ok((
             Target {
                 revision: serde_json::to_value(revision).map_err(|_| ApiError::new("internal", "cannot encode revision"))?,
                 engine_toml: effective.engine_toml,
                 settings: effective.engine_settings,
                 network_duplex: effective.network_duplex,
-                warnings: effective.warnings,
+                frequency_limits: (self.target.min_frequency_hz, self.target.max_frequency_hz),
+                warnings,
                 operation_id,
                 intent: Some(intent),
             },
@@ -496,6 +519,10 @@ impl Worker {
                 "message":"host hardware settings are missing; configure a device or choose backend None before saving"}],
                 "warnings":[],"restart_required":null});
         };
+        if let Err(error) = self.require_radio_limits() {
+            return json!({"valid":false,"errors":[{"path":"$host.radio_limits","message":error.message}],
+                "warnings":[],"restart_required":null});
+        }
         let compiled = tetra_station::materialize_engine(document, &self.target, device, self.current_intent.as_ref());
         match compiled {
             Ok(effective) => {
@@ -506,6 +533,40 @@ impl Worker {
             Err(error) => json!({"valid":false,"errors":[{"path":"$","message":storage_error(error).message}],
                 "warnings":[],"restart_required":null}),
         }
+    }
+
+    fn require_radio_limits(&self) -> Result<(), ApiError> {
+        let Some(device) = &self.config.device else {
+            return Err(ApiError::new("hardware_profile_unavailable", "host device settings are missing"));
+        };
+        if device.backend != tetra_config::magentastation::PhyBackend::SoapySdr {
+            return Ok(());
+        }
+        let limits = self.config.radio_limits.as_ref().ok_or_else(|| {
+            ApiError::new(
+                "hardware_profile_unavailable",
+                "real SDR use requires explicit host radio_limits; backend None is the offline choice",
+            )
+        })?;
+        if limits.allowed_sample_rates.is_empty() {
+            return Err(ApiError::new(
+                "hardware_profile_unavailable",
+                "radio_limits.allowed_sample_rates must explicitly list the permitted rates",
+            ));
+        }
+        if let Some(soapy) = &device.soapysdr {
+            for (direction, gains) in [("rx", &soapy.rx_gains), ("tx", &soapy.tx_gains)] {
+                for name in gains.keys() {
+                    if !limits.gain_limits.contains_key(&format!("{direction}:{name}")) {
+                        return Err(ApiError::new(
+                            "hardware_profile_unavailable",
+                            format!("radio_limits.gain_limits needs an explicit range for {direction}:{name}"),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn validate_for_write(&self, document: &StationDocument) -> ApiResult {
@@ -604,7 +665,10 @@ impl Worker {
     }
 
     fn request(&mut self, session: &str, op: &str, args: Value) -> ApiResult {
-        if matches!(op, "config.commit" | "messages.submit" | "maintenance.import" | "store.initialize") {
+        if matches!(
+            op,
+            "config.commit" | "messages.submit" | "maintenance.import" | "store.initialize" | "contacts.save"
+        ) {
             self.require_headroom(4 * 1024 * 1024)?;
         }
         match op {
@@ -771,7 +835,7 @@ impl Worker {
                 );
                 self.refresh_storage();
                 Ok(
-                    json!({"heads":self.store()?.heads().map_err(storage_error)?,"document":imported.document,"warnings":imported.warnings,"host_device":imported.host_device,"requires_engine_start":true}),
+                    json!({"heads":self.store()?.heads().map_err(storage_error)?,"document":imported.document,"contacts":imported.contacts,"warnings":imported.warnings,"host_device":imported.host_device,"requires_engine_start":true}),
                 )
             }
             "maintenance.export" => {
@@ -801,11 +865,20 @@ impl Worker {
                     base_revision: RevisionToken,
                 }
                 let args: Args = decode(args)?;
-                let (document, warnings, host_device) = match args.format.as_str() {
-                    "station_json" => (decode::<StationDocument>(args.document)?, Vec::new(), None),
+                let (document, contacts, warnings, host_device) = match args.format.as_str() {
+                    "station_json" => {
+                        if args.document["schema_version"] != tetra_station::model::DOCUMENT_VERSION {
+                            return Err(ApiError::new(
+                                "invalid_request",
+                                "station_json requires version 2; use the explicit migration format for older programming",
+                            ));
+                        }
+                        let import = tetra_station::import_document(&args.document.to_string()).map_err(storage_error)?;
+                        (import.document, import.contacts, import.warnings, import.host_device)
+                    }
                     "station_v1_json" => {
                         let import = tetra_station::migrate_document_v1(&args.document.to_string()).map_err(storage_error)?;
-                        (import.document, import.warnings, import.host_device)
+                        (import.document, import.contacts, import.warnings, import.host_device)
                     }
                     "legacy_toml" => {
                         let text = args
@@ -813,28 +886,32 @@ impl Worker {
                             .as_str()
                             .ok_or_else(|| ApiError::new("invalid_request", "legacy document must be TOML string"))?;
                         let import = tetra_station::import_legacy(text).map_err(storage_error)?;
-                        (import.document, import.warnings, import.host_device)
+                        (import.document, import.contacts, import.warnings, import.host_device)
                     }
                     "codeplug_json" => {
-                        let portable: tetra_station::model::PortableCodeplug = decode(args.document)?;
-                        if portable.schema_version != tetra_station::model::DOCUMENT_VERSION {
-                            return Err(ApiError::new("validation_failed", "unsupported portable codeplug version"));
+                        if args.document["schema_version"] != tetra_station::model::DOCUMENT_VERSION {
+                            return Err(ApiError::new(
+                                "invalid_request",
+                                "codeplug_json requires version 2; use the explicit migration format for older programming",
+                            ));
                         }
+                        let portable = tetra_station::import_codeplug(&args.document.to_string()).map_err(storage_error)?;
                         let mut document = self.store()?.read_revision(&args.base_revision).map_err(storage_error)?;
                         document.codeplug = portable.codeplug;
-                        (document, Vec::new(), None)
+                        (document, portable.contacts, portable.warnings, None)
                     }
                     "codeplug_v1_json" => {
                         let import = tetra_station::migrate_codeplug_v1(&args.document.to_string()).map_err(storage_error)?;
                         let mut document = self.store()?.read_revision(&args.base_revision).map_err(storage_error)?;
                         document.codeplug = import.codeplug;
-                        (document, import.warnings, None)
+                        (document, import.contacts, import.warnings, None)
                     }
                     _ => return Err(ApiError::new("invalid_request", "unsupported programming import format")),
                 };
                 let mut result = self.stage(session, document, args.base_revision)?;
                 result["import_warnings"] = json!(warnings);
                 result["host_device"] = json!(host_device);
+                result["contacts"] = json!(contacts);
                 Ok(result)
             }
             "maintenance.backup" => {
@@ -960,10 +1037,109 @@ impl Worker {
         Ok(json!({"backups":backups}))
     }
 
+    fn address_book_document(&self) -> Result<StationDocument, ApiError> {
+        let engine = self.service.supervisor.snapshot();
+        let revision = match engine.active.as_ref().and_then(|active| active.get("revision")) {
+            Some(revision) => decode::<RevisionToken>(revision.clone())?,
+            None => self.store()?.heads().map_err(storage_error)?.boot_selected,
+        };
+        self.store()?.read_revision(&revision).map_err(storage_error)
+    }
+
+    fn contact_result(&self, record: tetra_station::ContactRecord, document: &StationDocument) -> Value {
+        let error = tetra_station::address_book::validate_contact(&record.contact, document)
+            .err()
+            .map(|error| json!({"code":"route_unavailable","message":error.to_string()}));
+        let mut result = json!(record);
+        result["route_error"] = json!(error);
+        result
+    }
+
     fn shared_request(&mut self, op: &str, args: Value) -> ApiResult {
         use tetra_station::shared::*;
         let encode = |value| Ok::<_, ApiError>(value);
         match op {
+            "contacts.list" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Args {
+                    scope: Option<tetra_station::AddressBookScope>,
+                    after: Option<String>,
+                    limit: Option<u16>,
+                }
+                let args: Args = decode(args)?;
+                let limit = args.limit.unwrap_or(100);
+                if limit == 0 || limit > 100 {
+                    return Err(ApiError::new("invalid_request", "contact page limit must be 1..100"));
+                }
+                let page = self
+                    .store()?
+                    .contacts_page(args.scope.as_ref(), args.after.as_deref(), limit)
+                    .map_err(storage_error)?;
+                let document = self.address_book_document()?;
+                let contacts = page
+                    .contacts
+                    .into_iter()
+                    .map(|record| self.contact_result(record, &document))
+                    .collect::<Vec<_>>();
+                Ok(json!({"scope":page.scope,"contacts":contacts,"next":page.next}))
+            }
+            "contacts.get" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Args {
+                    id: String,
+                }
+                let args: Args = decode(args)?;
+                let record = self.store()?.contact(&args.id).map_err(storage_error)?;
+                Ok(self.contact_result(record, &self.address_book_document()?))
+            }
+            "contacts.save" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Args {
+                    scope: tetra_station::AddressBookScope,
+                    expected_version: u64,
+                    contact: tetra_station::model::Contact,
+                }
+                let args: Args = decode(args)?;
+                let document = self.address_book_document()?;
+                let record = self
+                    .store_mut()?
+                    .save_contact(&args.scope, args.expected_version, &args.contact, &document)
+                    .map_err(storage_error)?;
+                self.service.broadcast(
+                    "contacts.changed",
+                    json!({
+                        "scope":args.scope,"id":record.contact.id,"version":record.version,"deleted":false
+                    }),
+                );
+                self.history_changed();
+                Ok(self.contact_result(record, &document))
+            }
+            "contacts.delete" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Args {
+                    scope: tetra_station::AddressBookScope,
+                    id: String,
+                    expected_version: u64,
+                }
+                let args: Args = decode(args)?;
+                let version = self
+                    .store_mut()?
+                    .delete_contact(&args.scope, &args.id, args.expected_version)
+                    .map_err(storage_error)?;
+                if let Some(intent) = &mut self.current_intent
+                    && intent.selected_contact.as_deref() == Some(args.id.as_str())
+                {
+                    intent.selected_contact = None;
+                }
+                let result = json!({"scope":args.scope,"id":args.id,"version":version,"deleted":true});
+                self.service.broadcast("contacts.changed", result.clone());
+                self.history_changed();
+                Ok(result)
+            }
             "history.sync" => {
                 let _: Empty = decode(args)?;
                 encode(json!(self.store()?.sync_status().map_err(storage_error)?))
@@ -1190,7 +1366,10 @@ impl Worker {
                     None => self.store()?.heads().map_err(storage_error)?.boot_selected,
                 };
                 let document = self.store()?.read_revision(&revision).map_err(storage_error)?;
-                let intent = runtime_intent(&document, &args.state)?;
+                self.store()?
+                    .validate_operator_state(&args.state, &document)
+                    .map_err(storage_error)?;
+                let intent = runtime_intent(&document, &args.state, self.target.max_initial_groups)?;
                 let record = self
                     .store_mut()?
                     .update_operator(args.expected_version, &args.state, &document)
@@ -1260,6 +1439,7 @@ fn changed_paths(before: &Value, after: &Value) -> Vec<String> {
 fn runtime_intent(
     document: &StationDocument,
     state: &tetra_station::shared::OperatorState,
+    max_groups: usize,
 ) -> Result<tetra_entities::net_control::channel::HostOperatorIntent, ApiError> {
     tetra_station::shared::validate_operator(state, document).map_err(storage_error)?;
     let cp = &document.codeplug;
@@ -1303,10 +1483,10 @@ fn runtime_intent(
             groups.insert(group.gssi);
         }
     }
-    if groups.len() > 63 {
+    if groups.len() > max_groups.min(63) {
         return Err(ApiError::new(
             "validation_failed",
-            "current intent plus programmed base groups exceeds 63 affiliations",
+            format!("current receive groups exceed the configured limit of {}", max_groups.min(63)),
         ));
     }
     Ok(tetra_entities::net_control::channel::HostOperatorIntent {

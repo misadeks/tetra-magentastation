@@ -48,7 +48,7 @@ issi = 1000002
         soapysdr: None,
     };
     let mut changed = document.clone();
-    changed.codeplug.contacts[0].name = "During a call".into();
+    changed.codeplug.networks[0].name = Some("During a call".into());
     changed.codeplug.startup.choice = serde_json::from_value(json!({
         "mode":"programmed","home":{"talkgroup":"b","folder":null,"scanlist":"listen-b"}
     }))
@@ -77,6 +77,7 @@ issi = 1000002
     let config = HostConfig {
         schema_version: 1,
         device: Some(device),
+        radio_limits: None,
         storage: StorageConfig {
             database: database.clone(),
             binding,
@@ -127,6 +128,36 @@ issi = 1000002
     worker.config.device = tetra_station::import_legacy(include_str!("../../../../example_config/config-ms.toml"))
         .unwrap()
         .host_device;
+    let original_target = worker.target.clone();
+    let mut candidate = changed.clone();
+    candidate.codeplug.frequency_lists = serde_json::from_value(json!([{
+        "id":"rx","name":"RX","order":0,"source":{"kind":"list","frequencies_hz":[439825000]},"dwell_ms_hint":800
+    }]))
+    .unwrap();
+    candidate.codeplug.acquisition = vec!["rx".into()];
+    assert_eq!(worker.validation(&candidate)["errors"][0]["path"], "$host.radio_limits");
+    let soapy = worker.config.device.as_ref().unwrap().soapysdr.as_ref().unwrap();
+    let mut limits = TargetProfile {
+        target_id: "configured-test-radio".into(),
+        min_frequency_hz: 430_000_000,
+        max_frequency_hz: 450_000_000,
+        allowed_sample_rates: vec![600000],
+        ..Default::default()
+    };
+    for (direction, gains) in [("rx", &soapy.rx_gains), ("tx", &soapy.tx_gains)] {
+        for name in gains.keys() {
+            limits.gain_limits.insert(format!("{direction}:{name}"), (-1000.0, 1000.0));
+        }
+    }
+    let gain = soapy
+        .rx_gains
+        .iter()
+        .find(|(_, value)| **value != 0.0)
+        .map(|(name, _)| format!("rx:{name}"))
+        .unwrap();
+    worker.target = limits.clone();
+    worker.config.radio_limits = Some(limits.clone());
+    assert_eq!(worker.validation(&candidate)["valid"], true);
     assert_eq!(
         worker.validation(&changed)["valid"],
         false,
@@ -137,10 +168,56 @@ issi = 1000002
         worker.stage("test", changed.clone(), current_revision).unwrap_err().code,
         "validation_failed"
     );
+    let mut outside = candidate.clone();
+    outside.codeplug.frequency_lists[0].source = tetra_station::model::FrequencySource::List {
+        frequencies_hz: vec![429_000_000],
+    };
+    assert_eq!(worker.validation(&outside)["valid"], false);
+    for bad in [
+        {
+            let mut p = limits.clone();
+            p.allowed_sample_rates = vec![480000];
+            p
+        },
+        {
+            let mut p = limits.clone();
+            p.gain_limits.remove(&gain);
+            p
+        },
+        {
+            let mut p = limits.clone();
+            p.gain_limits.insert(gain.clone(), (0.0, 0.0));
+            p
+        },
+    ] {
+        worker.target = bad.clone();
+        worker.config.radio_limits = Some(bad);
+        assert_eq!(worker.validation(&candidate)["valid"], false);
+    }
     worker.config.device = configured;
+    worker.config.radio_limits = None;
+    worker.target = original_target;
+    worker.target.max_initial_groups = 1;
+    let operator_before = worker.store().unwrap().operator_state().unwrap();
+    let too_many = worker
+        .shared_request(
+            "operator.update",
+            json!({
+                "expected_version":operator_before.version,
+                "state":{"selected_talkgroup":"b","enabled_scanlists":["listen-b"],"manual_talkgroups":["a"]}
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(too_many.code, "validation_failed");
+    assert_eq!(worker.store().unwrap().operator_state().unwrap().version, operator_before.version);
+    worker.target.max_initial_groups = 63;
     let active_revision = worker.store().unwrap().heads().unwrap().saved;
     let mut cold_only = changed.clone();
-    cold_only.codeplug.contacts.clear();
+    cold_only.codeplug.scanlists.clear();
+    cold_only.codeplug.startup.choice = serde_json::from_value(json!({
+        "mode":"programmed","home":{"talkgroup":"b","folder":null,"scanlist":null}
+    }))
+    .unwrap();
     let cold = worker
         .store_mut()
         .unwrap()
@@ -152,7 +229,7 @@ issi = 1000002
         .shared_request(
             "operator.update",
             json!({
-                "expected_version":operator.version,"state":{"selected_contact":changed.codeplug.contacts[0].id}
+                "expected_version":operator.version,"state":{"selected_talkgroup":"b","enabled_scanlists":["listen-b"]}
             }),
         )
         .unwrap_err();

@@ -356,6 +356,10 @@ fn asset(path: &str) -> Option<(&'static str, &'static [u8])> {
             "text/javascript; charset=utf-8",
             include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/model.js")),
         ),
+        "/contacts.js" => (
+            "text/javascript; charset=utf-8",
+            include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/contacts.js")),
+        ),
         "/magentastation.svg" => (
             "image/svg+xml",
             include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../contrib/logo/magentastation.svg")),
