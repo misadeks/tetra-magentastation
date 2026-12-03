@@ -2,6 +2,11 @@
 # Provision station-data/management.token before starting.
 schema_version = 1
 
+[device]
+# Physical SDR setup belongs here, never in the codeplug document.
+# None is explicit offline management, not a radio simulator.
+backend = "None"
+
 [storage]
 database = "station-data/station.sqlite"
 binding = "station-data/station.binding.json"

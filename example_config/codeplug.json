@@ -1,0 +1,73 @@
+{
+  "schema_version": 2,
+  "subscriber": {
+    "issi": 1000001,
+    "subscriber_class": 1
+  },
+  "codeplug": {
+    "id": "example-codeplug",
+    "home_network": "home",
+    "networks": [
+      {
+        "id": "home",
+        "name": "Example network",
+        "order": 0,
+        "mcc": 901,
+        "mnc": 9999,
+        "priority_hint": 0,
+        "duplex": { "7": 9400000 }
+      }
+    ],
+    "folders": [
+      { "id": "operations", "name": "Operations", "order": 0 }
+    ],
+    "talkgroups": [
+      {
+        "id": "dispatch",
+        "name": "Dispatch",
+        "order": 0,
+        "gssi": 101,
+        "folder": "operations"
+      }
+    ],
+    "frequency_lists": [
+      {
+        "id": "acquisition",
+        "name": "Acquisition",
+        "order": 0,
+        "dwell_ms_hint": 1000,
+        "source": {
+          "kind": "list",
+          "frequencies_hz": [439825000]
+        }
+      }
+    ],
+    "acquisition": ["acquisition"],
+    "scanlists": [
+      {
+        "id": "operations-scan",
+        "name": "Operations scan",
+        "order": 0,
+        "talkgroups": ["dispatch"]
+      }
+    ],
+    "contacts": [
+      {
+        "id": "control",
+        "name": "Control room",
+        "order": 0,
+        "target": { "kind": "issi", "issi": 1000002 }
+      }
+    ],
+    "startup": {
+      "choice": {
+        "mode": "programmed",
+        "home": {
+          "talkgroup": "dispatch",
+          "folder": "operations",
+          "scanlist": null
+        }
+      }
+    }
+  }
+}

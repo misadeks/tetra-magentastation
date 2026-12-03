@@ -9,6 +9,12 @@ fn offline() -> StationDocument {
 }
 
 #[test]
+fn documented_codeplug_json_is_a_valid_complete_programming_document() {
+    let document: StationDocument = serde_json::from_str(include_str!("../../../example_config/codeplug.json")).unwrap();
+    compile(&document, &TargetProfile::default()).unwrap();
+}
+
+#[test]
 fn complete_example_migrates_all_supported_domains_without_authored_seed_invention() {
     let input = include_str!("../../../example_config/config-ms.toml");
     let previous = legacy::from_toml_str(input).unwrap();

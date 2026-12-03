@@ -12,7 +12,7 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        for name in ["legacy.toml", "station.json"] {
+        for name in ["legacy.toml", "station.json", "hardware.toml"] {
             let _ = fs::remove_file(self.0.join(name));
         }
         let _ = fs::remove_dir(&self.0);
@@ -79,4 +79,62 @@ fn rejected_legacy_input_is_redacted_and_does_not_create_output() {
     assert!(!output.exists());
     assert!(!String::from_utf8_lossy(&result.stderr).contains("conversion-test-secret"));
     assert!(result.stdout.is_empty());
+}
+
+#[test]
+fn hardware_is_extracted_to_host_toml_not_codeplug_or_diagnostics() {
+    let fixture = Fixture::new();
+    let input = fixture.0.join("legacy.toml");
+    let output = fixture.0.join("station.json");
+    let hardware = fixture.0.join("hardware.toml");
+    let source = OFFLINE.replace(
+        "backend = \"None\"",
+        "backend = \"SoapySdr\"\n[phy_io.soapysdr]\ndevice = \"driver=fixture,secret=private-hardware-value\"\nsample_rate = 600000\nppm_err = 1.5\n",
+    );
+    fs::write(&input, &source).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_magentastation"))
+        .args(["--convert-legacy"])
+        .arg(&input)
+        .arg("--output")
+        .arg(&output)
+        .arg("--hardware-output")
+        .arg(&hardware)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let document: serde_json::Value = serde_json::from_slice(&fs::read(&output).unwrap()).unwrap();
+    assert!(document.get("device").is_none());
+    let configuration: toml::Value = toml::from_str(&fs::read_to_string(&hardware).unwrap()).unwrap();
+    assert_eq!(configuration["device"]["backend"].as_str(), Some("SoapySdr"));
+    assert_eq!(
+        configuration["device"]["soapysdr"]["selector"].as_str(),
+        Some("driver=fixture,secret=private-hardware-value")
+    );
+    assert_eq!(configuration["device"]["soapysdr"]["sample_rate"].as_float(), Some(600000.0));
+    assert_eq!(fs::read_to_string(input).unwrap(), source);
+    assert!(!fs::read_to_string(output).unwrap().contains("private-hardware-value"));
+    assert!(!String::from_utf8_lossy(&result.stderr).contains("private-hardware-value"));
+    assert!(result.stdout.is_empty());
+}
+
+#[test]
+fn existing_hardware_export_is_never_replaced_or_followed_by_partial_codeplug_export() {
+    let fixture = Fixture::new();
+    let input = fixture.0.join("legacy.toml");
+    let output = fixture.0.join("station.json");
+    let hardware = fixture.0.join("hardware.toml");
+    fs::write(&input, OFFLINE).unwrap();
+    fs::write(&hardware, "existing host settings").unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_magentastation"))
+        .arg("--convert-legacy")
+        .arg(input)
+        .arg("--output")
+        .arg(&output)
+        .arg("--hardware-output")
+        .arg(&hardware)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert_eq!(fs::read_to_string(hardware).unwrap(), "existing host settings");
+    assert!(!output.exists());
 }

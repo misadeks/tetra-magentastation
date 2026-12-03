@@ -12,18 +12,26 @@ struct Args {
     config: Option<PathBuf>,
     #[arg(long, hide = true)]
     engine: bool,
-    /// Convert legacy radio TOML to typed station JSON without starting the host or radio.
+    /// Convert legacy radio TOML to typed codeplug JSON without starting the host or radio.
     #[arg(long, value_name = "RADIO_TOML", conflicts_with_all = ["config", "engine"])]
     convert_legacy: Option<PathBuf>,
     /// Write converted UTF-8 JSON to a new file rather than stdout; never overwrite a file.
     #[arg(long, value_name = "STATION_JSON", requires = "convert_legacy")]
     output: Option<PathBuf>,
+    /// Extract host-owned SDR hardware as a new protected [device] TOML fragment.
+    #[arg(long, value_name = "HOST_DEVICE_TOML", requires = "convert_legacy")]
+    hardware_output: Option<PathBuf>,
+    /// Migrate a version-1 station store offline, preserving a protected backup and receipt.
+    #[arg(long, value_name = "HOST_TOML", conflicts_with_all = ["config", "engine", "convert_legacy"])]
+    migrate_store: Option<PathBuf>,
 }
 
 fn main() {
     let args = Args::parse();
     let result = if let Some(input) = args.convert_legacy {
-        convert::legacy(&input, args.output.as_deref())
+        convert::legacy(&input, args.output.as_deref(), args.hardware_output.as_deref())
+    } else if let Some(path) = args.migrate_store {
+        host::migrate_store(&path)
     } else if args.engine {
         host::engine::run()
     } else if let Some(path) = args.config {
