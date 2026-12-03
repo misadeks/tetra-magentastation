@@ -154,6 +154,7 @@ fn desktop_audio_sidecar_follows_portable_rekey_and_cleanup_actions() {
     cc.apply_transmission_grant(&mut queue, 0x1234, TransmissionGrant::Granted, None);
     cc.push_uplink_speech(0x1234, 274, &[1; 274]);
     assert_eq!(cc.audio.get(&0x1234).unwrap().frames.len(), 1);
+    assert_eq!(cc.interface_calls().0[0].called_party_ssi, Some(91));
     let pdu = DInfo {
         call_identifier: 0x1234,
         reset_call_time_out_timer_t310_: false,
@@ -185,6 +186,11 @@ fn desktop_audio_sidecar_follows_portable_rekey_and_cleanup_actions() {
     );
     assert!(!cc.audio.contains_key(&0x1234));
     assert_eq!(cc.audio.get(&0x2345).unwrap().frames.len(), 1);
+    assert_eq!(
+        cc.interface_calls().0[0].called_party_ssi,
+        Some(91),
+        "snapshot identity follows rekey"
+    );
     let mut replacement = minimum(7);
     replacement.view_mut().write(5, 14, 0x2345).unwrap();
     replacement.view_mut().write(29, 2, 0).unwrap();
@@ -204,6 +210,10 @@ fn desktop_audio_sidecar_follows_portable_rekey_and_cleanup_actions() {
     cc.handle_reopen(&mut queue);
     assert!(cc.audio.is_empty());
     assert_eq!(cc.call_count(), 0);
+    assert!(
+        cc.called_parties.is_empty(),
+        "released call identities must not leak into a later call"
+    );
 }
 
 #[test]

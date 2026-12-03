@@ -101,6 +101,8 @@ mnc = 9999
 issi = 1000001
 subscriber_class = 1
 attach_groups = []
+[interface]
+mode = "Legacy"
 [command]
 host = "127.0.0.1"
 port = {port}

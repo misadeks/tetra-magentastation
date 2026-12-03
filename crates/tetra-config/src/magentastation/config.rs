@@ -76,6 +76,8 @@ pub struct StackConfig {
 
     /// Control endpoint configuration
     pub control: Option<CfgControl>,
+
+    pub interface: super::CfgInterface,
 }
 
 impl StackConfig {
@@ -94,6 +96,28 @@ impl StackConfig {
 
     /// Validate that all required configuration fields are properly set.
     pub fn validate(&self) -> Result<(), &str> {
+        if self.interface.port == 0 || !self.interface.bind.is_loopback() {
+            return Err("interface requires a loopback bind and nonzero port; use a secure tunnel for remote access");
+        }
+        if self
+            .interface
+            .token
+            .as_ref()
+            .is_some_and(|s| s.as_ref().len() < 32 && s.as_ref() != super::REDACTED_SECRET)
+        {
+            return Err("interface.token must contain at least 32 bytes");
+        }
+        if self
+            .interface
+            .allowed_origins
+            .iter()
+            .any(|origin| !(origin.starts_with("https://") || origin.starts_with("http://")) || origin.contains(['*', '\r', '\n']))
+        {
+            return Err("interface.allowed_origins requires exact HTTP(S) origins without wildcards");
+        }
+        if self.interface.mode == super::InterfaceMode::Server && (self.control.is_some() || self.telemetry.is_some()) {
+            return Err("legacy command/telemetry endpoints require [interface] mode = \"Legacy\"");
+        }
         // Check input device settings
         match self.phy_io.backend {
             PhyBackend::SoapySdr => {

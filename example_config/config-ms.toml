@@ -21,6 +21,12 @@ stack_mode = "Ms"
 # Uncomment to record debug log. Files get large quickly and add system load.
 # debug_log = "./verbose_log.txt"
 
+[interface]
+mode = "Server"
+bind = "127.0.0.1"
+port = 9100
+allowed_origins = []
+
 ###############################################################################
 # 2. PHY layer i/o configuration
 ###############################################################################

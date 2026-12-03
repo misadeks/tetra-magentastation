@@ -35,10 +35,11 @@ For offline management without an SDR:
 ./target/release/magentastation example_config/config-offline.toml
 ```
 
-Start the MMI first, or use the [read-only reference server](examples/ms-interface/README.md).
-The radio connects to the application's control server on port **9102** and
-telemetry server on **9101**. Configure these in the radio's `[command]` and
-`[telemetry]` sections.
+The MS listens on **`ws://127.0.0.1:9100/ms`**, using one versioned,
+full-duplex WebSocket for commands, responses, events and speech. Start the MS,
+then connect the [read-only reference client](examples/ms-interface/README.md).
+The separate Slint MMI needs migration to this session contract; its old
+two-listener mode works only with explicit `[interface] mode = "Legacy"`.
 
 For RF operation, install the SoapySDR driver for your device, copy
 [`config-ms.toml`](example_config/config-ms.toml) to `config.toml`, and set the
@@ -76,6 +77,7 @@ An optional C ABI exposes seven independently owned protocol components.
 - [Radio configuration reference](docs/MS_CONFIG.md)
 - [MS architecture and limitations](docs/MS_MODE.md)
 - [Control, telemetry, provisioning and speech interface](examples/ms-interface/README.md)
+- [ETSI user-SAP catalog and implementation coverage](docs/MS_USER_SAP.md)
 - [Portable Rust/C integration and memory budgets](docs/PORTABLE_MS.md)
 - [Portable MLE component](docs/PORTABLE_MLE.md)
 

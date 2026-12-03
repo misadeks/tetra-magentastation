@@ -77,7 +77,10 @@ mod tests {
         for section in document.split("```json\n").skip(1) {
             let snippet = section.split("```").next().unwrap();
             assert!(
-                codec.decode_command(snippet.as_bytes()).is_ok() || codec.decode_response(snippet.as_bytes()).is_ok(),
+                codec.decode_command(snippet.as_bytes()).is_ok()
+                    || codec.decode_response(snippet.as_bytes()).is_ok()
+                    || serde_json::from_str::<crate::ms_interface::ClientFrame>(snippet).is_ok()
+                    || serde_json::from_str::<crate::ms_interface::ServerFrame>(snippet).is_ok(),
                 "documented JSON does not match the control schema: {snippet}"
             );
         }

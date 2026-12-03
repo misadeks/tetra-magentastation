@@ -1,5 +1,9 @@
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
-use std::time::Duration;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, Instant};
 
 use crate::net_telemetry::events::TelemetryEvent;
 
@@ -15,15 +19,19 @@ use crate::net_telemetry::events::TelemetryEvent;
 
 #[derive(Clone)]
 pub struct TelemetrySink {
-    tx: Sender<TelemetryEvent>,
+    tx: Sender<(Instant, TelemetryEvent)>,
+    overflow: Arc<AtomicBool>,
 }
 
 impl TelemetrySink {
-    /// Push a telemetry event. Lock‑free. Fire‑and‑forget: silently drops if the receiver is gone.
+    /// Nonblocking bounded admission. Speech is lossy; critical loss sets an
+    /// overflow marker so the unified gateway invalidates the controller.
     #[inline]
     pub fn send(&self, event: TelemetryEvent) {
-        if self.tx.try_send(event).is_err() {
-            tracing::warn!("Telemetry event rejected: output queue full or closed");
+        let critical = !matches!(event, TelemetryEvent::MsSpeechFrame { .. });
+        if self.tx.try_send((Instant::now(), event)).is_err() && critical {
+            self.overflow.store(true, Ordering::Release);
+            tracing::warn!("Critical telemetry overflow: controller must resnapshot");
         }
     }
 }
@@ -33,7 +41,8 @@ impl TelemetrySink {
 // ---------------------------------------------------------------------------
 
 pub struct TelemetrySource {
-    rx: Receiver<TelemetryEvent>,
+    rx: Receiver<(Instant, TelemetryEvent)>,
+    overflow: Arc<AtomicBool>,
 }
 
 /// Result of a receive-with-timeout operation.
@@ -47,15 +56,18 @@ pub enum RecvEvent {
 }
 
 impl TelemetrySource {
+    pub fn take_overflow(&self) -> bool {
+        self.overflow.swap(false, Ordering::AcqRel)
+    }
     /// Blocking receive.  Returns `None` when all sinks have been dropped.
     pub fn recv(&self) -> Option<TelemetryEvent> {
-        self.rx.recv().ok()
+        self.rx.recv().ok().map(|(_, event)| event)
     }
 
     /// Blocking receive with timeout, distinguishing timeout from channel close.
     pub fn recv_timeout(&self, timeout: Duration) -> RecvEvent {
         match self.rx.recv_timeout(timeout) {
-            Ok(event) => RecvEvent::Event(event),
+            Ok((_, event)) => RecvEvent::Event(event),
             Err(RecvTimeoutError::Timeout) => RecvEvent::Timeout,
             Err(RecvTimeoutError::Disconnected) => RecvEvent::Closed,
         }
@@ -63,6 +75,10 @@ impl TelemetrySource {
 
     /// Non-blocking try_recv.
     pub fn try_recv(&self) -> Option<TelemetryEvent> {
+        self.try_recv_timed().map(|(_, event)| event)
+    }
+
+    pub(crate) fn try_recv_timed(&self) -> Option<(Instant, TelemetryEvent)> {
         self.rx.try_recv().ok()
     }
 }
@@ -74,7 +90,14 @@ impl TelemetrySource {
 /// Create a linked (sink, source) pair.
 pub fn telemetry_channel() -> (TelemetrySink, TelemetrySource) {
     let (tx, rx) = bounded(256);
-    (TelemetrySink { tx }, TelemetrySource { rx })
+    let overflow = Arc::new(AtomicBool::new(false));
+    (
+        TelemetrySink {
+            tx,
+            overflow: overflow.clone(),
+        },
+        TelemetrySource { rx, overflow },
+    )
 }
 
 // ---------------------------------------------------------------------------

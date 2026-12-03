@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::time::Duration;
+use std::time::Instant;
 
 use crossbeam_channel::{Receiver, Sender, TryRecvError, TrySendError, bounded};
 use tetra_core::tetra_entities::TetraEntity;
@@ -17,8 +18,8 @@ pub const CONTROL_QUEUE_CAPACITY: usize = 64;
 // ---------------------------------------------------------------------------
 
 pub struct CommandDispatcher {
-    cmd_tx: Sender<ControlCommand>,
-    resp_rx: Receiver<ControlResponse>,
+    cmd_tx: Sender<QueuedCommand>,
+    resp_rx: Receiver<(u64, ControlResponse)>,
     resp_closed: Cell<bool>,
 }
 
@@ -32,7 +33,20 @@ impl CommandDispatcher {
     }
 
     pub fn try_send(&self, command: ControlCommand) -> Result<(), TrySendError<ControlCommand>> {
-        self.cmd_tx.try_send(command)
+        self.try_send_session(command, 0)
+    }
+
+    pub fn try_send_session(&self, command: ControlCommand, session: u64) -> Result<(), TrySendError<ControlCommand>> {
+        self.cmd_tx
+            .try_send(QueuedCommand {
+                command,
+                session,
+                received: Instant::now(),
+            })
+            .map_err(|error| match error {
+                TrySendError::Full(queued) => TrySendError::Full(queued.command),
+                TrySendError::Disconnected(queued) => TrySendError::Disconnected(queued.command),
+            })
     }
 
     /// Non-blocking: collect all pending responses from the entity.
@@ -46,6 +60,10 @@ impl CommandDispatcher {
 
     /// Non-blocking: collect a single pending response, if any.
     pub fn try_recv_response(&self) -> Option<ControlResponse> {
+        self.try_recv_session_response().map(|(_, response)| response)
+    }
+
+    pub fn try_recv_session_response(&self) -> Option<(u64, ControlResponse)> {
         match self.resp_rx.try_recv() {
             Ok(response) => Some(response),
             Err(TryRecvError::Empty) => None,
@@ -71,19 +89,39 @@ impl CommandDispatcher {
 // ---------------------------------------------------------------------------
 
 pub struct ControlEndpoint {
-    cmd_rx: Receiver<ControlCommand>,
-    resp_tx: Sender<ControlResponse>,
+    cmd_rx: Receiver<QueuedCommand>,
+    resp_tx: Sender<(u64, ControlResponse)>,
+    pub(crate) gate: Option<crate::ms_interface::SessionGate>,
+    session: Cell<u64>,
+}
+
+pub(crate) struct QueuedCommand {
+    pub command: ControlCommand,
+    pub session: u64,
+    pub received: Instant,
 }
 
 impl ControlEndpoint {
+    pub fn set_session_gate(&mut self, gate: crate::ms_interface::SessionGate) {
+        self.gate = Some(gate);
+    }
+
+    pub(crate) fn try_recv_owned(&self) -> Option<QueuedCommand> {
+        self.cmd_rx.try_recv().ok()
+    }
+
+    pub(crate) fn select_session(&self, session: u64) {
+        self.session.set(session);
+    }
+
     /// Non-blocking: receive a pending command, if any.
     pub fn try_recv(&self) -> Option<ControlCommand> {
-        self.cmd_rx.try_recv().ok()
+        self.try_recv_owned().map(|queued| queued.command)
     }
 
     /// Blocking receive.  Returns `None` when the dispatcher has been dropped.
     pub fn recv(&self) -> Option<ControlCommand> {
-        self.cmd_rx.recv().ok()
+        self.cmd_rx.recv().ok().map(|queued| queued.command)
     }
 
     /// Send a response with bounded backpressure; report an unavailable worker.
@@ -100,7 +138,22 @@ impl ControlEndpoint {
     }
 
     pub fn try_respond(&self, response: ControlResponse) -> Result<(), crossbeam_channel::SendTimeoutError<ControlResponse>> {
-        self.resp_tx.send_timeout(response, Duration::from_millis(250))
+        let timeout = if self.gate.is_some() {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(250)
+        };
+        self.resp_tx.send_timeout((self.session.get(), response), timeout).map_err(|error| {
+            if let Some(gate) = &self.gate {
+                gate.fail();
+            }
+            match error {
+                crossbeam_channel::SendTimeoutError::Timeout((_, response)) => crossbeam_channel::SendTimeoutError::Timeout(response),
+                crossbeam_channel::SendTimeoutError::Disconnected((_, response)) => {
+                    crossbeam_channel::SendTimeoutError::Disconnected(response)
+                }
+            }
+        })
     }
 }
 
@@ -121,7 +174,12 @@ pub fn make_control_link() -> (CommandDispatcher, ControlEndpoint) {
             resp_rx,
             resp_closed: Cell::new(false),
         },
-        ControlEndpoint { cmd_rx, resp_tx },
+        ControlEndpoint {
+            cmd_rx,
+            resp_tx,
+            gate: None,
+            session: Cell::new(0),
+        },
     )
 }
 

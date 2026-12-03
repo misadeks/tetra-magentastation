@@ -23,13 +23,25 @@ const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 const MAX_MESSAGES_PER_POLL: usize = 64;
 
 /// The handshake has one deadline even if a peer trickles TLS/HTTP bytes.
-struct DeadlineStream {
+pub(crate) struct DeadlineStream {
     tcp: TcpStream,
     deadline: Option<Instant>,
     poll_deadline: Option<Instant>,
 }
 
 impl DeadlineStream {
+    pub(crate) fn for_server(tcp: TcpStream) -> Self {
+        Self {
+            tcp,
+            deadline: None,
+            poll_deadline: None,
+        }
+    }
+
+    pub(crate) fn poll_for(&mut self, timeout: Duration) {
+        self.poll_deadline = Some(Instant::now() + timeout);
+    }
+
     fn remaining(deadline: Instant) -> std::io::Result<Duration> {
         deadline
             .checked_duration_since(Instant::now())
@@ -47,8 +59,14 @@ impl DeadlineStream {
 
 impl Read for DeadlineStream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if let Some(deadline) = self.deadline.or(self.poll_deadline) {
+        if let Some(deadline) = self.deadline {
             self.tcp.set_read_timeout(Some(Self::remaining(deadline)?))?;
+        } else if let Some(deadline) = self.poll_deadline {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|duration| !duration.is_zero())
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::WouldBlock, "poll work budget exhausted"))?;
+            self.tcp.set_read_timeout(Some(remaining))?;
         }
         self.tcp.read(buf)
     }

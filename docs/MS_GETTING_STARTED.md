@@ -7,9 +7,10 @@ The radio and operator interface are separate programs:
 | `magentastation` | SDR, TETRA protocol, codeplug and radio state | TOML path passed on the command line |
 | `tetra-bluestation-mmi` | Slint UI, calls/PTT, microphone/speaker and ACELP | `config.toml` in the MMI's working directory |
 
-The radio is a WebSocket **client**. The MMI listens for it on control port
-**9102** and telemetry port **9101**. Start the MMI first; the radio also retries
-if it starts before the MMI. [BlueStation](https://github.com/MidnightBlueLabs/tetra-bluestation)
+The radio is a WebSocket **server** on `ws://127.0.0.1:9100/ms`. The application
+connects and receives a fresh session/snapshot before issuing commands.
+The separate MMI needs migration to this protocol; the reference client below
+works now. [BlueStation](https://github.com/MidnightBlueLabs/tetra-bluestation)
 is the base-station counterpart, not the radio executable used here.
 
 Commands below use Linux shell syntax. The
@@ -111,30 +112,19 @@ Keep the two `config.toml` files separate. The MMI reads its file from the
 **current working directory**, not automatically from the binary's directory.
 Run it from its checkout, or set a service's `WorkingDirectory` accordingly.
 
-In the **MMI** configuration, these sections are listen addresses:
+In the **radio** configuration, use the unified server:
 
 ```toml
-[command]
-host = "127.0.0.1"
-port = 9102
-use_tls = false
-
-[telemetry]
-host = "127.0.0.1"
-port = 9101
-use_tls = false
+[interface]
+mode = "Server"
+bind = "127.0.0.1"
+port = 9100
+allowed_origins = []
 ```
 
-Edit the existing sections rather than adding duplicates. The shipped MMI file
-binds `0.0.0.0`; loopback is enough when both programs run on the same host.
-For different hosts, bind the MMI to its network interface and use that host's
-address in the radio config. Match TLS/credentials at both ends.
-
-Start the MMI from its directory:
-
-```sh
-./target/release/tetra-bluestation-mmi
-```
+Remove old `[command]`/`[telemetry]` sections rather than mixing directions.
+Only loopback binding is supported. Remote access requires a token and an
+authenticated encrypted tunnel/TLS terminator; see [configuration](MS_CONFIG.md#unified-ms-interface).
 
 From the **radio** checkout, try offline management:
 
@@ -142,11 +132,20 @@ From the **radio** checkout, try offline management:
 ./target/release/magentastation example_config/config-offline.toml
 ```
 
-It connects, reports its interface version and idle state, and serves
+It listens, reports its interface version and idle state, and serves
 configuration reads/writes. It does not open an SDR or create protocol ticks;
 registration, calls and voice will not progress. If you only need to inspect
-the interface, use the [Python reference server](../examples/ms-interface/README.md#read-only-reference-server)
-instead of the MMI, not on the same ports at the same time.
+the interface, connect the [Python reference client](../examples/ms-interface/README.md#read-only-reference-client):
+
+```sh
+python -m pip install "websockets>=15"
+python examples/ms-interface/reference-client.py --once
+```
+
+The reference client owns the single controller slot while connected. The older
+MMI can instead be used with explicit `[interface] mode = "Legacy"` and its
+old endpoint settings; that compatibility mode has no new session guarantees.
+Do not assume the old MMI already implements the unified protocol.
 
 ## Configure and start RF operation
 
@@ -167,10 +166,8 @@ Edit these fields in the radio's file:
 | `[duplex_table]` | Overrides only if your network uses nonstandard duplex spacing |
 | `[[talkgroup]]`, `[[scanlist]]` | Named groups and optional affiliation sets |
 
-Add the same `[command]` and `[telemetry]` sections shown above to the **radio**
-file; here `host` is the MMI server's address, not a listen address. The RF
-example leaves these optional endpoints out. The control key is `[command]`,
-not `[control]`.
+The RF example includes the same `[interface]` loopback listener shown above.
+Do not add MMI server addresses to it.
 
 Leave `stack_mode = "Ms"`. The radio scans candidates in programmed order,
 checks network/subscriber-class suitability, camps, and derives the uplink
@@ -291,7 +288,7 @@ owns the separate UI service/display setup.
 | `soapysdr-sys`, `pkg-config` or missing-library build errors | Install SoapySDR headers, Clang/libclang and the C/C++ toolchain. On Windows check SDK architecture, `SOAPY_SDR_ROOT` and DLL `PATH`. |
 | No SDR found | Check the Soapy driver/module installation, selector and device permissions; compare `--find`/`--probe` output. |
 | MMI codec build fails / empty submodule | Initialize submodules, then run `cargo run -p populate` in the MMI's `third_party/libtetra-acelp`. |
-| UI disconnected | Start the MMI from the correct working directory; check `[command]` 9102, `[telemetry]` 9101, host, firewall, TLS and credentials. Do not run the Python server on the same ports. |
+| UI disconnected | Check the MS listener on 9100, `/ms`, subprotocol, schema, token and exact Origin allowlist. Only one controller is allowed. Old MMI builds require explicit Legacy mode or migration. |
 | UI connected, radio stays Idle | Check that the radio is not using `backend = "None"`. Offline mode does not register. |
 | Camps but registration times out | Check network/subscriber class, uplink frequency/duplex spacing, TX gains, antenna and the peer's acceptance/reject messages. A timeout alone does not identify the cause. |
 | No speech / no microphone | Check MMI audio enabled/devices/volume, codec tables, active call and floor grant. Speaker ringtone success does not prove speech reception. |

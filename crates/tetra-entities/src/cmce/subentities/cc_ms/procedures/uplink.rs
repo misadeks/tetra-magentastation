@@ -2,9 +2,15 @@ use super::*;
 use tetra_ms_core::cmce::CmceEvent;
 impl CcMsSubentity {
     pub fn request_tx(&mut self, queue: &mut MessageQueue, id: u16, priority: u8) -> bool {
-        self.dispatch(queue, CmceEvent::Demand { id, priority })
+        self.tx_intent.insert(id);
+        let accepted = self.dispatch(queue, CmceEvent::Demand { id, priority });
+        if !accepted {
+            self.tx_intent.remove(&id);
+        }
+        accepted
     }
     pub fn cease_tx(&mut self, queue: &mut MessageQueue, id: u16) -> bool {
+        self.tx_intent.remove(&id);
         self.dispatch(queue, CmceEvent::Cease { id })
     }
     pub fn handle_tncc_dtmf(&mut self, queue: &mut MessageQueue, id: u16, request: &tncc::TnccDtmfRequest) -> Result<(), String> {

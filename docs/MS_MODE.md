@@ -9,7 +9,7 @@ ETSI TS 100 392-2 V3.10.1 (2023-03).
 
 ```text
 Slint MMI or another application (UI, microphone/speaker, ACELP)
-    | control / telemetry / speech: binary WebSocket JSON
+    | outbound client -> MS-owned WebSocket: versioned JSON text sessions
 Application/platform adapters (tetra-entities, tetra-config)
     | events and actions
 tetra-ms-core (LLC, MAC/RA/reassembly, MM, MLE, CMCE, SDS)
@@ -113,6 +113,19 @@ There is no BS or monitor runtime, DMO, air-interface encryption or SNDCP
 packet-data service. Carrier override hints (including `rx_only`) are stored
 but not enforced by the radio; see the [configuration reference](MS_CONFIG.md#carrier-overrides).
 Schema entries for dormant procedures do not imply those procedures work.
+The [user-SAP catalog](MS_USER_SAP.md) distinguishes standardized primitives,
+implemented subsets, schema-only types and custom extensions.
+
+The default std application gateway listens on loopback port 9100, `/ms`, and
+shares one full-duplex connection for commands/responses/events/speech.
+Authentication and schema negotiation precede controller ownership; a shared
+router snapshot orders registration and call/floor state against later events.
+Session revocation fences queued/deferred commands and controller audio/TX,
+without deregistering the radio or clearing receive-only calls. Slow critical
+consumers disconnect/resnapshot; speech expires. This is implementation-defined
+platform policy, not portable core behavior or standardized PEI.
+See the [wire contract](../examples/ms-interface/README.md) for all bounds and
+explicit legacy compatibility. The old Slint MMI requires migration or Legacy mode.
 
 Software regression and cross-compilation do not establish live RF
 interoperability. Driver/sample timing, RF performance and embedded stack

@@ -48,7 +48,7 @@ pub struct MmMs {
     mgmt_ctx: Option<ManagementContext>,
     restart_required: bool,
     active_scanlists: BTreeSet<String>,
-    deferred_control: Vec<crate::net_control::ControlCommand>,
+    deferred_control: Vec<crate::net_control::channel::QueuedCommand>,
     selection_mode_manual: bool,
     camp_force_register: bool,
     pending_scan_after_detach: bool,
@@ -923,18 +923,18 @@ impl MmMs {
         if !self.deferred_control.is_empty() {
             let deferred = std::mem::take(&mut self.deferred_control);
             for cmd in deferred {
-                self.handle_control_command(queue, cmd);
+                self.execute_queued_control(queue, cmd);
             }
         }
         let mut commands = Vec::new();
         if let Some(cep) = &self.control {
             while commands.len() < crate::net_control::channel::CONTROL_QUEUE_CAPACITY {
-                let Some(cmd) = cep.try_recv() else { break };
+                let Some(cmd) = cep.try_recv_owned() else { break };
                 commands.push(cmd);
             }
         }
         for cmd in commands {
-            self.handle_control_command(queue, cmd);
+            self.execute_queued_control(queue, cmd);
         }
     }
 
@@ -956,18 +956,29 @@ impl MmMs {
         let mut commands = Vec::new();
         if let Some(cep) = &self.control {
             while commands.len() < crate::net_control::channel::CONTROL_QUEUE_CAPACITY {
-                let Some(cmd) = cep.try_recv() else { break };
+                let Some(cmd) = cep.try_recv_owned() else { break };
                 commands.push(cmd);
             }
         }
         for cmd in commands {
-            if Self::is_offline_serviceable(&cmd) {
-                self.handle_control_command(queue, cmd);
+            if self
+                .control
+                .as_ref()
+                .and_then(|endpoint| endpoint.gate.as_ref())
+                .is_some_and(|gate| gate.current() != cmd.session)
+            {
+                continue;
+            }
+            if Self::is_offline_serviceable(&cmd.command) {
+                self.execute_queued_control(queue, cmd);
             } else if self.deferred_control.len() < MAX_DEFERRED_CONTROL {
                 self.deferred_control.push(cmd);
             } else {
                 tracing::warn!("MM: unsynchronized command queue full; rejecting request");
-                if let Some(response) = cmd.rejection("radio not synchronized; deferred command queue full") {
+                if let Some(endpoint) = &self.control {
+                    endpoint.select_session(cmd.session);
+                }
+                if let Some(response) = cmd.command.rejection("radio not synchronized; deferred command queue full") {
                     self.respond(response);
                 }
             }
@@ -1010,6 +1021,24 @@ impl MmMs {
         if let Some(cep) = &self.control {
             cep.respond(response);
         }
+    }
+
+    fn execute_queued_control(&mut self, queue: &mut MessageQueue, queued: crate::net_control::channel::QueuedCommand) {
+        let gate = self.control.as_ref().and_then(|endpoint| endpoint.gate.clone());
+        let active = gate.as_ref().map(|gate| gate.active.read().expect("session gate poisoned"));
+        if gate
+            .as_ref()
+            .is_some_and(|gate| gate.fault.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return;
+        }
+        if active.as_ref().is_some_and(|active| **active == 0 || **active != queued.session) {
+            return;
+        }
+        if let Some(endpoint) = &self.control {
+            endpoint.select_session(queued.session);
+        }
+        self.handle_control_command(queue, queued.command);
     }
 
     /// Handle one inbound control command. TNMM-SAP requests (Plane A, cl. 15.3)
@@ -1582,6 +1611,14 @@ impl MmMs {
     }
 }
 impl TetraEntityTrait for MmMs {
+    fn interface_state(&self) -> Option<crate::management::MsRuntimeState> {
+        Some(self.runtime_snapshot())
+    }
+
+    fn controller_lost(&mut self, _queue: &mut MessageQueue) {
+        self.deferred_control.clear();
+        self.pending_scan_after_detach = false;
+    }
     fn entity(&self) -> TetraEntity {
         TetraEntity::Mm
     }
@@ -4884,6 +4921,9 @@ host = "127.0.0.1"
 port = 9000
 username = "ui-operator"
 password = "supersecret"
+
+[interface]
+mode = "Legacy"
 "#;
 
     fn ms_mm_wired_with_secret() -> (MmMs, crate::net_telemetry::TelemetrySource, crate::net_control::CommandDispatcher) {
@@ -4894,6 +4934,44 @@ password = "supersecret"
         let (dispatcher, endpoint) = make_control_link();
         let mm = MmMs::new(SharedConfig::from_parts(cfg, None), Some(sink), Some(endpoint));
         (mm, source, dispatcher)
+    }
+
+    #[test]
+    fn revoked_controller_commands_cannot_execute_from_entity_or_deferred_queues() {
+        use crate::management::ManagementCommand;
+        let (mut mm, _source, dispatcher) = ms_mm_wired();
+        let gate = crate::ms_interface::SessionGate::default();
+        *gate.active.write().unwrap() = 1;
+        mm.control.as_mut().unwrap().set_session_gate(gate.clone());
+        dispatcher
+            .try_send_session(
+                ControlCommand::TnmmRegistration {
+                    handle: 1,
+                    request: Box::new(own_registration_request()),
+                },
+                1,
+            )
+            .unwrap();
+        let mut queue = MessageQueue::new();
+        mm.drive_offline_control(&mut queue);
+        assert_eq!(mm.deferred_control.len(), 1);
+        dispatcher
+            .try_send_session(ControlCommand::Management(ManagementCommand::StartCellScan { handle: 2 }), 1)
+            .unwrap();
+        *gate.active.write().unwrap() = 2;
+        mm.tick_start(&mut queue, TdmaTime::default());
+        assert_eq!(mm.reg_state, RegState::Idle);
+        assert!(mm.deferred_control.is_empty());
+        assert!(dispatcher.try_recv_session_response().is_none());
+        assert!(
+            queue.pop_front().is_none(),
+            "neither stale registration nor scan may reach the SAP queue"
+        );
+        dispatcher
+            .try_send_session(ControlCommand::Management(ManagementCommand::GetState { handle: 1 }), 2)
+            .unwrap();
+        mm.drive_offline_control(&mut queue);
+        assert_eq!(dispatcher.try_recv_session_response().unwrap().0, 2);
     }
 
     /// End-to-end secret handling (Plane B, non-standard):

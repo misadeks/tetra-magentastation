@@ -56,6 +56,23 @@ fn bitbuffer(bits: &PackedBits) -> BitBuffer {
 }
 impl CcMsSubentity {
     pub(super) fn dispatch(&mut self, queue: &mut MessageQueue, event: CmceEvent<'_>) -> bool {
+        let called_party = if let CmceEvent::Downlink { sdu, route } = &event {
+            tetra_ms_core::cmce::downlink::decode(*sdu).ok().and_then(|fields| {
+                if matches!(fields.kind, 1 | 2) && !self.core.calls.contains_key(&fields.id) {
+                    self.core
+                        .pending_originations
+                        .iter()
+                        .last()
+                        .map(|pending| (fields.id, pending.called_party.ssi, self.core.own_issi))
+                } else if fields.kind == 7 {
+                    Some((fields.id, route.main_address.ssi, fields.speaker))
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
         let accepted = match self.core.push_event(self.core.dltime, event) {
             Ok(()) => true,
             Err(error) => {
@@ -64,6 +81,12 @@ impl CcMsSubentity {
             }
         };
         self.drain_actions(queue);
+        if accepted
+            && let Some((id, ssi, caller)) = called_party
+            && self.core.calls.contains_key(&id)
+        {
+            self.called_parties.insert(id, (ssi, caller));
+        }
         accepted
     }
     pub(super) fn drain_actions(&mut self, queue: &mut MessageQueue) {
@@ -96,7 +119,22 @@ impl CcMsSubentity {
                         tx_reporter: None,
                     }),
                 }),
-                CmceAction::Configure { id, route, basic, state } => {
+                CmceAction::Configure {
+                    id,
+                    route,
+                    basic,
+                    mut state,
+                } => {
+                    if self.require_tx_intent && !self.tx_intent.contains(&id) {
+                        state.tx_grant = false;
+                        if let Some(call) = self.core.calls.get_mut(&id) {
+                            call.pending_tx_request = false;
+                            if call.tx_grant_state == MsTxGrantState::GrantedSelf {
+                                call.tx_grant_state = MsTxGrantState::None;
+                            }
+                            call.last_uplane = Some(state);
+                        }
+                    }
                     if !state.switch_u_plane || !state.tx_grant {
                         self.audio.remove(&id);
                     }
@@ -126,12 +164,20 @@ impl CcMsSubentity {
                     match change {
                         CallChange::Created | CallChange::Removed => {
                             self.audio.remove(&id);
+                            self.tx_intent.remove(&id);
+                            self.called_parties.remove(&id);
                         }
                         CallChange::Rekeyed => {
                             let audio = self.audio.remove(&id);
                             self.audio.remove(&new_id);
                             if let Some(audio) = audio {
                                 self.audio.insert(new_id, audio);
+                            }
+                            if self.tx_intent.remove(&id) {
+                                self.tx_intent.insert(new_id);
+                            }
+                            if let Some(ssi) = self.called_parties.remove(&id) {
+                                self.called_parties.insert(new_id, ssi);
                             }
                         }
                     }

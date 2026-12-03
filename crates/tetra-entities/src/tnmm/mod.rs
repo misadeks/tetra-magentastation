@@ -4,15 +4,14 @@
 //! TETRA Network Mobility Management Service Access Point (TNMM-SAP) between
 //! Mobility Management (MM) and the MS user application (cl. 15.3). Here the
 //! "user application" is an external UI process reached over the in-tree
-//! telemetry (OUTBOUND: indications/confirms) and control (INBOUND: requests)
-//! transports.
+//! session's event (OUTBOUND: indications/confirms) and command (INBOUND: requests)
+//! envelopes, or the explicitly selected legacy transports.
 //!
-//! Every type name, field name and enumerant in this module traces **verbatim**
-//! to the spec:
+//! These Rust representations model a subset of the spec:
 //! - the primitive parameter tables of cl. 15.3.3 (Tables 15.1–15.7), and
 //! - the value enumerations of cl. 15.3.4.
 //!
-//! No behaviour is invented here — these are pure message/value definitions.
+//! These are message/value definitions, not a claim of complete procedure support.
 //! Mandatory (M) parameters are plain fields; optional (O) and conditional (C)
 //! parameters are `Option<...>`, with the spec condition noted in a doc comment.
 //!

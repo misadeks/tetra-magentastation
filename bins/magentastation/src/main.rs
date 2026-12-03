@@ -10,9 +10,11 @@ use tetra_entities::net_control::{
     CONTROL_HEARTBEAT_INTERVAL, CONTROL_HEARTBEAT_TIMEOUT, CONTROL_PROTOCOL_VERSION, CommandDispatcher, ControlWorker,
 };
 
+use tetra_config::magentastation::InterfaceMode;
 use tetra_config::magentastation::{PhyBackend, SharedConfig, StackConfig, parsing};
 use tetra_core::{TdmaTime, debug};
 use tetra_entities::MessageRouter;
+use tetra_entities::ms_interface::{InterfaceServer, NetworkSide, interface_channel};
 use tetra_entities::net_telemetry::worker::TelemetryWorker;
 use tetra_entities::net_telemetry::{
     TELEMETRY_HEARTBEAT_INTERVAL, TELEMETRY_HEARTBEAT_TIMEOUT, TELEMETRY_PROTOCOL_VERSION, TelemetrySource, telemetry_channel,
@@ -135,7 +137,12 @@ fn build_ms_stack(
     config_path: &str,
     restart_requested: Arc<AtomicBool>,
     is_running: Arc<AtomicBool>,
-) -> (MessageRouter, Option<TelemetrySource>, HashMap<TetraEntity, CommandDispatcher>) {
+) -> (
+    MessageRouter,
+    Option<TelemetrySource>,
+    HashMap<TetraEntity, CommandDispatcher>,
+    Option<NetworkSide>,
+) {
     let mut router = MessageRouter::new(cfg.clone());
 
     // Add suitable Phy component based on PhyIo type
@@ -160,7 +167,8 @@ fn build_ms_stack(
     }
 
     // Build telemetry sink/source, if enabled
-    let (tsink, tsource) = if cfg.config().telemetry.is_some() {
+    let unified = cfg.config().interface.mode == InterfaceMode::Server;
+    let (tsink, mut tsource) = if unified || cfg.config().telemetry.is_some() {
         let (a, b) = telemetry_channel();
         (Some(a), Some(b))
     } else {
@@ -168,10 +176,21 @@ fn build_ms_stack(
     };
 
     // Build control links, if enabled
-    let (mut c_d, mut c_e) = if cfg.config().control.is_some() {
+    let (mut c_d, mut c_e) = if unified || cfg.config().control.is_some() {
         build_all_control_links()
     } else {
         (HashMap::new(), HashMap::new())
+    };
+    let network = if unified {
+        let (boundary, network) = interface_channel(tsource.take().expect("unified telemetry"));
+        let gate = boundary.gate();
+        for endpoint in c_e.values_mut() {
+            endpoint.set_session_gate(gate.clone());
+        }
+        router.set_interface(boundary);
+        Some(network)
+    } else {
+        None
     };
 
     // Add remaining components
@@ -207,7 +226,7 @@ fn build_ms_stack(
     // Initial router value only; RX must supply time before protocol ticks run.
     router.set_dl_time(TdmaTime::default());
 
-    (router, tsource, c_d)
+    (router, tsource, c_d, network)
 }
 
 #[derive(Parser, Debug)]
@@ -246,15 +265,39 @@ fn main() {
     let is_running = Arc::new(AtomicBool::new(true));
     let restart_requested = Arc::new(AtomicBool::new(false));
 
-    let (mut router, tsource, cdispatchers) = build_ms_stack(&mut cfg, &args.config, restart_requested.clone(), is_running.clone());
+    let (mut router, tsource, cdispatchers, network) =
+        build_ms_stack(&mut cfg, &args.config, restart_requested.clone(), is_running.clone());
 
     // Start Telemetry and Control threads, if enabled
     let telemetry_worker = tsource.map(|source| start_telemetry_worker(cfg.clone(), source));
-    let control_worker = cfg
-        .config()
-        .control
-        .as_ref()
-        .map(|_| start_control_worker(cfg.clone(), cdispatchers));
+    let (interface_worker, control_worker) = if let Some(network) = network {
+        let server =
+            InterfaceServer::bind(cfg.config().interface.clone(), network, cdispatchers, is_running.clone()).unwrap_or_else(|error| {
+                eprintln!("Failed to bind MS interface: {error}");
+                std::process::exit(1);
+            });
+        tracing::info!(bind = %cfg.config().interface.bind, port = cfg.config().interface.port, "MS interface listening");
+        let running = is_running.clone();
+        (
+            Some(thread::spawn(move || {
+                let result = server.run();
+                if let Err(error) = &result {
+                    tracing::error!("MS interface stopped: {error}");
+                    running.store(false, Ordering::Release);
+                }
+                result
+            })),
+            None,
+        )
+    } else {
+        (
+            None,
+            cfg.config()
+                .control
+                .as_ref()
+                .map(|_| start_control_worker(cfg.clone(), cdispatchers)),
+        )
+    };
 
     // Set up Ctrl+C handler for graceful shutdown
     let is_running_clone = is_running.clone();
@@ -268,6 +311,13 @@ fn main() {
 
     // router drops here → entities are dropped, networked entities disconnect.
     drop(router);
+    if let Some(worker) = interface_worker {
+        match worker.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::error!("MS interface shutdown delivery failure: {error}"),
+            Err(_) => tracing::error!("MS interface worker panicked"),
+        }
+    }
     if let Some(worker) = control_worker {
         match worker.join() {
             Ok(Ok(())) => {}

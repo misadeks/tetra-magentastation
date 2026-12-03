@@ -328,12 +328,46 @@ order = 2
 identifier `pid` (default `130`, range `0..=255`). Applications can use this
 when composing home-display messages. The setting does not itself send an SDS.
 
-## Control and telemetry
+## Unified MS interface
 
-Both sections describe **servers the radio connects to**, usually the MMI.
-They are optional; radio acquisition does not require the UI.
+The MS owns one WebSocket server; the application connects to it. Omitting
+`[interface]` uses these defaults:
 
 ```toml
+[interface]
+mode = "Server"
+bind = "127.0.0.1"
+port = 9100
+allowed_origins = []
+```
+
+The fixed route is `/ms`; negotiate `magentastation-ms-v1`, then authenticate
+and negotiate the schema in the JSON `hello` before any commands. The server
+accepts one controller only. `bind` must be a loopback IP and `port` nonzero.
+An optional `token` must be at least 32 bytes; set `MS_INTERFACE_TOKEN` in the
+reference client's environment to match it. Treat `"********"` as a reserved
+redaction sentinel, not a usable token.
+
+Native clients omit `Origin`. Browser clients must supply an origin exactly
+matching an entry in `allowed_origins` (including scheme and port); the default
+rejects all browser origins. Never add a wildcard. Loopback without a token
+trusts other local processes. For remote use configure a token and a secure,
+access-controlled tunnel or TLS reverse proxy to loopback; **native WSS and
+non-loopback binds are not implemented**. Do not forward the plaintext socket
+directly onto a network or expose secrets in URLs.
+
+See the [session protocol](../examples/ms-interface/README.md) for bootstrap,
+snapshot ordering, queue limits, deadlines, reconnect and controller-loss policy.
+
+### Explicit legacy compatibility
+
+Both sections describe **servers the radio connects to**, usually the MMI.
+They are accepted only in explicit legacy mode, never mixed with server mode:
+
+```toml
+[interface]
+mode = "Legacy"
+
 [command]
 host = "127.0.0.1"
 port = 9102
@@ -352,13 +386,14 @@ use_tls = false
 | `ca_cert` | Optional DER certificate; requires TLS |
 | `username`, `password` | Optional HTTP Basic credentials; supply both or neither |
 
-The control section is `[command]`, not `[control]`. Control carries requests
-and responses; telemetry carries events and downlink speech. Payloads are UTF-8
-JSON in binary WebSocket frames. See the [interface catalog](../examples/ms-interface/README.md).
+The legacy control section is `[command]`, not `[control]`. Legacy mode alone
+uses the old two subprotocols and UTF-8 JSON in binary frames, without unified
+session fencing/snapshots. Radio acquisition does not depend on either UI mode.
+Old TOML files must migrate their endpoint sections or explicitly opt into Legacy.
 
 ## Saving and applying changes
 
-`GetConfig` returns the **active** config with endpoint passwords redacted as
+`GetConfig` returns the **active** config with interface tokens and endpoint passwords redacted as
 `"********"`. `SetConfig` parses and normalizes a complete TOML document, writes
 the startup config path, and classifies the change:
 
@@ -367,7 +402,7 @@ the startup config path, and classifies the change:
 | Codeplug only: folders, groups, networks, frequency lists, carrier hints, scanlists, gateways, contacts or display settings | Saved and applied live; no restart needed for that edit |
 | Structural: SDR/backend, network identity, ISSI, duplex table, endpoints, legacy cell seeds or logging | Saved to disk, active configuration retained until restart; `restart_required = true` |
 
-An unchanged redaction sentinel preserves the corresponding active password.
+An unchanged redaction sentinel preserves the corresponding active secret.
 Removing a credential section removes that setting. Files store real passwords,
 and write-back replaces comments/formatting, so set appropriate file permissions.
 Write failures return a negative acknowledgement; the radio account must be
@@ -381,7 +416,8 @@ use a generic diagnostic so supplied values cannot reach logs or replies.
 structural change is pending. A supervisor must start the process again.
 With nothing pending it acknowledges without restarting. Offline management
 serves `GetInterfaceVersion`, `GetState`, `GetConfig`, `SetConfig` and `ApplyConfig`
-before downlink synchronization; other commands wait for protocol ticks.
+before downlink synchronization. MM radio requests wait for protocol ticks within
+the current session only; offline CMCE call/SDS commands are explicitly rejected.
 
 The MMI's display/audio configuration and local history are separate files;
 see [setup](MS_GETTING_STARTED.md#provisioning-and-persistence).

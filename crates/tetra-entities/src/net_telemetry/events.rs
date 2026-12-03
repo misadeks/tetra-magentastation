@@ -152,7 +152,7 @@ pub enum TelemetryEvent {
     /// TNSDS-UNITDATA indication for a received SDS-TL SDS-TRANSFER (cl. 29.4.2.4):
     /// a text/user message with a message reference + delivery-report request.
     TnsdsMessageIndication(TnsdsMessageIndication),
-    /// TNSDS-REPORT indication (Table 13.2, cl. 13.3.2.2): a delivery/read report
+    /// Legacy local alias for TLSDS-REPORT indication (cl. 29.2.2): a delivery/read report
     /// (SDS-REPORT / SDS-ACK / SDS-SHORT-REPORT) for a message this MS sent.
     TnsdsReportIndication(TnsdsReportIndication),
 
