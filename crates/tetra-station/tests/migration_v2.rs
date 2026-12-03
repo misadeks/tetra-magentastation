@@ -60,6 +60,7 @@ fn offline_schema_migration_keeps_revision_identity_heads_shared_data_and_hardwa
         duplex: doc.codeplug.networks[0].duplex.clone(),
     });
     let hardware = import.host_device.unwrap();
+    let imported_contacts = import.contacts;
     let mut store = Store::initialize(&db, &binding, &doc, &TargetProfile::default()).unwrap();
     let original = store.heads().unwrap();
     let activation = store.select_apply(&original.saved, "apply-before-migration").unwrap();
@@ -95,6 +96,13 @@ fn offline_schema_migration_keeps_revision_identity_heads_shared_data_and_hardwa
     let cursor = store.sync_status().unwrap();
     let binding_before = std::fs::read(&binding).unwrap();
     drop(store);
+    let c = rusqlite::Connection::open(&db).unwrap();
+    c.execute(
+        "UPDATE revisions SET document=json_set(document,'$.codeplug.contacts',json(?)) WHERE id=?",
+        rusqlite::params![serde_json::to_string(&imported_contacts).unwrap(), saved.revision_id],
+    )
+    .unwrap();
+    drop(c);
     relational_store(&db, &hardware, 1);
     assert!(matches!(Store::open(&db, &binding), Err(Error::Schema(1))));
     let migration = Store::migrate_v1(&db, &binding, &TargetProfile::default()).unwrap();
@@ -122,7 +130,12 @@ fn offline_schema_migration_keeps_revision_identity_heads_shared_data_and_hardwa
     assert_eq!(reopened.message(&message.id).unwrap().body, message.body);
     assert_eq!(reopened.message(&message.id).unwrap().outbox.unwrap().state, OutboxState::Queued);
     assert_eq!(reopened.operator_state().unwrap().version, operator.version);
-    assert_eq!(reopened.sync_status().unwrap().head, cursor.head);
+    let contact_changes = reopened.changes(&cursor.head, 200).unwrap();
+    assert_eq!(contact_changes.entries.len(), imported_contacts.len());
+    assert!(contact_changes.entries.iter().all(|entry| entry.entity == Entity::Contact));
+    for imported in &imported_contacts {
+        assert_eq!(reopened.contact(&imported.id).unwrap().contact, *imported);
+    }
     assert_eq!(reopened.sync_status().unwrap().submission_epoch, cursor.submission_epoch);
     assert_eq!(
         reopened
@@ -321,5 +334,148 @@ fn snapshot_cleanup_keeps_authored_home_policy_and_moves_old_hardware_out_of_run
             .query_row("SELECT count(*) FROM legacy_host_devices", [], |row| row.get::<_, i64>(0))
             .unwrap(),
         1
+    );
+}
+
+#[test]
+fn address_book_migration_uses_only_saved_contacts_and_removes_them_from_every_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("station.db");
+    let binding = dir.path().join("binding");
+    let mut doc = import_legacy(include_str!("../../../example_config/config-offline.toml"))
+        .unwrap()
+        .document;
+    let mut store = Store::initialize(&db, &binding, &doc, &TargetProfile::default()).unwrap();
+    let original = store.heads().unwrap();
+    doc.subscriber.issi += 1;
+    let saved = store
+        .commit(&original.saved, &doc, &TargetProfile::default(), "later-programming")
+        .unwrap();
+    let cursor = store.sync_status().unwrap().head;
+    drop(store);
+    let old = serde_json::json!([
+        {"id":"same","name":"Old name","callsign":null,"order":10,"target":{"kind":"issi","issi":42}},
+        {"id":"removed","name":"Removed before saved revision","callsign":null,"order":20,"target":{"kind":"issi","issi":43}}
+    ]);
+    let latest = serde_json::json!([
+        {"id":"same","name":"Saved name","callsign":"DISPATCH","order":99,"target":{"kind":"issi","issi":44}}
+    ]);
+    let c = rusqlite::Connection::open(&db).unwrap();
+    c.execute(
+        "UPDATE revisions SET document=json_set(document,'$.codeplug.contacts',json(?)) WHERE id=?",
+        rusqlite::params![old.to_string(), original.saved.revision_id],
+    )
+    .unwrap();
+    c.execute(
+        "UPDATE revisions SET document=json_set(document,'$.codeplug.contacts',json(?)) WHERE id=?",
+        rusqlite::params![latest.to_string(), saved.revision_id],
+    )
+    .unwrap();
+    c.execute_batch("DROP TABLE address_book;").unwrap();
+    drop(c);
+    assert!(matches!(Store::open(&db, &binding), Err(Error::Validation(_))));
+    let receipt = Store::migrate_v1(&db, &binding, &TargetProfile::default()).unwrap();
+    assert!(
+        receipt
+            .warnings
+            .iter()
+            .any(|message| message.contains("moved 1 contacts from the saved revision"))
+    );
+    let restored = Store::open(&db, &binding).unwrap();
+    let contacts = restored.contacts_page(None, None, 10).unwrap();
+    assert_eq!(contacts.contacts.len(), 1);
+    assert_eq!(contacts.contacts[0].contact.id, "same");
+    assert_eq!(contacts.contacts[0].contact.name, "Saved name");
+    assert_eq!(contacts.contacts[0].version, 1);
+    assert!(matches!(restored.contact("removed"), Err(Error::NotFound)));
+    assert_eq!(restored.heads().unwrap().saved, saved);
+    assert_eq!(restored.heads().unwrap().boot_selected, original.boot_selected);
+    let changes = restored.changes(&cursor, 10).unwrap();
+    assert_eq!(changes.entries.len(), 1);
+    assert_eq!(changes.entries[0].entity, Entity::Contact);
+    drop(restored);
+    let c = rusqlite::Connection::open(&db).unwrap();
+    assert_eq!(
+        c.query_row(
+            "SELECT count(*) FROM revisions WHERE json_type(document,'$.codeplug.contacts') IS NOT NULL",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    let backup = rusqlite::Connection::open(&receipt.backup).unwrap();
+    assert_eq!(
+        backup
+            .query_row(
+                "SELECT json_extract(document,'$.codeplug.contacts[1].id') FROM revisions WHERE id=?",
+                [&original.saved.revision_id],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+        "removed"
+    );
+}
+
+#[test]
+fn saved_contact_conflicts_roll_back_migration_without_overwriting_existing_book_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("station.db");
+    let binding = dir.path().join("binding");
+    let doc = import_legacy(include_str!("../../../example_config/config-offline.toml"))
+        .unwrap()
+        .document;
+    let mut store = Store::initialize(&db, &binding, &doc, &TargetProfile::default()).unwrap();
+    let existing = Contact {
+        id: "conflicting".into(),
+        name: "Current shared name".into(),
+        callsign: None,
+        target: ContactTarget::Issi { issi: 42 },
+    };
+    let record = store.save_contact(&store.address_book_scope(), 0, &existing, &doc).unwrap();
+    let saved = store.heads().unwrap().saved;
+    let cursor = store.sync_status().unwrap().head;
+    drop(store);
+    let legacy = serde_json::json!([
+        {"id":"new-before-conflict","name":"Must roll back too","callsign":null,"target":{"kind":"issi","issi":44}},
+        {"id":"conflicting","name":"Old codeplug name","callsign":null,"target":{"kind":"issi","issi":43}}
+    ]);
+    let c = rusqlite::Connection::open(&db).unwrap();
+    c.execute(
+        "UPDATE revisions SET document=json_set(document,'$.codeplug.contacts',json(?)) WHERE id=?",
+        rusqlite::params![legacy.to_string(), saved.revision_id],
+    )
+    .unwrap();
+    drop(c);
+    assert!(
+        matches!(Store::migrate_v1(&db,&binding,&TargetProfile::default()),Err(Error::Validation(message)) if message.contains("conflicting"))
+    );
+    let c = rusqlite::Connection::open(&db).unwrap();
+    let (version, body): (u32, String) = c
+        .query_row("SELECT version,body FROM address_book WHERE id='conflicting'", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(u64::from(version), record.version);
+    assert_eq!(serde_json::from_str::<Contact>(&body).unwrap(), existing);
+    assert_eq!(
+        c.query_row("SELECT count(*) FROM address_book", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        c.query_row(
+            "SELECT json_array_length(document,'$.codeplug.contacts') FROM revisions WHERE id=?",
+            [&saved.revision_id],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        2
+    );
+    assert_eq!(
+        c.query_row("SELECT seq FROM sqlite_sequence WHERE name='journal'", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        cursor.sequence
     );
 }

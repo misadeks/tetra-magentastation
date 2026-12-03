@@ -64,6 +64,7 @@ impl CompiledStation {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImportResult {
     pub document: StationDocument,
+    pub contacts: Vec<Contact>,
     /// Explicit migration output, never implicitly installed as host hardware configuration.
     pub host_device: Option<DeviceConfig>,
     pub warnings: Vec<String>,
@@ -72,6 +73,7 @@ pub struct ImportResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PortableImportResult {
     pub codeplug: Codeplug,
+    pub contacts: Vec<Contact>,
     pub warnings: Vec<String>,
 }
 
@@ -194,6 +196,7 @@ pub fn export_legacy(document: &StationDocument) -> Result<LegacyExport> {
         .collect::<Result<_>>()?;
     cfg.codeplug.validate().map_err(invalid)?;
     let mut warnings = compiled.warnings;
+    warnings.push("shared contacts are not included; export the address book separately".into());
     warnings.push("legacy 0.7 cannot preserve new stable object IDs or separate startup reference forms; native StationDocument JSON is the lossless format".into());
     Ok(LegacyExport {
         toml: old::to_toml_string(&cfg).map_err(invalid)?,
@@ -314,7 +317,6 @@ pub fn compile(document: &StationDocument, target: &TargetProfile) -> Result<Com
         + cp.frequency_lists.len()
         + cp.scanlists.len()
         + cp.gateways.len()
-        + cp.contacts.len()
         + cp.legacy.carrier_hints.len();
     if count > MAX_OBJECTS {
         return Err(crate::Error::Quota("codeplug objects"));
@@ -325,7 +327,6 @@ pub fn compile(document: &StationDocument, target: &TargetProfile) -> Result<Com
     ids(cp.frequency_lists.iter().map(|x| x.id.as_str()))?;
     ids(cp.scanlists.iter().map(|x| x.id.as_str()))?;
     ids(cp.gateways.iter().map(|x| x.id.as_str()))?;
-    ids(cp.contacts.iter().map(|x| x.id.as_str()))?;
     ids(cp.legacy.carrier_hints.iter().map(|x| x.id.as_str()))?;
     let home = cp
         .networks
@@ -458,22 +459,7 @@ pub fn compile(document: &StationDocument, target: &TargetProfile) -> Result<Com
                 prefix: x.prefix.clone(),
             })
             .collect(),
-        contacts: cp
-            .contacts
-            .iter()
-            .map(|x| old::CfgContact {
-                name: x.name.clone(),
-                callsign: x.callsign.clone(),
-                order: x.order,
-                target: match &x.target {
-                    ContactTarget::Issi { issi } => old::CfgContactTarget::Issi(*issi),
-                    ContactTarget::External { gateway, number } => old::CfgContactTarget::Phone {
-                        gateway: gateway.clone(),
-                        number: number.clone(),
-                    },
-                },
-            })
-            .collect(),
+        contacts: Vec::new(),
         home_display: cp.features.home_display.as_ref().map(|x| old::CfgHomeDisplay {
             enabled: x.enabled,
             pid: x.pid,
@@ -1020,24 +1006,6 @@ pub fn import_legacy(text: &str) -> Result<ImportResult> {
                     prefix: g.prefix.clone(),
                 })
                 .collect(),
-            contacts: c
-                .contacts_sorted()
-                .into_iter()
-                .enumerate()
-                .map(|(i, c)| Contact {
-                    id: format!("contact-{i}"),
-                    name: c.name.clone(),
-                    order: i as u32,
-                    callsign: c.callsign.clone(),
-                    target: match &c.target {
-                        old::CfgContactTarget::Issi(issi) => ContactTarget::Issi { issi: *issi },
-                        old::CfgContactTarget::Phone { number, gateway } => ContactTarget::External {
-                            number: number.clone(),
-                            gateway: gateway.clone(),
-                        },
-                    },
-                })
-                .collect(),
             features: Features {
                 home_display: c.home_display.map(|h| HomeDisplay {
                     enabled: h.enabled,
@@ -1066,6 +1034,23 @@ pub fn import_legacy(text: &str) -> Result<ImportResult> {
         },
     };
     let compiled = compile(&document, &TargetProfile::default())?;
+    let contacts: Vec<_> = c
+        .contacts_sorted()
+        .into_iter()
+        .enumerate()
+        .map(|(index, contact)| Contact {
+            id: format!("contact-{index}"),
+            name: contact.name.clone(),
+            callsign: contact.callsign.clone(),
+            target: match &contact.target {
+                old::CfgContactTarget::Issi(issi) => ContactTarget::Issi { issi: *issi },
+                old::CfgContactTarget::Phone { number, gateway } => ContactTarget::External {
+                    number: number.clone(),
+                    gateway: gateway.clone(),
+                },
+            },
+        })
+        .collect();
     let mut warnings = compiled.warnings;
     warnings.push(
         "legacy SDR hardware was extracted as host_device; explicitly provision host TOML, never import it through programming edits"
@@ -1077,8 +1062,12 @@ pub fn import_legacy(text: &str) -> Result<ImportResult> {
     if cfg.control.is_some() || cfg.telemetry.is_some() || raw.get("interface").is_some() || cfg.debug_log.is_some() {
         warnings.push("host listener/logging/legacy transport and credentials are excluded; provision host TOML and protected credential references separately".into());
     }
+    if !contacts.is_empty() {
+        warnings.push("contacts were returned separately for the shared address book; old display order is not used".into());
+    }
     Ok(ImportResult {
         document,
+        contacts,
         host_device: Some(host_device),
         warnings,
     })
@@ -1112,10 +1101,15 @@ pub fn migrate_document_v1(text: &str) -> Result<ImportResult> {
     root.insert("schema_version".into(), DOCUMENT_VERSION.into());
     let cp = root.get_mut("codeplug").ok_or_else(|| invalid("v1 codeplug missing"))?;
     migrate_codeplug_value(cp)?;
+    let contacts = extract_contacts(cp)?;
     let document: StationDocument = serde_json::from_value(value)?;
     compile(&document, &TargetProfile::default())?;
+    for contact in &contacts {
+        crate::address_book::validate_contact(contact, &document)?;
+    }
     Ok(ImportResult {
         document,
+        contacts,
         host_device: Some(host_device),
         warnings: vec![
             "v1 hardware extracted as host_device; host TOML must explicitly adopt it".into(),
@@ -1140,8 +1134,80 @@ pub fn migrate_codeplug_v1(text: &str) -> Result<PortableImportResult> {
         return Err(invalid("expected explicit portable codeplug version 1"));
     }
     migrate_codeplug_value(&mut portable.codeplug)?;
-    Ok(PortableImportResult {codeplug:serde_json::from_value(portable.codeplug)?,
+    let contacts = extract_contacts(&mut portable.codeplug)?;
+    Ok(PortableImportResult {codeplug:serde_json::from_value(portable.codeplug)?,contacts,
         warnings:vec!["v1 global duplex copied into every network; validate this codeplug with the station's real subscriber and target before saving".into()]})
+}
+
+/// Read old or current full JSON and return any old embedded contacts separately.
+pub fn import_document(text: &str) -> Result<ImportResult> {
+    if text.len() > MAX_DOCUMENT_BYTES {
+        return Err(crate::Error::Quota("station import bytes"));
+    }
+    let mut value: serde_json::Value = serde_json::from_str(text)?;
+    if value.get("schema_version").and_then(serde_json::Value::as_u64) == Some(1) {
+        return migrate_document_v1(text);
+    }
+    let contacts = extract_contacts(value.get_mut("codeplug").ok_or_else(|| invalid("codeplug missing"))?)?;
+    let document: StationDocument = serde_json::from_value(value)?;
+    compile(&document, &TargetProfile::default())?;
+    for contact in &contacts {
+        crate::address_book::validate_contact(contact, &document)?;
+    }
+    Ok(ImportResult {
+        document,
+        contacts,
+        host_device: None,
+        warnings: vec![
+            "embedded contacts, if present, were returned separately; importing programming does not save the address book".into(),
+        ],
+    })
+}
+
+/// Read portable JSON without adding a fake subscriber or hardware.
+pub fn import_codeplug(text: &str) -> Result<PortableImportResult> {
+    if text.len() > MAX_DOCUMENT_BYTES {
+        return Err(crate::Error::Quota("codeplug import bytes"));
+    }
+    let mut value: serde_json::Value = serde_json::from_str(text)?;
+    if value.get("schema_version").and_then(serde_json::Value::as_u64) == Some(1) {
+        return migrate_codeplug_v1(text);
+    }
+    let contacts = extract_contacts(value.get_mut("codeplug").ok_or_else(|| invalid("codeplug missing"))?)?;
+    let portable: PortableCodeplug = serde_json::from_value(value)?;
+    if portable.schema_version != DOCUMENT_VERSION {
+        return Err(invalid("unsupported portable codeplug version"));
+    }
+    Ok(PortableImportResult {
+        codeplug: portable.codeplug,
+        contacts,
+        warnings: vec!["contacts are separate address book changes; check both against the actual station before saving".into()],
+    })
+}
+
+pub(crate) fn extract_contacts(codeplug: &mut serde_json::Value) -> Result<Vec<Contact>> {
+    let object = codeplug.as_object_mut().ok_or_else(|| invalid("codeplug must be an object"))?;
+    let Some(value) = object.remove("contacts") else {
+        return Ok(Vec::new());
+    };
+    let entries = value.as_array().ok_or_else(|| invalid("old codeplug contacts must be an array"))?;
+    if entries.len() > MAX_OBJECTS {
+        return Err(crate::Error::Quota("imported contacts"));
+    }
+    let mut ids = HashSet::new();
+    entries
+        .iter()
+        .cloned()
+        .map(|mut entry| {
+            let fields = entry.as_object_mut().ok_or_else(|| invalid("old contact must be an object"))?;
+            fields.remove("order");
+            let contact: Contact = serde_json::from_value(entry)?;
+            if !ids.insert(contact.id.clone()) {
+                return Err(invalid(format!("duplicate imported contact ID '{}'", contact.id)));
+            }
+            Ok(contact)
+        })
+        .collect()
 }
 
 fn migrate_codeplug_value(value: &mut serde_json::Value) -> Result<()> {

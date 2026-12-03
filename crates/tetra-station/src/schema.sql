@@ -55,6 +55,13 @@ CREATE TABLE operator_state (
     singleton INTEGER PRIMARY KEY CHECK(singleton=1), version INTEGER NOT NULL,
     body TEXT NOT NULL CHECK(json_valid(body))
 ) STRICT;
+CREATE TABLE address_book (
+    id TEXT PRIMARY KEY,
+    version INTEGER NOT NULL CHECK(version>0),
+    body TEXT CHECK(body IS NULL OR json_valid(body)),
+    deleted INTEGER NOT NULL DEFAULT 0 CHECK(deleted IN (0,1)),
+    CHECK((deleted=0 AND body IS NOT NULL) OR (deleted=1 AND body IS NULL))
+) STRICT;
 CREATE TABLE recording_gaps (
     sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
     body TEXT NOT NULL CHECK(json_valid(body))

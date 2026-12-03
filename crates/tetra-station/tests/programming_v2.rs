@@ -292,9 +292,10 @@ fn legacy_offline_home_network_and_contacts_are_authored_not_invented() {
     let home = &imported.document.codeplug.networks[0];
     assert_eq!((home.mcc, home.mnc), (901, 9999));
     assert_eq!(home.id, imported.document.codeplug.home_network);
-    assert_eq!(imported.document.codeplug.contacts.len(), 1);
-    assert_eq!(imported.document.codeplug.contacts[0].target, ContactTarget::Issi { issi: 42 });
+    assert_eq!(imported.contacts.len(), 1);
+    assert_eq!(imported.contacts[0].target, ContactTarget::Issi { issi: 42 });
     let mut older = serde_json::to_value(imported.document).unwrap();
+    older["codeplug"]["contacts"] = serde_json::to_value(&imported.contacts).unwrap();
     older["schema_version"] = 1.into();
     older["device"] = serde_json::to_value(device()).unwrap();
     older["codeplug"]["networks"] = serde_json::json!([]);

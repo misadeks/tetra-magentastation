@@ -97,8 +97,6 @@ pub struct Codeplug {
     #[serde(default)]
     pub gateways: Vec<Gateway>,
     #[serde(default)]
-    pub contacts: Vec<Contact>,
-    #[serde(default)]
     pub features: Features,
     #[serde(default)]
     pub legacy: LegacyHints,
@@ -222,7 +220,6 @@ pub struct Gateway {
 pub struct Contact {
     pub id: String,
     pub name: String,
-    pub order: u32,
     pub callsign: Option<String>,
     pub target: ContactTarget,
 }

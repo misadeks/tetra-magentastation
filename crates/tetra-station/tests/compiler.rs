@@ -21,7 +21,7 @@ fn complete_example_migrates_all_supported_domains_without_authored_seed_inventi
     let migrated = import_legacy(input).unwrap();
     let new = &migrated.document;
     assert_eq!(new.subscriber.registration, previous.ms.as_ref().unwrap().registration);
-    assert_eq!(new.codeplug.contacts.len(), previous.codeplug.contacts.len());
+    assert_eq!(migrated.contacts.len(), previous.codeplug.contacts.len());
     assert_eq!(new.codeplug.gateways.len(), previous.codeplug.gateways.len());
     assert_eq!(new.codeplug.legacy.carrier_hints.len(), previous.codeplug.carrier_overrides.len());
     assert!(new.legacy_seeds.initial_downlink_hz.is_none());
@@ -58,9 +58,6 @@ fn labels_and_stored_hints_do_not_change_engine_settings_but_acquisition_does() 
     for group in &mut doc.codeplug.talkgroups {
         group.name.push_str(" renamed");
         group.class_of_usage_hint = Some(7);
-    }
-    for contact in &mut doc.codeplug.contacts {
-        contact.name.push_str(" renamed");
     }
     for scanlist in &mut doc.codeplug.scanlists {
         scanlist.name.push_str(" renamed");

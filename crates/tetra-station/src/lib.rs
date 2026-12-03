@@ -4,16 +4,18 @@
 //! A live engine acknowledgement is host RAM, not a persisted readiness flag.
 //! See the crate README for provisioning, custody, recovery and integration contracts.
 
+pub mod address_book;
 pub mod bootstrap;
 pub mod compiler;
 pub mod model;
 pub mod shared;
 pub mod store;
 
+pub use address_book::{AddressBookDocument, AddressBookPage, AddressBookScope, ContactRecord};
 pub use compiler::{
     CompiledStation, EffectiveStation, ImportResult, LegacyExport, NetworkDuplex, PortableImportResult, TargetProfile, compile,
-    export_legacy, host_device_toml, import_legacy, materialize_engine, materialize_with_intent, migrate_codeplug_v1, migrate_document_v1,
-    resolve_startup,
+    export_legacy, host_device_toml, import_codeplug, import_document, import_legacy, materialize_engine, materialize_with_intent,
+    migrate_codeplug_v1, migrate_document_v1, resolve_startup,
 };
 pub use model::StationDocument;
 pub use store::{Heads, RevisionToken, Store, StoreBinding};

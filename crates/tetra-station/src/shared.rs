@@ -227,6 +227,7 @@ pub enum Entity {
     Call,
     Operator,
     Gap,
+    Contact,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1040,7 +1041,13 @@ impl Store {
     }
 
     pub fn update_operator(&mut self, expected: u64, state: &OperatorState, document: &StationDocument) -> Result<OperatorRecord> {
-        validate_operator(state, document)?;
+        self.validate_operator_state(state, document)?;
+        let current = self.operator_state()?;
+        if state.selected_contact != current.state.selected_contact
+            && let Some(id) = &state.selected_contact
+        {
+            crate::address_book::validate_contact(&self.contact(id)?.contact, document)?;
+        }
         let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = operator_state(&tx)?;
         if current.version != expected {
@@ -1173,15 +1180,14 @@ pub fn validate_operator(state: &OperatorState, document: &StationDocument) -> R
             .as_ref()
             .is_some_and(|id| !cp.talkgroups.iter().any(|g| &g.id == id))
         || state
-            .selected_contact
-            .as_ref()
-            .is_some_and(|id| !cp.contacts.iter().any(|c| &c.id == id))
-        || state
             .selected_folder
             .as_ref()
             .is_some_and(|id| !cp.folders.iter().any(|f| &f.id == id))
     {
         return Err(invalid("operator selection contains conflicting or deleted stable IDs"));
+    }
+    if let Some(id) = &state.selected_contact {
+        crate::store::check_key(id)?;
     }
     let mut groups = std::collections::BTreeSet::new();
     groups.extend(&cp.startup.raw_attach_groups);
@@ -1316,6 +1322,7 @@ impl Store {
                         "call" => Entity::Call,
                         "operator" => Entity::Operator,
                         "gap" => Entity::Gap,
+                        "contact" => Entity::Contact,
                         _ => return Err(invalid("invalid stored journal entity")),
                     },
                     id,

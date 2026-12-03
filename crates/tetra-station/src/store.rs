@@ -166,6 +166,9 @@ fn verify(connection: &Connection, binding: &StoreBinding) -> Result<()> {
             "legacy hardware archive/operator resume flag requires explicit offline migration",
         ));
     }
+    if !table_exists(connection, "address_book")? || embedded_contacts(connection)? {
+        return Err(invalid("contacts need explicit offline migration into the shared address book"));
+    }
     Ok(())
 }
 
@@ -181,6 +184,14 @@ fn table_exists(c: &Connection, name: &str) -> Result<bool> {
     Ok(c.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)",
         [name],
+        |r| r.get(0),
+    )?)
+}
+
+fn embedded_contacts(c: &Connection) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM revisions WHERE json_type(document,'$.codeplug.contacts') IS NOT NULL)",
+        [],
         |r| r.get(0),
     )?)
 }
@@ -242,7 +253,9 @@ impl Store {
         let snapshot = snapshot_schema(&c)?;
         let legacy_resume = legacy_resume_flag(&c)?;
         let archive = table_exists(&c, "legacy_host_devices")?;
-        if snapshot && !archive && legacy_resume.is_none() {
+        let address_book = table_exists(&c, "address_book")?;
+        let old_contacts = snapshot && embedded_contacts(&c)?;
+        if snapshot && !archive && legacy_resume.is_none() && address_book && !old_contacts {
             return Err(invalid("store already uses current document snapshots"));
         }
         configure(&c)?;
@@ -259,7 +272,8 @@ impl Store {
         drop(destination);
         OpenOptions::new().read(true).write(true).open(&backup)?.sync_all()?;
         sync_parent(&backup)?;
-        let ids = if snapshot {
+        let saved_id: String = c.query_row("SELECT saved FROM station_head WHERE singleton=1", [], |row| row.get(0))?;
+        let ids = if snapshot && !old_contacts {
             Vec::new()
         } else {
             c.prepare("SELECT id FROM revisions ORDER BY ordinal")?
@@ -268,14 +282,26 @@ impl Store {
         };
         let mut snapshots = Vec::new();
         let mut legacy_devices = Vec::new();
+        let mut saved_contacts = Vec::new();
+        let mut saved_document = None;
         for id in ids {
-            let mut document = read_legacy_revision(&c, &id)?;
+            let (mut document, contacts, revision_target) = if snapshot {
+                let (text, metadata): (String, String) = c.query_row("SELECT document,target FROM revisions WHERE id=?", [&id], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?;
+                let mut value: serde_json::Value = serde_json::from_str(&text)?;
+                let contacts =
+                    crate::compiler::extract_contacts(value.get_mut("codeplug").ok_or_else(|| invalid("stored codeplug missing"))?)?;
+                (serde_json::from_value(value)?, contacts, parse::<TargetProfile>(metadata)?)
+            } else {
+                (read_legacy_revision(&c, &id)?, read_legacy_contacts(&c, &id)?, target.clone())
+            };
             if version == 1 && legacy_resume == Some(true) {
                 document.codeplug.startup.choice = StartupChoice::LastValid {
                     fallback: HomeSelection::default(),
                 };
             }
-            compile(&document, target)?;
+            compile(&document, &revision_target)?;
             if version == 1 {
                 let (backend, programming): (String, Option<String>) =
                     c.query_row("SELECT backend,programming FROM device WHERE revision_id=?", [&id], |r| {
@@ -299,7 +325,11 @@ impl Store {
                     device,
                 });
             }
-            snapshots.push((id, document));
+            if id == saved_id {
+                saved_document = Some(document.clone());
+                saved_contacts = contacts;
+            }
+            snapshots.push((id, document, revision_target));
         }
         if archive {
             legacy_devices = c
@@ -324,10 +354,10 @@ impl Store {
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if !snapshot {
             tx.execute_batch(include_str!("migration_v2.sql"))?;
-            for (id, document) in snapshots {
+            for (id, document, revision_target) in &snapshots {
                 tx.execute(
                     "INSERT INTO revision_snapshots SELECT id,ordinal,parent,2,?,? FROM revisions WHERE id=?",
-                    params![json(&document)?, json(target)?, id],
+                    params![json(document)?, json(revision_target)?, id],
                 )?;
             }
             for table in [
@@ -354,6 +384,10 @@ impl Store {
                 tx.execute_batch(&format!("DROP TABLE IF EXISTS {table};"))?;
             }
             tx.execute_batch("DROP TABLE revisions; ALTER TABLE revision_snapshots RENAME TO revisions; PRAGMA user_version=2;")?;
+        } else {
+            for (id, document, _) in &snapshots {
+                tx.execute("UPDATE revisions SET document=? WHERE id=?", params![json(document)?, id])?;
+            }
         }
         tx.execute_batch("DROP TABLE IF EXISTS legacy_host_devices;")?;
         if legacy_resume.is_some() {
@@ -362,6 +396,19 @@ impl Store {
                 [],
             )?;
         }
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS address_book (
+            id TEXT PRIMARY KEY, version INTEGER NOT NULL CHECK(version>0),
+            body TEXT CHECK(body IS NULL OR json_valid(body)),
+            deleted INTEGER NOT NULL DEFAULT 0 CHECK(deleted IN (0,1)),
+            CHECK((deleted=0 AND body IS NOT NULL) OR (deleted=1 AND body IS NULL))
+        ) STRICT;",
+        )?;
+        let saved_document = match saved_document {
+            Some(document) => document,
+            None => read_document(&tx, &saved_id)?,
+        };
+        let seeded = crate::address_book::seed_contacts(&tx, &saved_contacts, &saved_document)?;
         let violations: i64 = tx.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0))?;
         if violations != 0 {
             return Err(invalid("v2 migration foreign-key validation failed"));
@@ -376,6 +423,9 @@ impl Store {
         let mut warnings = vec![
             "legacy programming replaced by validated document snapshots; revision identities, heads and shared data preserved".into(),
             "legacy hardware retained only in protected backup and migration receipt; explicitly configure host TOML".into(),
+            format!(
+                "moved {seeded} contacts from the saved revision into the shared address book; older contact versions remain only in the backup"
+            ),
         ];
         if let Some(resume) = legacy_resume {
             warnings.push(format!(
@@ -1056,22 +1106,6 @@ fn read_legacy_revision(c: &Connection, id: &str) -> Result<StationDocument> {
             ))
         },
     )?;
-    let contacts = rows(
-        c,
-        "SELECT id,name,position,callsign,issi,gateway_id,number FROM contacts WHERE revision_id=? ORDER BY position,id",
-        id,
-        |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, u32>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, Option<u32>>(4)?,
-                r.get::<_, Option<String>>(5)?,
-                r.get::<_, Option<String>>(6)?,
-            ))
-        },
-    )?;
     Ok(StationDocument {
         schema_version: DOCUMENT_VERSION,
         subscriber: Subscriber {
@@ -1162,22 +1196,6 @@ fn read_legacy_revision(c: &Connection, id: &str) -> Result<StationDocument> {
                     })
                 },
             )?,
-            contacts: contacts
-                .into_iter()
-                .map(|(id, name, order, callsign, issi, gateway, number)| {
-                    Ok(Contact {
-                        id,
-                        name,
-                        order,
-                        callsign,
-                        target: match (issi, gateway, number) {
-                            (Some(issi), None, None) => ContactTarget::Issi { issi },
-                            (None, Some(gateway), Some(number)) => ContactTarget::External { gateway, number },
-                            _ => return Err(invalid("invalid stored contact target")),
-                        },
-                    })
-                })
-                .collect::<Result<_>>()?,
             features: parse(features)?,
             legacy: LegacyHints {
                 carrier_hints: rows(
@@ -1192,4 +1210,37 @@ fn read_legacy_revision(c: &Connection, id: &str) -> Result<StationDocument> {
             },
         },
     })
+}
+
+fn read_legacy_contacts(c: &Connection, id: &str) -> Result<Vec<Contact>> {
+    let contacts = rows(
+        c,
+        "SELECT id,name,callsign,issi,gateway_id,number FROM contacts WHERE revision_id=? ORDER BY id",
+        id,
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<u32>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+            ))
+        },
+    )?;
+    contacts
+        .into_iter()
+        .map(|(id, name, callsign, issi, gateway, number)| {
+            Ok(Contact {
+                id,
+                name,
+                callsign,
+                target: match (issi, gateway, number) {
+                    (Some(issi), None, None) => ContactTarget::Issi { issi },
+                    (None, Some(gateway), Some(number)) => ContactTarget::External { gateway, number },
+                    _ => return Err(invalid("invalid saved legacy contact target")),
+                },
+            })
+        })
+        .collect()
 }

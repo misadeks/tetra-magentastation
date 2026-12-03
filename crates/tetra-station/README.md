@@ -1,6 +1,6 @@
 # Station programming and shared data
 
-`tetra-station` saves radio programming, messages, call history and operator
+`tetra-station` saves radio programming, contacts, messages, call history and operator
 choices. The host application uses this library; radio-processing code must not
 call SQLite or wait for file access.
 
@@ -13,11 +13,11 @@ change the portable radio components or C ABI.
 | --- | --- |
 | Host TOML | Hardware settings, database location, management access, logging and restart settings |
 | SQLite revisions | Subscriber identity, codeplug programming and old radio startup values kept during import |
-| SQLite shared data | Messages, send attempts, call history, read/delete state and saved operator choices |
+| SQLite shared data | The address book, messages, send attempts, call history, read/delete state and saved operator choices |
 | Host memory | The running radio's state, calls, PTT and current status |
 
 `StationDocument` version 2 is the complete programming document. Networks,
-folders, talkgroups, frequency lists, scanlists, gateways and contacts have IDs
+folders, talkgroups, frequency lists, scanlists and gateways have IDs
 that stay the same when their names change. Lists have an explicit order.
 
 Each revision stores one checked JSON document and its target limits. There are
@@ -99,11 +99,12 @@ and support browser trust. File references alone do not provide that protection.
 
 | API | Purpose |
 | --- | --- |
-| `import_legacy` | Read checked 0.6/0.7 TOML and return programming plus separate `ImportResult.host_device` settings |
+| `import_legacy` | Read checked 0.6/0.7 TOML and return programming, separate contacts and `ImportResult.host_device` settings |
 | `host_device_toml` | Write those hardware settings as a separate host-file section during offline conversion |
 | `migrate_document_v1` | Convert an old full JSON document without mixing its hardware into the new programming |
 | `migrate_codeplug_v1` | Convert only a codeplug; the host then checks it with the station's real subscriber and target |
-| `portable_codeplug()` | Export codeplug programming without subscriber identity, hardware, host settings or history |
+| `import_document` / `import_codeplug` | Read old or current JSON and return any embedded contacts separately, without saving them |
+| `portable_codeplug()` | Export programming without subscriber identity, hardware, contacts, host settings or history |
 
 Legacy import keeps startup values, registration settings, raw startup groups,
 IDs and ordering. The old `tx_freq` field means downlink; import preserves that
@@ -180,6 +181,49 @@ as a separate recovery copy.
 Protect the database, station-ID file, journals, backups and exports with
 filesystem permissions. SQLite does not encrypt data or control user access.
 Deployment must provide suitable directory permissions for the service.
+
+## Shared address book
+
+Contacts live in one `address_book` table, not in programming revisions. Editing
+a contact needs neither Save/Apply nor a radio restart. Rolling programming back
+does not undo address book changes.
+
+A `Contact` has `id`, `name`, optional `callsign` and a target: an ISSI or an
+external number through a gateway. It has no display-order field.
+
+| Store method | What it does |
+| --- | --- |
+| `contacts_page(scope, after, limit)` | List up to 200 rows in stable-ID order; return the next ID and store scope |
+| `contact(id)` | Read one contact and its row version |
+| `save_contact(scope, expected_version, contact, document)` | Create with version 0 or update the matching row version |
+| `delete_contact(scope, id, expected_version)` | Delete the matching row and return its new version |
+| `export_address_book()` | Return a version-1 `AddressBookDocument` with contacts only |
+
+Clients create stable IDs. A stale row version fails with a conflict. Writes
+also need the current store/recovery scope from `address_book_scope()` or a page.
+After restore, old scopes fail even if their row version happens to match.
+The book allows up to 4,096 rows, including retained deletions.
+
+External contacts refer to a codeplug gateway by ID. Saving or newly selecting
+one checks that route against the host's current programming. Removing a gateway
+can make an existing contact unavailable; it never silently chooses another
+gateway. An unavailable contact route does not prevent radio startup or
+programming rollback.
+
+`validate_operator_state` checks that a selected contact still exists in the
+shared book. The compiler does not query SQLite. Deleting the selected contact
+clears only that choice in the same transaction, leaving groups and scanlists
+alone. After reconnect, the host likewise clears a missing contact choice and
+reports a short warning instead of throwing away otherwise valid choices.
+
+Contact edits and deletions use the existing journal with entity `contact`.
+Imports return `contacts` separately; the host must ask for those row changes
+explicitly. They are never saved as a side effect of importing programming.
+Database migration takes contacts only from the saved revision, keeps their IDs,
+and removes them from every runtime snapshot. It does not merge old revisions
+that might bring deleted contacts back. Conflicting shared IDs stop migration
+without overwriting either side. The protected backup keeps all old versions.
+Full database backup/restore includes the shared book.
 
 ## Messages, calls and operator choices
 
