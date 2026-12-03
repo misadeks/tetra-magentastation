@@ -61,34 +61,33 @@ const number = (path, label, min, max, extra = {}) => ({ path, label, type: "num
 const refs = (path, label, source, extra = {}) => ({ path, label, type: "refs", source, ...extra });
 const ref = (path, label, source, extra = {}) => ({ path, label, type: "ref", source, ...extra });
 const check = (path, label) => ({ path, label, type: "boolean" });
-const nameOrder = [text("name", "Name", { required: true }), number("order", "Display order", 0, 4294967295)];
+const nameFields = [text("name", "Name", { required: true })];
 
 export function recordFields(domain, row) {
   switch (domain) {
     case "networks": return [
       text("name", "Network name", { nullable: true }),
       number("mcc", "MCC", 0, 1023), number("mnc", "MNC", 0, 16383),
-      number("order", "Display order", 0, 4294967295),
       number("priority_hint", "Priority hint", 0, 4294967295, { help: "Stored only; does not rank network selection." }),
     ];
-    case "folders": return nameOrder;
+    case "folders": return nameFields;
     case "talkgroups": return [
-      ...nameOrder, number("gssi", "GSSI", 1, 16777215),
+      ...nameFields, number("gssi", "GSSI", 1, 16777215),
       number("class_of_usage_hint", "Class-of-usage hint", 0, 7, { nullable: true, help: "Stored only; not an enforced startup affiliation class." }),
     ];
-    case "scanlists": return [...nameOrder, refs("talkgroups", "Member talkgroups", "talkgroups")];
+    case "scanlists": return [...nameFields, refs("talkgroups", "Member talkgroups", "talkgroups")];
     case "gateways": return [
-      ...nameOrder, number("gateway_issi", "Gateway ISSI", 1, 16777215),
+      ...nameFields, number("gateway_issi", "Gateway ISSI", 1, 16777215),
       text("prefix", "Dial prefix", { nullable: true, help: "Optional digits prepended to external contact numbers." }),
     ];
     case "contacts": return [
-      ...nameOrder, text("callsign", "Callsign", { nullable: true }),
+      ...nameFields, text("callsign", "Callsign", { nullable: true }),
       ...(row.target.kind === "issi" ? [number("target.issi", "Individual ISSI", 1, 16777215)] : [
         ref("target.gateway", "Gateway", "gateways"), text("target.number", "External number", { required: true }),
       ]),
     ];
     case "frequency_lists": return [
-      ...nameOrder,
+      ...nameFields,
       ...(row.source.kind === "list" ? [
         { path: "source.frequencies_hz", label: "Downlink frequencies (Hz)", type: "numbers", min: 1, max: 4294967295, help: "One frequency per line, in acquisition order. No automatic range expansion in the browser." },
       ] : [
