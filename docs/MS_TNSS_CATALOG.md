@@ -1,37 +1,32 @@
 # Supplementary-service application primitive catalog
 
-This is the TNSS companion to the [MS application-SAP inventory](MS_USER_SAP.md).
-It inventories primitive names, kinds and source clauses in the 23 located
-392-12 supplementary-service specifications. **These services are not exposed
-by MagentaStation's current external interface.** Listing a primitive is not an
-implementation, a JSON payload definition or a conformance claim.
+This page lists names and references from 23 supplementary-service standards.
+It accompanies the [MS application-SAP catalogue](MS_USER_SAP.md).
+**These services are not currently exposed by MagentaStation.**
+The list is a reference, not working JSON messages or a certification claim.
 
 Research date: 2026-12-03. Each service below pins its own source edition;
-newer EN editions are not silently substituted into the project's TS 100 392-2
-V3.10.1 implementation baseline.
+use that edition rather than assuming a newer one matches the current
+TS 100 392-2 V3.10.1 implementation.
 
 EN 300 392-9 V1.7.1 clause 5.1 gives the naming convention
 `TNSS-<service>-<primitive> <kind>`. The sections below omit the common prefix:
 for example, CLIR `INVOCATION R` means `TNSS-CLIR-INVOCATION request`.
 **R** = request, **I** = indication, **Rs** = response, **C** = confirm.
-Names retain the source's spaces/hyphens; those are not proposed wire spellings.
-An `ACK` in a primitive's name does not determine its kind.
+Names keep the standard's spaces/hyphens; they are not proposed JSON names.
+An `ACK` in a name does not tell you its message kind.
 
-The inventory was checked against primitive lists and per-primitive clause
-headings in extracted official PDF text. Table references are secondary
-navigation aids, not a reproduction of parameter tables. Where no table is
-listed, **do not infer that the primitive has no parameters**: read the cited
-clause and its references. Editorial inconsistencies are recorded rather than
-resolved by inventing a new primitive. Parameter schemas, conditional fields,
-roles, authorization and actual procedures require the cited source before
-implementing a service.
+Names were checked against the official primitive lists and clause headings.
+Table numbers help find the source; they do not replace its parameter tables.
+**No table number does not mean no parameters.** Read the cited clause before
+implementing a service. Source inconsistencies are noted, not guessed away.
 
 ## Generic notification
 
 [EN 300 392-9 V1.7.1](https://www.etsi.org/deliver/etsi_en/300300_300399/30039209/01.07.01_60/en_30039209v010701p.pdf)
 clause 5.2 defines the generic NOTIFICATION indication, carrying the notification
-indicator. It is not a request/confirm pair and should not be confused with
-TNCC-NOTIFY or an arbitrary application toast.
+indicator. It is an indication, not a request/confirm pair. It is different
+from TNCC-NOTIFY and from a general UI notification.
 
 ## 12-1: Call identification (CLIP, CLIR, COLP, COLR)
 

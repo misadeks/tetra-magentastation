@@ -1,192 +1,180 @@
-# Setting up MagentaStation
+# Getting started
 
-The persistent host owns the browser editor, API, station database, history and
-health. A supervised child owns the radio. Saving or restarting radio
-programming does not terminate the host or require a connected native MMI.
+The MS host serves the editor and API, stores the codeplug and shared data,
+and runs the radio as a child process. The editor stays available when the
+radio stops or restarts.
 
-Host settings live in `config.toml`. Radio programming and shared records live
-in SQLite. The [configuration reference](MS_CONFIG.md) explains the boundary.
-The [host contract](../bins/magentastation/HOST_API.md) is the native-client
-integration specification; native MMI source is maintained separately.
+Host setup belongs in TOML. Codeplug and user data belong in SQLite.
+See [Settings](MS_CONFIG.md) for the split.
 
 ## Build
 
-Install current stable Rust and the SoapySDR development SDK. On Debian/Ubuntu:
+Install the supported Rust toolchain, a C/C++ toolchain, and the matching
+SoapySDR development SDK on the build machine.
 
-```sh
-sudo apt update
-sudo apt install git build-essential pkg-config libsoapysdr-dev soapysdr-tools clang libclang-dev
-git clone https://github.com/misadeks/tetra-magentastation.git
-cd tetra-magentastation
+```text
 cargo build --locked --release -p magentastation
 ```
 
-Windows needs a matching C/C++ toolchain and SoapySDR SDK. Set
-`SOAPY_SDR_ROOT` and include the SDK DLL directory on `PATH`. The executable is
-`target\release\magentastation.exe`; Linux uses `target/release/magentastation`.
-SQLite is bundled during the build. Node.js is needed only for browser
-development tests, not on the device.
+The executable is in `target/release`. Use the correct linker, sysroot and
+SDK when building for another target. SQLite is bundled and compiled as
+part of the build; the running device does not install it.
 
-Offline management still needs the build/runtime SDK, but opens no SDR.
-SoapySDR device modules, vocoder tables and microphone/speaker devices are not
-required to inspect the host or configure an offline station.
+Even offline mode needs the SDK runtime used by the executable. It does
+not open an SDR. Node.js is only for editor development tests.
 
-## Local host and credential
+Commands below assume the executable is on your path. Otherwise, use its
+full path.
 
-The following quick start uses PowerShell. Choose a private station directory
-and restrict its OS permissions to the intended service/operator account.
+## Prepare host setup
 
-```powershell
-Copy-Item example_config\host.toml config.toml
-New-Item -ItemType Directory -Force station-data
-python -c "import os,secrets; f=os.open(r'station-data\management.token',os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600); os.write(f,(secrets.token_urlsafe(32)+'\n').encode()); os.close(f)"
-.\target\release\magentastation.exe config.toml
+Copy [`example_config/host.toml`](../example_config/host.toml) to your own
+`config.toml`. Choose persistent local paths for the database, identity file
+and backups. Create and protect their directories before starting.
+
+Do not assume the system root is writable. Storage placement, mounts and
+directory ownership belong to the deployment setup. The MS does not fall
+back to a temporary directory if storage is missing or read-only.
+
+The sample uses explicit hardware backend `None`. Keep that for offline
+tests. It means no RF and no simulated radio clock.
+
+Provision a random management token in the configured token file. This
+development-machine example creates one without replacing an existing file:
+
+```text
+python -c "import os,secrets; f=os.open('management.token',os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600); os.write(f,(secrets.token_urlsafe(32)+'\n').encode()); os.close(f)"
 ```
 
-The credential generator refuses to replace an existing token. Do not commit
-the token, station database/binding or private exports. On Windows, also
-restrict the directory ACL; POSIX creation modes are not a Windows ACL policy.
+Put it at the path named by `management.token_file`. Protect that file and
+its directory with the host's permissions. Do not commit credentials,
+database files, backups or private exports.
 
-The sample listens on `http://127.0.0.1:9100/`. Enter the provisioned token in
-the browser. It remains in page memory, not URLs or browser storage. A
-missing store is a recovery/uninitialized state, not permission to fabricate
-radio settings. Management stays available; RF remains inhibited.
+Start the host:
 
-This loopback URL is local to the host machine. Access from a phone/another
-computer requires an explicitly configured secured listener or authenticated
-encrypted tunnel. Do not solve reachability by exposing plaintext on a
-wildcard address.
-
-## Import initial programming without opening a radio
-
-Convert the supplied offline example to the typed station document:
-
-```powershell
-.\target\release\magentastation.exe --convert-legacy example_config\config-offline.toml --output station.json
+```text
+magentastation config.toml
 ```
 
-The converter is offline, writes UTF-8, and never opens a database or SDR.
-It refuses to overwrite an existing export. Protect the file: it includes
-subscriber/device programming, not just portable contacts.
+Open the configured address and enter the token. The browser keeps it only
+in page memory. It does not store it in the URL or browser storage.
 
-Use the browser's explicit initialization/recovery controls to initialize a
-new store from this station JSON. Do not initialize a replacement over a
-lost or mismatched store; restore/adopt through the documented recovery
-operation instead. Initialization does not start the engine in that request.
+The sample address is loopback-only. A different device needs a reachable
+secured listener or a separately secured tunnel. Never expose an unprotected
+plaintext listener just to make the address reachable.
 
-The offline document has backend `None`. Starting or applying it creates
-no PHY and no synthetic TDMA clock. Status and configuration work; real
-registration, calls and speech do not progress. Offline management is not a
-radio simulator.
+## Create a new station
 
-For an existing deployment, convert its own 0.6/0.7 radio TOML instead.
-Review import warnings and the [legacy field reference](LEGACY_MS_CONFIG.md),
-including old RX/TX frequency naming. Do not substitute example identity,
-gains or frequencies for the deployed configuration.
+A missing database is not proof of first installation. It might be lost
+data. The radio stays off until an authorized user explicitly initializes
+or recovers the store.
 
-## Inspect the interface
+For a genuinely new store, open **Maintenance / Database recovery / New
+station setup**, choose the full station JSON file, and select **Create new
+station store**. Confirm that this is a new store, not recovery of lost data.
+This calls `store.initialize` and refuses to overwrite an existing store.
+[`example_config/codeplug.json`](../example_config/codeplug.json) is a
+validated offline example. Its identity and frequency are examples, not
+values to deploy unchanged.
 
-After initialization:
+Initialization does not automatically start the radio. Contacts have their
+own shared address book; they are not saved inside codeplug versions.
 
-```powershell
-python -m pip install "websockets>=15"
-$env:MS_INTERFACE_TOKEN = (Get-Content -Raw station-data\management.token).Trim()
-python examples\ms-interface\reference-client.py --once
+If data is missing from an existing station, use backup/restore or the
+documented recovery operation. Do not create a replacement to hide the fault.
+
+## Import older programming
+
+The offline converter separates codeplug, hardware and contacts:
+
+```text
+magentastation --convert-legacy old-radio.toml --output codeplug.json --hardware-output device.toml --contacts-output contacts.json
 ```
 
-Use `--status-only` to inspect an unavailable/uninitialized store.
-The reference client is read-only and requests no RF lease. The
-[interface guide](../examples/ms-interface/README.md) documents TLS and watch
-mode. Do not post its programming/history output publicly.
+It opens no database or radio and never overwrites an existing export.
+The original file remains unchanged. If a later export fails, an earlier
+completed export may remain; the error says so.
 
-## Editing and activation
+Review the hardware fragment before adding it to host TOML. It is not
+installed automatically. Import the codeplug into the draft and the contacts
+through the address-book operation. Neither import silently starts RF.
 
-Clients read saved programming and edit a local draft while the engine runs.
-Validation and durable compare-and-swap Save do not alter boot-selected or
-active radio programming. Explicit Apply selects the exact revision.
-The UI may combine these steps behind one write action, but must show their
-real outcomes and never silently overwrite another editor's changes.
+Keep all exports private. See the [old field reference](LEGACY_MS_CONFIG.md)
+for the older frequency-direction names and compatibility values.
 
-A metadata-only Apply can publish the host projection without restarting a
-live matching engine. An effective radio change uses an owner-thread safety
-check and controlled child restart. The default does not interrupt an active
-or pending call; explicit disruption is a separate authorized operation.
-The host/editor remains online even if the child cannot initialize.
+## Write and run
 
-The station owns messages, call history and portable operator choices.
-Frontend caches are disposable. Programmed startup groups, current desired
-lists, confirmed network affiliation and preferred TX destination are not
-synonyms. Empty boot defaults do not mean receive-only, and remembered PTT or
-unfinished calls are never restored.
+The editor opens the saved codeplug. Edits remain local until Write.
+The MS checks them, saves them in a transaction, then applies that exact
+saved version.
 
-## RF and voice
+Another frontend's newer save causes a conflict. Keep the draft and reconcile
+it; do not silently overwrite the other edit. If Save succeeds but Apply
+fails, the UI says **saved, not active**.
 
-Install and qualify the SoapySDR module for the intended SDR. Program the
-actual subscriber identity, home/allowed networks, downlink acquisition,
-device selector/rate/antenna/gains and duplex policy. RF operation requires
-authorization for the network and spectrum.
+Names and contacts do not restart the radio. A required radio restart keeps
+the host/editor running and refuses to interrupt a call by default.
+Accepted current group/list choices survive an engine-only restart.
+HOME/LAST settings control a new host start. Calls and PTT never resume.
 
-The [RF legacy example](../example_config/config-ms.toml) is an import
-reference, not a universal device profile. Registration itself may transmit.
-Legacy `rx_only` carrier hints are not a general enforced TX inhibit.
-Driver timing, RF interoperability, memory margins and storage power-loss
-behavior require separate target qualification.
+For real RF, configure the actual SDR and trusted radio limits in host TOML.
+Use the correct subscriber identity, allowed networks and acquisition data.
+Registration itself may transmit. An imported `rx_only` hint is not a TX lock.
+Radio operation needs authorization for the network and spectrum.
 
-Vocoding and audio-device selection belong to the native client. Implement
-the [current contract](../bins/magentastation/HOST_API.md), including fresh
-engine/lease identities and actual floor grants. Old MMI builds do not gain
-support for it by changing the port. No native MMI code is changed here.
-Its build/codec/audio instructions remain in its own repository.
+## Native MMI
 
-## Backups and recovery
+Native clients use the same [host API](../bins/magentastation/HOST_API.md).
+They request the roles they need, use the saved version when editing, and
+hold a current controller lease before sending radio commands or speech.
+Audio devices and ACELP coding stay in the client.
 
-Create on-device backups through the management operation. Copy only a
-completed backup over a protected administrator channel, not the live
-database while it is being written. Protect the host TOML and secret material
-separately. A portable codeplug export intentionally excludes station
-identity/device settings and message/call records.
+Old MMI builds do not gain this protocol by changing their port. This
+repository supplies the contract and reference tools; it does not change
+the native app.
 
-Configuration rollback preserves shared records. Full DB restore rolls data
-back to the backup point, creates a new recovery epoch and quarantines
-pending sends that might already have been transmitted after the backup.
-It requires explicit engine start afterward. A response timeout is not
-evidence that a write did not happen; query the authoritative revision or
-submission record before retrying.
+The [read-only reference client](../examples/ms-interface/README.md) runs on
+a development machine. It can inspect status even before the store is ready.
 
-## Run as a service
+## Backups, upgrades and recovery
 
-The [systemd example](../example_config/magentastation.service) supervises the
-host. The host supervises the radio child; normal radio Apply is not an
-exit-75 whole-service restart.
+Use the management backup operation for a consistent SQLite copy.
+Do not copy the live database as though it were a plain file. Back up
+host TOML and secret files separately.
 
-Create a dedicated `magentastation` user/group, install the binary, and give
-that account its protected configuration/credential files and state directory.
-Use absolute state paths such as `/var/lib/magentastation/station.sqlite` and
-`/var/lib/magentastation/station.binding.json` in the deployed host TOML;
-do not expect a service account to write underneath `/etc`.
+Stop the host before an explicit older-store migration:
 
-Adjust SDR access through the deployment's driver/udev/group policy. The
-example intentionally does not impose FIFO priority or CPU affinity on all
-HTTP/SQLite/helper threads. Measure the target before adding scheduling policy.
+```text
+magentastation --migrate-store config.toml
+```
 
-The old [shell supervisor](../example_config/magentastation-supervisor.sh)
-is for the explicit radio-TOML compatibility runtime, not the persistent
-product host.
+Migration makes a protected backup and keeps a receipt. It does not choose
+hardware from old database values. Failed migration keeps recoverable data
+and reports the error.
 
-## Troubleshooting
+Software rollback must use a supported database format. Do not pair an old
+reader with a newer database. Restoring an older backup can lose later
+messages, so it must be deliberate. Unknown outgoing sends are not blindly
+replayed after restore.
 
-| Symptom | Check |
+Factory recovery is an explicit administrator action, not normal startup.
+Never delete a broken store or replace an identity just to make the radio run.
+
+## When something fails
+
+| Problem | Check |
 | --- | --- |
-| SDK/linker/DLL failure | Matching SoapySDR SDK, toolchain, architecture, `SOAPY_SDR_ROOT` and DLL path |
-| Browser cannot connect | Host address/port, TLS trust, exact authority/origin settings and whether loopback is reachable from that client |
-| Authentication rejected | Provisioned token, granted management/controller roles; never put credentials in the URL |
-| Store unavailable | Expected binding, path/permissions, free space, schema and explicit interrupted-init/restore recovery |
-| Save conflict | Preserve the draft, reload the latest saved revision, and reapply changes deliberately |
-| Saved but not active | Inspect boot-selected/applying/active state; Save is not Apply |
-| Apply refused | Actual active/pending call or another lifecycle operation; do not force disruption implicitly |
-| Engine failed, editor works | Inspect device/configuration/startup error; correct/restore programming without replacing the store |
-| No coverage | A healthy engine can be out of coverage; inspect RX/registration observations separately from host health |
-| Message outcome unknown | Admission is not transmission; inspect attempts/capabilities and do not blindly retry |
-| History gap | Storage/queue pressure or uncertain crash tail; later state cannot reconstruct an unrecorded RF event |
+| Build/link/load error | Toolchain, target SDK and runtime libraries |
+| Cannot connect | Address, port, authority/origin rules and TLS trust |
+| Login rejected | Provisioned credential and granted roles |
+| Store unavailable | Expected files, permissions, free space, schema and recovery status |
+| Write conflict | Keep the draft, load the latest save and reconcile |
+| Saved but not active | Apply result and radio startup error |
+| Apply refused | Active/pending call or another operation |
+| No coverage | RX and registration state; a healthy engine can be out of coverage |
+| Unknown message result | Check the attempt; acceptance is not transmission |
+| History gap | Some observations were lost or may be missing; it is not an audio recording |
 
-See [architecture and limits](MS_MODE.md) for radio features not implemented.
+Use the [architecture and limits](MS_MODE.md) page for unsupported radio
+features. Software tests do not qualify RF timing, storage media or physical
+power-loss behavior.

@@ -1,22 +1,43 @@
 # MS application primitives and protocol boundaries
 
-The MS application is the user of the radio's call, mobility and short-data
-services. In this project that application may be the MMI, a headless client or a
-diagnostic tool. An application-facing service access point (SAP) is an abstract
-service contract: it is not, by itself, a standardized socket, JSON schema or
-graphical MMI.
+An MMI or other client uses the radio's call, mobility and short-data services.
+ETSI calls the boundary for each service a service access point (SAP).
+A SAP defines requests and events. It does not define a WebSocket, JSON format
+or graphical interface.
 
 The [external interface specification](../examples/ms-interface/README.md)
-defines MagentaStation's actual network contract. The ETSI primitive names below
-identify the services modeled by that contract, not a claim that the entire ETSI
-service or every parameter is implemented.
+defines the actual connection and JSON contract. The standard names below
+explain the services behind it. They do not mean every service or parameter
+is implemented.
+
+## Using this from an MMI
+
+The tables later in this document cover the shared radio adapters and legacy
+interface too. A declared payload type is not permission to send it through
+every host operation.
+
+| Need | Current host-v1 operation |
+| --- | --- |
+| Calls, floor control and DTMF | Supported TNCC payloads in `radio.command` |
+| Registration/deregistration | Supported TNMM payloads in `radio.command`; identity checks still apply |
+| Current receive groups, scanlists and selection mode | `operator.update`, not raw legacy write wrappers |
+| Saved codeplug editing | `config.read/stage/commit/apply` |
+| Contacts | Shared address-book API, not codeplug writes |
+| Outgoing messages | `messages.submit/cancel/attempts/retry`, not raw transient TNSDS send wrappers |
+| Speech | Separate host speech frame; see the exact bit layout in the host API |
+
+The host rejects old configuration writes, placeholder commands and raw SDS
+send wrappers. Durable outgoing support is currently SDS-TL; raw Type-1/2/3
+and status library support does not make them available through that API.
+See [`HOST_API.md`](../bins/magentastation/HOST_API.md) for the exact operations,
+permissions and arguments.
 
 ## Standards and edition boundaries
 
 This inventory was researched on 2026-12-03. The application message baseline is
 **ETSI TS 100 392-2 V3.10.1 (2023-03)**. Security, supplementary services, PEI and
-DMO have their own editions; a reference to one of them does not silently amend
-the implemented baseline.
+DMO have their own editions. Use the cited edition for each service rather
+than assuming all newer definitions are part of the current stack.
 
 | Source | Relevant boundary |
 | --- | --- |
@@ -27,23 +48,22 @@ the implemented baseline.
 | [EN 300 392-5 V2.7.1 (2020-04)](https://www.etsi.org/deliver/etsi_en/300300_300399/30039205/02.07.01_60/en_30039205v020701p.pdf) | Standardized PEI: AT commands and TNP1 application/SAP mapping |
 | [EN 300 396-3 V1.4.1 (2011-12)](https://www.etsi.org/deliver/etsi_en/300300_300399/30039603/01.04.01_60/en_30039603v010401p.pdf) | Separate DMO DMCC and DMTL-SDS application boundaries |
 
-These are source references, not an ETSI/TCCA conformance declaration. The
-WebSocket interface is neither TNP1 nor the AT-command PEI. ETSI's
-"user application" must not be confused with a particular GUI implementation.
-Internal MLE/MM/CMCE/MAC SAPs are also not interchangeable with application SAPs.
+These references are not an ETSI/TCCA certification claim. The WebSocket
+interface is neither TNP1 nor the AT-command PEI. Here, "user application"
+can mean any client, not one particular GUI. Internal radio-layer SAPs are
+different from the application SAPs listed here.
 
 ## Standardized application primitive inventory
 
 In the following tables **R** = request, **I** = indication, **C** = confirm and
-**Rs** = response. These are standardized kinds, not a list of supported network
-messages. The repository coverage section below is authoritative about what the
-MS currently exposes.
+**Rs** = response. These are standard message kinds. The coverage section
+below says what the code actually supports.
 
 ### TNCC: call control
 
 TS 100 392-2 clause 11.3.3, Tables 11.1-11.9, defines the complete following
-family set. Parameters and conditional presence are specified by each table and
-clause 11.3.4; this summary is not a substitute for those conditions.
+families. Read the referenced tables and clause 11.3.4 for parameters and the
+conditions under which they are present.
 
 | Primitive | Kinds | Table / clause |
 | --- | --- | --- |
@@ -80,11 +100,10 @@ such as CLIR and area selection reference their own service definitions.
 | TNMM-GSKO | R, I, C | TS 100 392-7 V4.2.1 4.3.4 |
 
 TNMM-REPORT reports the local outcome of U-ITSI DETACH, not a generic remote
-message acknowledgement. The nine-value enable/disable status in security
-Table 5.5 differs from TNMM-SERVICE's disable-status vocabulary. Security
-Table 6.8 extends registration with encryption/key information; consequently
-the project's non-security registration subset is not the full standardized
-parameter set.
+message acknowledgement. The nine-value enable/disable status in security Table 5.5 is different from
+TNMM-SERVICE's disable-status values. Security Table 6.8 adds encryption/key
+information to registration. This project's registration support does not
+include those security fields.
 
 There is an editorial inconsistency in clause 15.3.2's TNMM-STATUS prose, which
 mentions a response; Table 15.7 and Figure 15.1 specify R/I/C. This inventory
@@ -109,10 +128,10 @@ distinguishes successful transmission, exhausted retries/loss and delayed
 transmission still being attempted. It is not a delivery/read report from the
 peer, and there is no standardized TNSDS-REPORT request.
 
-Remote delivery/consumption reports belong to **TLSDS-REPORT**, with SDS-TL
-message-reference and delivery-status semantics. TLSDS-TNSDS-REPORT carries a
-local lower-layer result for SDS-TL operations. Keep those outcomes separate
-from the custom network admission acknowledgement.
+Remote delivery/read reports belong to **TLSDS-REPORT**. They use the SDS-TL
+message reference and report status. TLSDS-TNSDS-REPORT carries a local
+lower-layer result. Neither is the host's acknowledgement that it accepted
+a request.
 
 TNSDS-UNITDATA covers fixed-length Type-1/2/3 data and Type-4 data. Pre-coded
 status uses TNSDS-STATUS. TNSDS-CANCEL is defined only for cancellation before a
@@ -124,7 +143,7 @@ tracking of an already-sent SDS-TL message is a different operation.
 TS 100 392-2 clause 12.3 delegates individual supplementary-service primitives to
 the 392-9 and 392-12 series. Its generic table has access priority plus
 service-dependent parameters; it does not define a universal complete TNSS JSON
-payload.
+payload for every service.
 
 EN 300 392-9 clause 5 uses the naming form
 `TNSS-<service>-<primitive> <kind>` and defines a generic NOTIFICATION indication.
@@ -136,7 +155,7 @@ The [per-service TNSS catalog](MS_TNSS_CATALOG.md) lists the primitive names,
 kinds and clauses in all 23 located 392-12 source editions, including
 identification, forwarding, dispatcher authorization, group assignment and the
 other supplementary services. Transfer of control (12-15) is explicitly
-unlocated; no message set has been fabricated for it. Source inconsistencies
+unlocated; no message set is guessed for it. Source inconsistencies
 are recorded in that catalog.
 
 ### Packet data and MEX
@@ -220,21 +239,16 @@ path into standardized PEI voice transport.
 
 ## Reading the coverage inventory
 
-- **Implemented subset** means the application adapter has a real procedure for
-  the documented subset. It does not imply support for all addressing, security,
-  supplementary-service or bearer options.
-- **Schema only** means a Rust type exists, but that is not evidence of an
-  executable service or a supported network message.
-- **Rejected** means a request can be represented but the radio explicitly
-  refuses the unavailable procedure.
-- **Not exposed** means no corresponding external command/event exists.
-- **Implementation-defined** means the name, wrapper or behavior is local, even
-  when it transports information derived from a standardized procedure.
+- **Implemented subset:** the listed procedure works, but not every standard option.
+- **Schema only:** a Rust type exists; the procedure is not implemented.
+- **Rejected:** the request has a type, but the radio refuses it.
+- **Not exposed:** there is no matching external command or event.
+- **Implementation-defined:** this project defines the wrapper or behavior.
 
 Requests and responses travel application-to-service; indications and confirms
 travel service-to-application. A response is not a synonym for a confirm.
-Likewise, a local `TnccAck`, `TnmmAck` or `TnsdsAck` is an admission response, not a
-standardized SAP confirm or proof of successful transmission.
+Likewise, `TnccAck`, `TnmmAck` and `TnsdsAck` only say whether the local request
+was accepted. They do not prove successful transmission.
 
 ## Repository coverage
 
@@ -290,6 +304,9 @@ available.
 
 ### Short data and SDS transport-layer helpers
 
+This table describes the library/legacy adapter. The persistent host uses
+the durable message operations listed near the top of this page instead.
+
 Payload definitions are in
 [`tetra-saps::tnsds`](../crates/tetra-saps/src/tnsds/mod.rs); execution is in
 [`SdsMsSubentity`](../crates/tetra-entities/src/cmce/subentities/sds_ms.rs) and the
@@ -304,12 +321,9 @@ CMCE adapter.
 | SDS-TL delivery/read-report helper | `TnsdsSendReport` | `TnsdsReportIndication` | Legacy `Tnsds` spelling; corresponds to a subset of TLSDS-REPORT R/I |
 | Outstanding-message cancellation | `TnsdsCancel` | Admission response | Local removal of SDS-TL tracking, not an on-air recall |
 
-The helpers are not separate standardized SAP primitives merely because their
-Rust names start with `Tnsds`. Distinguish acceptance into the local procedure,
-local transmission outcome, remote receipt and remote consumption. A delivery or
-read report is not evidence that the earlier request was synchronously executed.
-The legacy cancellation helper does not implement standardized TNSDS-CANCEL's
-before-first-transmission contract.
+The `Tnsds` prefix does not make a helper a new standard primitive. Keep
+request acceptance, transmission and remote delivery/read results separate.
+The old cancellation helper forgets tracking; it does not cancel transmission.
 
 The implemented addressing subset uses SSI individual/group destinations.
 Unimplemented extended, short-number, external-subscriber and other addressing

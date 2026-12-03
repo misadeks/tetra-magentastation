@@ -359,4 +359,4 @@ requirement and late-entry support. `MsScanComplete {found, scanned}` terminates
 a survey. Radio access and decoded measurements require an actual PHY.
 
 Legacy external enum slots remain codec-compatible even where the MS does not
-implement their old use. See [capabilities and limits](../../docs/MS_MODE.md#capabilities-and-limits).
+implement their old use. See [capabilities and limits](../../docs/MS_MODE.md#what-is-supported).

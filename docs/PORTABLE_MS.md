@@ -757,4 +757,4 @@ such as `x86_64-pc-windows-msvc`, need their Rust target and linker installed.
 Firmware must supply HAL/sample transport, scheduling, audio and panic policy.
 The portable components consume logical-channel data; building/linking them
 does not establish RF interoperability or target stack margins. See
-[capabilities and limits](MS_MODE.md#capabilities-and-limits).
+[capabilities and limits](MS_MODE.md#what-is-supported).

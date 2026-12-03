@@ -1,17 +1,18 @@
 # MagentaStation host interface
 
-The persistent host serves the browser editor and native-client API on one
+The MS host serves the browser editor and native-client API on one
 configured listener. The WebSocket endpoint is `/ms`, with subprotocol
 **`magentastation-host-v1`** and JSON text frames.
 
-The complete operation, role, lifecycle, speech and history contract is
+The operation, role, restart, speech and history contract is
 [`HOST_API.md`](../../bins/magentastation/HOST_API.md). The radio programming
 document is
 [`tetra_station::model::StationDocument`](../../crates/tetra-station/src/model.rs).
-Both are versioned independently of the ETSI primitive catalog.
+Their format versions are separate from the ETSI primitive catalogue.
 
 ## Read-only reference client
 
+Run this tool on a development machine, not as a device runtime dependency.
 Start a host using the [setup guide](../../docs/MS_GETTING_STARTED.md), then:
 
 ```powershell
@@ -42,11 +43,10 @@ granted in `welcome`. Management readers/editors can coexist with the single
 RF controller. Opening or closing a browser editor does not take or release
 that controller's lease.
 
-Programming clients edit the **saved** revision, not an old active document.
-Validation/staging and compare-and-swap Save precede explicit activation of an
-exact revision. A different engine fingerprint restarts only the radio child;
-the host, editor, history and health stay available. A metadata-only Apply
-requires live matching engine evidence and does not detach the radio.
+Editors read the **saved** version, keep a local draft, then save against that
+version. An outdated base causes a conflict. Apply uses the exact saved
+version, not a later edit. The host compares actual radio settings to decide
+whether a restart is needed. A name-only change leaves the radio running.
 
 Reconnection restores state, not permission to replay PTT or uncertain writes.
 Controller commands and speech carry fresh engine/lease identities. A native
@@ -55,22 +55,22 @@ intent and an actual floor grant.
 
 ## History and SDS
 
-The station owns messages, call history, shared read/delete state and portable
-operator preferences. Clients are views/caches, not independent authorities.
-History uses store/recovery identity and a durable cursor; the WebSocket event
-counter is not that cursor. Expired/restored cursors require resynchronization.
+The station owns contacts, messages, call history, read/delete state and
+operator choices. Clients keep views or caches, not separate authoritative
+copies. Contact edits use their own API; they do not save or apply a codeplug.
+History's cursor is separate from the WebSocket event counter. After restore
+or cursor expiry, reload the data.
 
-Durable submission acceptance, stack admission, local transfer evidence and
-remote delivery/read reports are different facts. This backend does not expose
-a handle-correlated local TNSDS-REPORT or safe cross-epoch remote-report match.
-It does not turn an acknowledgement into a "sent" or "delivered" claim.
-Unknown outcomes and restored pending submissions are never blindly retried.
+A saved outgoing job is not proof of transmission. This backend cannot match
+every local or remote report to a send, especially across restarts. It does
+not turn acceptance into "sent" or "delivered." Unknown results and restored
+pending sends are never blindly retried.
 
 The [SAP inventory](../../docs/MS_USER_SAP.md) and
 [supplementary-service catalog](../../docs/MS_TNSS_CATALOG.md) distinguish
-standardized primitives, implemented subsets, legacy aliases and custom
-application messages. Management, storage, health, sessions and speech
-framing are implementation-defined, not standardized TETRA PEI.
+standard names, implemented procedures, old aliases and custom messages.
+Management, storage, health, sessions and speech framing are MagentaStation
+features, not standardized TETRA PEI.
 
 ## Native MMI integration
 

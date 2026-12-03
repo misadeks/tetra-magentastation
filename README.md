@@ -6,11 +6,11 @@
 
 MagentaStation is a TETRA mobile-station (MS) stack. It uses an SDR to receive a
 cell's downlink, register, attach to talkgroups, and handle calls and short data
-messages. The separate [Slint MMI](https://github.com/misadeks/tetra-bluestation-mmi)
-provides the operator interface and microphone/speaker audio, using
+messages. The browser editor and native clients use the MS API.
+Native clients handle microphone/speaker audio, using a codec such as
 [libtetra-acelp](https://github.com/misadeks/libtetra-acelp), a Rust implementation
 of the ETSI TETRA full-rate speech codec (EN 300 395-2). The radio transports
-speech bits; vocoding runs in the MMI.
+speech bits; it does not run the audio codec.
 
 MagentaStation is derived from
 [BlueStation](https://github.com/MidnightBlueLabs/tetra-bluestation), the
@@ -19,41 +19,40 @@ Blue and contributors.
 
 ## Build and run
 
-Use current stable Rust and the SoapySDR development libraries. On Debian/Ubuntu:
+Use current stable Rust, a C/C++ toolchain and the matching SoapySDR SDK.
+SQLite is bundled with the build. A running device does not install packages.
 
-```sh
-sudo apt update
-sudo apt install git build-essential pkg-config libsoapysdr-dev soapysdr-tools clang libclang-dev
+```text
 git clone https://github.com/misadeks/tetra-magentastation.git
 cd tetra-magentastation
 cargo build --locked --release -p magentastation
 ```
 
-For the persistent host and browser editor, provision a private credential and
-host TOML using the [setup guide](docs/MS_GETTING_STARTED.md). Start from
+Set up the credential, private storage and host TOML using the
+[setup guide](docs/MS_GETTING_STARTED.md). Start from
 [`host.toml`](example_config/host.toml):
 
 ```sh
 ./target/release/magentastation config.toml
 ```
 
-The same listener serves the browser and the versioned **`magentastation-host-v1`**
-WebSocket at `/ms`. The host remains available while its radio child restarts.
-Host listener/security/database settings live in TOML; typed codeplug/radio
-revisions, messages, call history and portable operator state live in SQLite.
-Management editors do not seize the single RF controller lease.
+The same listener serves the browser and **`magentastation-host-v1`**
+WebSocket at `/ms`. The host stays available when its radio child restarts.
+Host/device setup lives in TOML. Codeplug versions, shared contacts, messages,
+call history and operator choices live in SQLite. An editor does not take
+control away from the native radio client.
 
-An explicit offline converter migrates existing radio TOML without opening a
-radio or store:
+The offline converter separates old radio TOML into codeplug, hardware and
+address-book files. It opens no radio or database:
 
-```sh
-./target/release/magentastation --convert-legacy example_config/config-offline.toml --output station.json
+```text
+magentastation --convert-legacy old-radio.toml --output codeplug.json --hardware-output device.toml --contacts-output contacts.json
 ```
 
-Initialize the store explicitly from validated programming. The offline backend
-uses no SDR or simulated TDMA clock. For RF, install the matching driver and
-program the actual identity, acquisition and device settings; do not substitute
-example values for a deployed radio. RF operation requires authorization.
+New stores need explicit setup with valid programming. Backend `None` uses
+no SDR and does not simulate radio time. For RF, use the actual identity,
+acquisition data, device setup and trusted limits. Do not copy example
+identity/frequency values into a real deployment. RF needs authorization.
 
 The native MMI is a separate consumer. This repository provides its
 [integration contract](bins/magentastation/HOST_API.md) and a
@@ -74,23 +73,19 @@ supplementary services are not implemented. There is no BS or monitor runtime.
 The offline backend handles management only, not calls or simulated RF.
 See [architecture and limitations](docs/MS_MODE.md) for details.
 
-Configuration Save, boot selection and live activation are distinct. Metadata-only
-Apply avoids unnecessary radio restarts; effective engine changes use a controlled
-restart with actual call-state admission. Shared history uses durable cursors,
-outbox custody and explicit unknown outcomes, not a promise of exactly-once RF
-delivery. The current backend cannot provide correlated lower-layer SDS transfer
-success or safe cross-epoch remote-report matching.
+Save, next-start selection and running settings are separate. A name/contact
+edit does not restart the radio. Other changes use the radio's call check
+before restart. History shows what is known; accepting a message is not
+proof that it was sent or delivered. The current backend cannot reliably
+match all lower-layer or remote reports to a particular send.
 
 ## Libraries and documentation
 
-The radio uses allocator-free `no_std` protocol and type libraries, pure
-channel-coding algorithms, and `std`-based application support and platform
-adapters for SDR, network and filesystem I/O. These also run in headless and
-embedded-Linux applications; they do not require a graphical desktop.
-An optional C ABI exposes seven independently owned protocol components.
+The portable protocol/type libraries can run without `std` or an allocator.
+Host adapters add SDR, network and file I/O. They do not require a graphical
+desktop. An optional C ABI exposes seven separate protocol components.
 [`tetra-station`](crates/tetra-station/README.md) provides the host-only typed
-programming/compiler and SQLite authority; it is not a dependency of the
-portable cores.
+codeplug validation and SQLite storage. Portable cores do not depend on it.
 
 - [Setup: radio, MMI and audio](docs/MS_GETTING_STARTED.md)
 - [Radio configuration reference](docs/MS_CONFIG.md)

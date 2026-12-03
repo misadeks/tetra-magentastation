@@ -1,154 +1,169 @@
-# Station configuration reference
+# Settings
 
-MagentaStation has two authorities:
+MagentaStation keeps host setup separate from the codeplug.
 
-| Authority | Contents |
+| Where | What it holds |
 | --- | --- |
-| Host `config.toml` | Database/binding locations, listener and browser editor, credentials/TLS references, logging, recovery and supervisor policy |
-| SQLite station store | Radio/subscriber programming, codeplug, immutable revisions, messages/outbox, call history and portable operator state |
+| Host `config.toml` | SDR setup and safety limits, file paths, listener, access rules, logging and restart limits |
+| SQLite codeplug | Subscriber settings, networks, duplex tables, acquisition lists, folders, talkgroups, scanlists and startup choices |
+| SQLite shared data | Contacts, messages, call history, read/delete state and the last operator choices |
 
-No setting is independently editable in both stores. Host changes use a
-service-level restart; activating radio programming restarts only the engine
-when its effective settings change. Runtime actions and user-data writes are
-not configuration restarts.
+Each setting has one owner. A codeplug import cannot change the listener,
+credentials or physical device setup. The MMI and browser use the MS API;
+they never open the database file.
 
 ## Host TOML
 
-Start with [`example_config/host.toml`](../example_config/host.toml), copy it to
-your own `config.toml`, and provision its credential file before starting.
-Paths are resolved relative to the TOML file, not the current directory.
-The host parser rejects unknown fields.
+Start with [`example_config/host.toml`](../example_config/host.toml).
+Paths are relative to that file. Unknown settings are rejected.
 
-| Section/key | Meaning |
+| Section/key | Purpose |
 | --- | --- |
-| `schema_version` | Host schema; currently `1` |
-| `storage.database` | Local SQLite file; not a network-shared file |
-| `storage.binding` | Separate expected-store/recovery identity binding |
-| `management.bind`, `port` | Explicit listener IP and nonzero port |
-| `management.editor_enabled` | Serve embedded editor assets on that listener |
-| `management.served_authorities` | Exact permitted HTTP Host authorities, including port where used |
-| `management.allowed_origins` | Exact browser scheme/authority origins |
-| `management.token_file` | Protected authentication file; never a token in the URL or assets |
-| `management.tls.certificate_file`, `private_key_file` | Actual TLS PEM inputs for secured access |
-| `logging.filter`, `directory` | Host logging policy and optional directory |
-| `recovery.backup_directory` | Restricted station-backup location |
-| `recovery.allow_last_good_fallback` | Explicit recovery policy; not permission to reset a missing database |
-| `supervisor.max_fault_restarts` | Bounded engine retry budget, default `3` |
-| `supervisor.restart_delay_ms` | Nonzero retry delay, default `1000` |
-| `supervisor.init_timeout_ms` | Engine initialization deadline, default `30000`, maximum `300000` |
+| `schema_version` | Host format version; currently `1` |
+| `device.backend` | Explicit `None` for offline work, or `SoapySdr` |
+| `device.soapysdr` | Device selector, sample rate, channels, antennas, gains and calibration |
+| `radio_limits` | Trusted frequency, sample-rate, gain and resource limits for a real SDR |
+| `storage.database`, `storage.binding` | Database and its expected station identity file |
+| `management.bind`, `port` | Listener address and port |
+| `management.editor_enabled` | Whether the listener serves the browser editor |
+| `management.served_authorities` | Exact allowed Host names/addresses, with ports where needed |
+| `management.allowed_origins` | Allowed browser origins |
+| `management.token_file` | Protected credential file |
+| `management.tls` | Certificate and private-key file paths |
+| `logging.filter`, `directory` | Log level/filter and optional file directory |
+| `recovery.backup_directory` | Backup directory |
+| `recovery.allow_last_good_fallback` | Whether startup may try the last successful version |
+| `supervisor.max_fault_restarts` | Maximum radio restarts after failure |
+| `supervisor.restart_delay_ms`, `init_timeout_ms` | Restart delay and startup timeout |
 
-Loopback is the safe default. Non-loopback binding requires real TLS and an
-authentication reference. Browser trust must be established through the OS/
-browser; JavaScript cannot bypass an untrusted certificate. Configure exact
-served authorities and origins for the actual USB/LAN hostname or address.
-DHCP/addressing is deployment configuration, not authorization or discovery.
+Missing hardware settings do not mean "pick a device." Management stays
+available, but the radio stays off. Use explicit `backend = "None"` for
+offline work. Real SDR operation also needs valid host-owned radio limits.
+Those are configured limits, not a claim that hardware has been measured.
 
-The token file contains a single random token of at least 24 bytes, or a
-role-scoped JSON credential set as documented in the
-[host contract](../bins/magentastation/HOST_API.md#trust-and-sessions).
-Protect credentials, keys, database/binding, journals, backups and logs with
-OS permissions. SQLite is not encryption or secure erasure.
+The listener defaults to loopback. Non-loopback access needs real TLS,
+credentials, and matching authority/origin settings. Clients must verify the
+certificate. Never disable verification to make a connection work.
 
-## Radio programming
+Credentials may grant management access, controller access, or both. See the
+[API reference](../bins/magentastation/HOST_API.md#connect-and-sign-in).
+Protect the database, identity file, backups, logs, exports and secrets with
+filesystem permissions. SQLite does not encrypt them.
 
-The versioned typed document is
-[`StationDocument`](../crates/tetra-station/src/model.rs), exchanged as JSON
-through the host API and compiled to a bounded engine snapshot.
+## Codeplug programming
 
-| Domain | Programming |
+[`StationDocument`](../crates/tetra-station/src/model.rs) defines the JSON
+format. It is currently version `2`.
+[`example_config/codeplug.json`](../example_config/codeplug.json) is a
+validated example, not a profile to use unchanged on a real network.
+
+| Part | Purpose |
 | --- | --- |
-| `subscriber` | Own ISSI, subscriber class and supported MM registration policy |
-| `device` | `None`/SoapySDR backend, selector, rate, antennas, gains and calibration |
-| `legacy_seeds` | Explicitly retained radio acquisition compatibility values |
-| `codeplug.networks`, `home_network` | Codeplug-wide allowed networks and stable home-network reference |
-| `codeplug.folders`, `talkgroups` | Stable object IDs, aliases, GSSIs, ordering and folder relationships |
-| `codeplug.frequency_lists`, `acquisition` | Programmed downlink lists/ranges and their acquisition order |
-| `codeplug.scanlists`, `startup` | Named membership and explicit next-boot affiliation defaults |
-| `codeplug.contacts`, `gateways` | Individual/external-number targets and gateway ISSIs/prefixes |
-| `codeplug.duplex`, `features`, `legacy` | Supported RF programming, feature policy and explicitly retained hints |
+| `subscriber` | Own ISSI, subscriber class and registration settings |
+| `codeplug.networks`, `home_network` | Allowed networks and the home network |
+| Each network's `duplex` | That network's spacing overrides, by index |
+| `folders`, `talkgroups` | Names, GSSIs, folder membership and order |
+| `frequency_lists`, `acquisition` | Where to look for a cell, and in what order |
+| `scanlists` | Named sets of talkgroups |
+| `startup.choice` | Programmed HOME selection or LAST valid selection with fallback |
+| `gateways` | Routes used by external-number contacts |
+| `features` | Supported optional behavior |
+| `legacy_seeds`, `legacy` | Values kept when importing older files |
 
-Names are labels, not keys. References stay within one complete configuration
-revision. Deletion must explicitly resolve dependants; no hidden cascade.
-Programming a talkgroup does not attach it. Startup lists, current desired
-affiliations, confirmed network groups and the preferred transmit destination
-are separate state.
+Names can change without breaking references because objects have stable IDs.
+Saving a talkgroup does not by itself attach it. Programmed startup choices,
+current operator choices and groups accepted by the network are different.
 
-The compiler checks protocol bounds and effective target limits before a
-revision is committed or activated. The default profile allows at most 63
-initial groups and 256 unique acquisition candidates; constrained profiles can
-reduce those limits. Range expansion, references and duplicate identities are
-validated. Storing a field is not evidence that the underlying radio feature
-exists.
+A HOME choice can name a talkgroup, folder or scanlist. A folder selects its
+first group; it does not attach every group in the folder. A selected home
+group enters the desired receive set, and a selected scanlist enables its
+members. LAST uses valid remembered choices or the stated fallback.
+Neither option restores PTT or starts a call.
 
-## Saved, selected and active
+The server checks references, protocol ranges and configured limits. The
+default software limits are 63 initial groups and 256 acquisition candidates;
+host limits may be lower. A field kept for old imports is not automatically
+a supported feature.
 
-1. Read the **saved** revision and edit a local draft.
-2. Validate/stage against that exact base revision.
-3. Commit with compare-and-swap; acknowledge Save only after durable commit.
-4. Explicitly Apply the selected immutable revision.
+## Save and Apply
 
-Save does not change boot selection or active radio state. A later Save cannot
-retarget an in-flight Apply. Cold/fault startup does not blindly choose the
-latest un-applied saved document.
+The editor reads the saved codeplug and keeps edits locally. Its Write action:
 
-The host reports active only from a live, matching engine initialization
-acknowledgement. When the engine is down, active is unavailable; last-active
-and last-good are historical. Network registration is not engine readiness.
-An equal engine fingerprint permits host-only metadata activation without
-detaching the radio. An effective engine change uses controlled restart,
-with actual owner-thread call admission rather than a stale UI snapshot.
+1. Checks the draft against the version it was read from.
+2. Saves it in a database transaction.
+3. Applies that exact saved version.
 
-Management remains available through engine failures/restarts. A failed
-activation is explicit; it does not fabricate success or silently reset
-identity. Recovery and startup-target changes are privileged operations.
+Save is successful only after commit. Another editor's newer save causes a
+conflict, not an overwrite. A later save cannot change the target of an
+already requested Apply.
+
+Save alone does not change the radio or its next-start version. Apply makes
+that choice. Name-only changes do not restart the radio. Changes that need a
+restart use the radio's own call check; the default refuses to interrupt an
+active or pending call.
+
+If Save succeeds but Apply fails, the result is **saved, not active**.
+The host/editor stays available while the radio restarts or fails.
+`last_good` means a previous successful startup, not "running now."
+
+Saved versions are bounded. Versions still selected or used by the running
+radio are protected from cleanup.
 
 ## Shared records and operator state
 
-The station owns SDS inbox/outbox, call records, read/delete state and portable
-operator choices. Clients use bounded pages and durable change cursors.
-The current RF controller lease is not ownership of those stored records.
+Contacts have their own shared address book. Editing one contact does not
+save a codeplug version or restart the radio.
 
-PTT, grants, pending call requests and uncertain sends never resume from saved
-preferences. Same-host engine restart revalidates current intent; cold startup
-uses programmed defaults or an explicitly enabled resume policy.
+Messages, call records and read/delete state also belong to the station.
+Clients load pages and use the change feed to update their views.
 
-Outbox admission, local stack acceptance, local transfer result and remote
-report are distinct. See the [interface contract](../bins/magentastation/HOST_API.md)
-for currently unavailable evidence, cancellation boundaries and explicit retries.
+Current group/folder/scanlist choices use the operator API, not codeplug Save.
+Accepted choices survive an engine-only restart. A new host start follows
+the codeplug's HOME/LAST policy. Live calls, PTT and radio frame queues do
+not resume. Messages with uncertain send results are not blindly retried.
 
 ## Import, export and recovery
 
-Use `--convert-legacy` to convert a 0.6/0.7 file without opening a radio or store.
-It writes UTF-8 JSON with `--output` and refuses to overwrite an existing file.
-The [legacy reference](LEGACY_MS_CONFIG.md) documents the old fields and their
-historical frequency-direction naming.
+`--convert-legacy` converts an older radio TOML without opening a radio or
+database. `--output` writes codeplug JSON, `--hardware-output` writes a
+separate host TOML fragment, and `--contacts-output` writes an address book.
+Existing files are never overwritten.
 
-Portable codeplug export excludes subscriber/device programming, host secrets
-and history. Full station programming export is still not a database backup.
-Use the SQLite backup API through management for a consistent backup. Restoring
-one rolls user data back, changes recovery identity, invalidates old cursors,
-and quarantines uncertain pending sends. Configuration-revision rollback does
-not roll messages and call history back.
+Codeplug, address-book and full database exports serve different purposes.
+A database backup includes shared user data. Host TOML and secret files
+must be backed up separately.
 
-Normal startup never creates an empty replacement store. Explicit
-initialization/import/adoption and interrupted-provisioning/restore recovery
-are separate operations. A lost, corrupt, unbound or incompatible store leaves
-management available with RF inhibited.
+Use the management backup operation for a consistent SQLite backup. Do not
+copy a live database as though it were a normal text file. Restore changes
+the database's recovery ID, so clients reload their saved views. Pending
+sends that might already have happened become unknown.
+
+Version-1 databases need explicit offline `--migrate-store <host.toml>`.
+Migration keeps a protected original backup and a receipt. It never picks
+hardware from old database values. Older software must not open a newer
+schema; rollback needs compatible software and data. A backup may predate
+newer messages, so restoring one must be a deliberate decision.
+
+Missing or corrupt data never triggers an automatic reset. Management reports
+the fault and the radio stays off. First setup, adoption and restore are
+explicit operations.
 
 ## Carrier overrides
 
-Legacy carrier hints, including colour, duplex and `rx_only`, are not general
-enforced capabilities. An empty affiliation list is not receive-only:
-registration itself may transmit. Do not rely on an imported hint as a TX
-inhibit. Unsupported operational claims must be rejected or shown as hints.
+Imported carrier hints, including `rx_only`, are not a general TX lock.
+An empty receive-group list is not receive-only either: registration can
+transmit. Keep the actual TX checks and trusted hardware limits in place.
 
 ## Scheduling and logging
 
-Radio protocol time comes from recovered RX slots. Neither health collection,
-database work nor the host supervisor creates artificial TDMA ticks. Storage,
-parsing and health sampling stay outside the RF scheduler.
+The radio uses received slots for its clock. Database work, health sampling,
+logs and migrations do not run on the radio-processing path.
 
-The sample service does not impose a universal real-time CPU/priority policy
-on the entire host. Qualify driver timing, CPU affinity, memory and storage
-latency on the target before adding deployment-specific scheduling.
-Keep verbose packet/frame logging temporary and protect diagnostic exports.
+Diagnostic logs stay outside SQLite. Use the service's log collector or
+protected rotating files. File rotation does not by itself set a total
+storage limit; the deployment must set retention. Keep verbose packet/frame
+logging temporary.
+
+The library does not choose an image layout, mount storage or install
+packages. Configure persistent local paths and protect them before starting
+the service. Never fall back to a temporary directory after a storage fault.
