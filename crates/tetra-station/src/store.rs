@@ -61,6 +61,7 @@ pub struct ApplySelection {
 pub struct Store {
     pub(crate) connection: Connection,
     pub(crate) binding: StoreBinding,
+    live_pin: Option<String>,
 }
 
 fn restricted_file(path: &Path) -> Result<File> {
@@ -174,14 +175,54 @@ impl Store {
             return Err(Error::BindingMismatch);
         }
         let compiled = compile(document, target)?;
-        let mut binding = StoreBinding {
+        let binding = StoreBinding {
             store_id: Uuid::new_v4().to_string(),
             recovery_epoch: Uuid::new_v4().to_string(),
             state: BindingState::Pending,
         };
         write_binding(binding_path, &binding, true)?;
-        restricted_file(database)?.sync_all()?;
-        sync_parent(database)?;
+        Self::complete_initialization(database, binding_path, binding, document, &compiled)
+    }
+
+    /// Explicitly resume provisioning interrupted before the first DB transaction committed.
+    /// Never overwrites an existing nonempty database or allocates another station identity.
+    pub fn resume_initialization(database: &Path, binding_path: &Path, document: &StationDocument, target: &TargetProfile) -> Result<Self> {
+        let binding = read_binding(binding_path)?;
+        if binding.state != BindingState::Pending {
+            return Err(Error::BindingMismatch);
+        }
+        if database.exists() && std::fs::metadata(database)?.len() != 0 {
+            let c = connection(database)?;
+            let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            if version != 0 {
+                drop(c);
+                return Self::finalize_initialization(database, binding_path);
+            }
+        }
+        let compiled = compile(document, target)?;
+        Self::complete_initialization(database, binding_path, binding, document, &compiled)
+    }
+
+    fn complete_initialization(
+        database: &Path,
+        binding_path: &Path,
+        mut binding: StoreBinding,
+        document: &StationDocument,
+        compiled: &CompiledStation,
+    ) -> Result<Self> {
+        if !database.exists() {
+            restricted_file(database)?.sync_all()?;
+            sync_parent(database)?;
+        } else if std::fs::metadata(database)?.len() != 0 {
+            let c = connection(database)?;
+            let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            let tables: i64 = c.query_row("SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'", [], |r| {
+                r.get(0)
+            })?;
+            if version != 0 || tables != 0 {
+                return Err(Error::BindingMismatch);
+            }
+        }
         let mut c = connection(database)?;
         configure(&c)?;
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -191,13 +232,17 @@ impl Store {
             params![binding.store_id, binding.recovery_epoch, Uuid::new_v4().to_string()],
         )?;
         let id = Uuid::new_v4().to_string();
-        insert_revision(&tx, &id, None, document, &compiled)?;
+        insert_revision(&tx, &id, None, document, compiled)?;
         tx.execute("INSERT INTO station_head VALUES(1,?,?,NULL)", params![id, id])?;
         tx.commit()?;
         verify(&c, &binding)?;
         binding.state = BindingState::Ready;
         write_binding(binding_path, &binding, false)?;
-        Ok(Self { connection: c, binding })
+        Ok(Self {
+            connection: c,
+            binding,
+            live_pin: None,
+        })
     }
 
     /// Never creates, imports, repairs or falls back to another identity.
@@ -209,7 +254,11 @@ impl Store {
         let c = connection(database)?;
         verify(&c, &binding)?;
         configure(&c)?;
-        Ok(Self { connection: c, binding })
+        Ok(Self {
+            connection: c,
+            binding,
+            live_pin: None,
+        })
     }
 
     /// Explicit recovery for a DB committed before its pending external binding was published.
@@ -223,29 +272,73 @@ impl Store {
         configure(&c)?;
         binding.state = BindingState::Ready;
         write_binding(binding_path, &binding, false)?;
-        Ok(Self { connection: c, binding })
+        Ok(Self {
+            connection: c,
+            binding,
+            live_pin: None,
+        })
     }
 
-    /// Explicit adoption verifies an existing unbound v1 store; it never changes the DB identity.
+    /// Explicit adoption preserves the station ID, rotates recovery identity and quarantines pending sends.
     pub fn adopt(database: &Path, binding_path: &Path) -> Result<Self> {
         if binding_path.exists() {
             return Err(Error::BindingMismatch);
         }
-        let c = connection(database)?;
+        let mut c = connection(database)?;
         let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version != SCHEMA_VERSION {
             return Err(Error::Schema(version));
         }
         let (store_id, recovery_epoch) = c.query_row("SELECT store_id,recovery_epoch FROM identity", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        let binding = StoreBinding {
+        let previous = StoreBinding {
             store_id,
             recovery_epoch,
             state: BindingState::Ready,
         };
-        verify(&c, &binding)?;
+        verify(&c, &previous)?;
         configure(&c)?;
+        let mut binding = StoreBinding {
+            store_id: previous.store_id,
+            recovery_epoch: Uuid::new_v4().to_string(),
+            state: BindingState::Pending,
+        };
         write_binding(binding_path, &binding, true)?;
-        Ok(Self { connection: c, binding })
+        recover_dataset(&mut c, &binding)?;
+        verify(&c, &binding)?;
+        binding.state = BindingState::Ready;
+        write_binding(binding_path, &binding, false)?;
+        Ok(Self {
+            connection: c,
+            binding,
+            live_pin: None,
+        })
+    }
+
+    /// Resume interrupted adoption; an unbound copy is conservatively treated as recovery.
+    pub fn resume_adoption(database: &Path, binding_path: &Path) -> Result<Self> {
+        let mut binding = read_binding(binding_path)?;
+        if binding.state != BindingState::Pending {
+            return Err(Error::BindingMismatch);
+        }
+        let mut c = connection(database)?;
+        let epoch: String = c.query_row("SELECT recovery_epoch FROM identity WHERE singleton=1", [], |r| r.get(0))?;
+        verify(
+            &c,
+            &StoreBinding {
+                store_id: binding.store_id.clone(),
+                recovery_epoch: epoch,
+                state: BindingState::Ready,
+            },
+        )?;
+        configure(&c)?;
+        recover_dataset(&mut c, &binding)?;
+        binding.state = BindingState::Ready;
+        write_binding(binding_path, &binding, false)?;
+        Ok(Self {
+            connection: c,
+            binding,
+            live_pin: None,
+        })
     }
 
     pub fn identity(&self) -> &StoreBinding {
@@ -276,18 +369,42 @@ impl Store {
             last_good: good.map(|id| self.token(id)),
         })
     }
+
+    /// Retention protection only, never readiness evidence. Host pins its actual engine-loaded revision.
+    pub fn pin_engine_revision(&mut self, revision: Option<&RevisionToken>) -> Result<()> {
+        if let Some(revision) = revision {
+            self.check_token(revision)?;
+            self.compiled_revision(revision)?;
+        }
+        self.live_pin = revision.map(|revision| revision.revision_id.clone());
+        Ok(())
+    }
     pub fn read_revision(&self, token: &RevisionToken) -> Result<StationDocument> {
         self.check_token(token)?;
         read_document(&self.connection, &token.revision_id)
     }
     pub fn compiled_revision(&self, token: &RevisionToken) -> Result<CompiledStation> {
         self.check_token(token)?;
-        let text = self
+        let (text, fingerprint): (String, String) = self
             .connection
-            .query_row("SELECT compiled FROM revisions WHERE id=?", [&token.revision_id], |r| r.get(0))
+            .query_row(
+                "SELECT compiled,engine_fingerprint FROM revisions WHERE id=?",
+                [&token.revision_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .optional()?
             .ok_or(Error::NotFound)?;
-        parse(text)
+        let stored: CompiledStation = parse(text)?;
+        let fresh = compile(&self.read_revision(token)?, &stored.target)?;
+        if fresh.engine_fingerprint != stored.engine_fingerprint
+            || fingerprint != stored.engine_fingerprint
+            || fresh.compiler_version != stored.compiler_version
+        {
+            return Err(invalid(
+                "revision compiler semantics changed or snapshot does not match relational programming; explicitly revalidate and save",
+            ));
+        }
+        Ok(fresh)
     }
 
     /// Durable CAS save. Never changes boot-selected/last-good or any live projection.
@@ -321,7 +438,7 @@ impl Store {
         if saved != expected.revision_id {
             return Err(Error::Conflict);
         }
-        prune_revisions(&tx)?;
+        prune_revisions(&tx, self.live_pin.as_deref())?;
         let count: i64 = tx.query_row("SELECT count(*) FROM revisions", [], |r| r.get(0))?;
         if count >= MAX_REVISIONS {
             return Err(Error::Quota("retained configuration revisions"));
@@ -425,10 +542,13 @@ impl Store {
         if changed != 1 {
             return Err(Error::Conflict);
         }
-        tx.execute(
+        if tx.execute(
             "UPDATE station_head SET last_good=? WHERE boot_selected=?",
             params![selection.revision.revision_id, selection.revision.revision_id],
-        )?;
+        )? != 1
+        {
+            return Err(Error::Conflict);
+        }
         tx.commit()?;
         Ok(())
     }
@@ -462,14 +582,27 @@ impl Store {
     /// Offline recovery: consume/drop every Store first. A pending binding fences interrupted restore.
     /// Pending outbox submissions are quarantined, even when the backup called them queued.
     pub fn restore(database: &Path, binding_path: &Path, backup: &Path) -> Result<Self> {
+        Self::restore_inner(database, binding_path, backup, false)
+    }
+
+    /// Explicit continuation after a restore was interrupted between DB and binding publication.
+    pub fn resume_restore(database: &Path, binding_path: &Path, backup: &Path) -> Result<Self> {
+        Self::restore_inner(database, binding_path, backup, true)
+    }
+
+    fn restore_inner(database: &Path, binding_path: &Path, backup: &Path, resume: bool) -> Result<Self> {
         let old = read_binding(binding_path)?;
-        if old.state != BindingState::Ready {
+        if (old.state == BindingState::Pending) != resume {
             return Err(Error::ProvisioningPending);
         }
-        if database == backup {
+        if database == backup || database.exists() && database.canonicalize()? == backup.canonicalize()? {
             return Err(invalid("backup and live DB paths must differ"));
         }
         let source = connection(backup)?;
+        let version: i64 = source.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version != SCHEMA_VERSION {
+            return Err(Error::Schema(version));
+        }
         // A backup may have an older epoch, but must be the same station and schema.
         let backup_epoch: String = source.query_row("SELECT recovery_epoch FROM identity WHERE singleton=1", [], |r| r.get(0))?;
         let backup_binding = StoreBinding {
@@ -481,31 +614,90 @@ impl Store {
         drop(source);
         let mut binding = StoreBinding {
             store_id: old.store_id,
-            recovery_epoch: Uuid::new_v4().to_string(),
+            recovery_epoch: if resume { old.recovery_epoch } else { Uuid::new_v4().to_string() },
             state: BindingState::Pending,
         };
         write_binding(binding_path, &binding, false)?;
+        if !database.exists() {
+            restricted_file(database)?.sync_all()?;
+            sync_parent(database)?;
+        }
         // SQLite's restore API obtains the required exclusive lock; never replace an open DB file.
-        let mut dest = connection(database)?;
-        dest.restore("main", backup, None::<fn(rusqlite::backup::Progress)>)?;
+        let restore = || -> Result<Connection> {
+            let mut dest = connection(database)?;
+            dest.restore("main", backup, None::<fn(rusqlite::backup::Progress)>)?;
+            Ok(dest)
+        };
+        let mut dest = match restore() {
+            Ok(connection) => connection,
+            Err(Error::Sql(error))
+                if matches!(
+                    error.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+                ) =>
+            {
+                // Offline restore only: preserve the damaged DB and its recovery files as one bundle.
+                // Never truncate corruption in normal open, or leave its hot journal next to a fresh DB.
+                preserve_damaged(database, &binding.recovery_epoch)?;
+                restricted_file(database)?.sync_all()?;
+                sync_parent(database)?;
+                restore()?
+            }
+            Err(error) => return Err(error),
+        };
         configure(&dest)?;
-        let tx = dest.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "UPDATE identity SET recovery_epoch=?,submission_epoch=? WHERE singleton=1",
-            params![binding.recovery_epoch, Uuid::new_v4().to_string()],
-        )?;
-        tx.execute(
-            "UPDATE outbox SET state='unknown' WHERE state IN ('queued','dispatching','admitted')",
-            [],
-        )?;
-        tx.execute("UPDATE attempts SET state='unknown' WHERE state IN ('dispatching','admitted')", [])?;
-        tx.execute("DELETE FROM applies", [])?;
-        tx.commit()?;
+        recover_dataset(&mut dest, &binding)?;
         verify(&dest, &binding)?;
         binding.state = BindingState::Ready;
         write_binding(binding_path, &binding, false)?;
-        Ok(Self { connection: dest, binding })
+        Ok(Self {
+            connection: dest,
+            binding,
+            live_pin: None,
+        })
     }
+}
+
+fn preserve_damaged(database: &Path, epoch: &str) -> Result<()> {
+    let mut name = database.as_os_str().to_os_string();
+    name.push(format!(".pre-restore-{epoch}-{}", Uuid::new_v4()));
+    let preserved = std::path::PathBuf::from(name);
+    for suffix in ["", "-journal", "-wal", "-shm"] {
+        let mut source = database.as_os_str().to_os_string();
+        source.push(suffix);
+        let mut destination = preserved.as_os_str().to_os_string();
+        destination.push(suffix);
+        let source = std::path::PathBuf::from(source);
+        if source.exists() {
+            std::fs::rename(source, destination)?;
+        }
+    }
+    sync_parent(database)
+}
+
+fn recover_dataset(connection: &mut Connection, binding: &StoreBinding) -> Result<()> {
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
+        "UPDATE identity SET recovery_epoch=?,submission_epoch=? WHERE singleton=1",
+        params![binding.recovery_epoch, Uuid::new_v4().to_string()],
+    )?;
+    tx.execute("UPDATE messages SET version=version+1 WHERE id IN (SELECT message_id FROM outbox
+        WHERE state IN ('queued','dispatching','admitted') OR (state='local_result' AND
+            (SELECT json_extract(evidence,'$.local_result') FROM attempts WHERE message_id=outbox.message_id ORDER BY rowid DESC LIMIT 1) IN ('delayed','unknown')))",[])?;
+    tx.execute(
+        "UPDATE outbox SET state='unknown' WHERE state IN ('queued','dispatching','admitted')
+        OR (state='local_result' AND (SELECT json_extract(evidence,'$.local_result')
+            FROM attempts WHERE message_id=outbox.message_id ORDER BY rowid DESC LIMIT 1) IN ('delayed','unknown'))",
+        [],
+    )?;
+    tx.execute(
+        "UPDATE attempts SET state='unknown' WHERE state IN ('dispatching','admitted')
+        OR (state='local_result' AND json_extract(evidence,'$.local_result') IN ('delayed','unknown'))",
+        [],
+    )?;
+    tx.execute("DELETE FROM applies", [])?;
+    tx.commit()?;
+    Ok(())
 }
 
 pub(crate) fn check_key(key: &str) -> Result<()> {
@@ -515,13 +707,14 @@ pub(crate) fn check_key(key: &str) -> Result<()> {
     Ok(())
 }
 
-fn prune_revisions(tx: &Transaction<'_>) -> Result<()> {
+fn prune_revisions(tx: &Transaction<'_>, live_pin: Option<&str>) -> Result<()> {
     // Keep 16 rollback revisions plus every currently selected/pinned revision.
     tx.execute(
         "DELETE FROM revisions WHERE id NOT IN (SELECT id FROM revisions ORDER BY ordinal DESC LIMIT 16)
         AND id NOT IN (SELECT saved FROM station_head UNION SELECT boot_selected FROM station_head
-                      UNION SELECT last_good FROM station_head WHERE last_good IS NOT NULL UNION SELECT revision_id FROM applies)",
-        [],
+                      UNION SELECT last_good FROM station_head WHERE last_good IS NOT NULL UNION SELECT revision_id FROM applies)
+        AND (? IS NULL OR id<>?)",
+        params![live_pin, live_pin],
     )?;
     Ok(())
 }

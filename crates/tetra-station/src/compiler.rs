@@ -239,6 +239,14 @@ pub fn compile(document: &StationDocument, target: &TargetProfile) -> Result<Com
     {
         return Err(invalid("invalid target profile or capacity exceeds implemented core"));
     }
+    if target.allowed_sample_rates.contains(&0)
+        || target
+            .gain_limits
+            .iter()
+            .any(|(name, (min, max))| name.is_empty() || !min.is_finite() || !max.is_finite() || min > max)
+    {
+        return Err(invalid("target rate/gain constraints are invalid"));
+    }
     let cp = &document.codeplug;
     ids(std::iter::once(cp.id.as_str()))?;
     let count = cp.networks.len()
@@ -403,17 +411,17 @@ pub fn compile(document: &StationDocument, target: &TargetProfile) -> Result<Com
                 priority: x.priority_hint,
             })
             .collect(),
-        frequency_lists: cp
-            .acquisition
-            .iter()
-            .map(|id| old::CfgFrequencyList {
-                name: id.clone(),
+        frequency_lists: if candidates.is_empty() {
+            Vec::new()
+        } else {
+            vec![old::CfgFrequencyList {
+                name: "station-acquisition".into(),
                 mode: old::FrequencyListMode::List,
-                frequencies: expanded[id.as_str()].clone(),
+                frequencies: candidates.clone(),
                 range: None,
                 dwell_ms: 1000,
-            })
-            .collect(),
+            }]
+        },
         scanlists: lists,
         gateways: cp
             .gateways
@@ -561,6 +569,12 @@ pub fn import_legacy(text: &str) -> Result<ImportResult> {
     }
     if let Some(lists) = raw.get("frequency_list").and_then(toml::Value::as_array) {
         for list in lists {
+            let range_mode = list.get("mode").and_then(toml::Value::as_str) == Some("Range");
+            if range_mode && list.get("frequencies").is_some() || !range_mode && list.get("range").is_some() {
+                return Err(invalid(
+                    "legacy list/range fields are mutually exclusive in the typed model; resolve the mixed source explicitly",
+                ));
+            }
             if let Some(offsets) = list.get("range").and_then(|r| r.get("offsets")).and_then(toml::Value::as_array)
                 && offsets.len() > 4
             {

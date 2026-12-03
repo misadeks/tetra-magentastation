@@ -24,7 +24,7 @@ fn body() -> MessageBody {
 }
 fn setup() -> (tempfile::TempDir, Store) {
     let dir = tempfile::tempdir().unwrap();
-    let doc = import_legacy(include_str!("..\\..\\..\\example_config\\config-offline.toml"))
+    let doc = import_legacy(include_str!("../../../example_config/config-offline.toml"))
         .unwrap()
         .document;
     let store = Store::initialize(
@@ -268,4 +268,131 @@ fn malformed_payloads_and_empty_pages_are_explicit_errors() {
     assert_eq!(gaps.len(), 2);
     assert!(gaps[0].1.unknown_tail);
     assert_eq!(gaps[1].1.known_dropped, Some(3));
+}
+
+#[test]
+fn rejected_admission_is_not_a_local_bearer_failure_and_unknown_dispatch_is_not_replayed() {
+    let (_dir, mut store) = setup();
+    let rejected = store.submit_outgoing(&submission(&store), &body()).unwrap();
+    let attempt = store.begin_dispatch(&rejected.id, &time(), "g").unwrap();
+    let result = store
+        .record_admission_rejected(&attempt.id, "g", 9, "radio queue rejected the request", &time())
+        .unwrap();
+    assert_eq!(result.state, OutboxState::AdmissionRejected);
+    assert_eq!(result.evidence.local_admission, Some(false));
+    assert!(result.evidence.local_result.is_none());
+    store.queue_retry(&rejected.id, true, &time()).unwrap();
+    let retry = store.begin_dispatch(&rejected.id, &time(), "g2").unwrap();
+    let unknown = store
+        .record_dispatch_unknown(&retry.id, "IPC disconnected after handoff window", &time())
+        .unwrap();
+    assert_eq!(unknown.state, OutboxState::Unknown);
+    assert!(unknown.evidence.local_admission.is_none());
+    assert!(store.queued_outgoing(10).unwrap().is_empty());
+}
+
+#[test]
+fn delayed_local_results_preserve_payloads_until_resolved_and_become_unknown_after_loss() {
+    let (_dir, mut store) = setup();
+    let message = store.submit_outgoing(&submission(&store), &body()).unwrap();
+    let attempt = store.begin_dispatch(&message.id, &time(), "g").unwrap();
+    store.record_admitted(&attempt.id, "g", 1, None, &time()).unwrap();
+    store
+        .record_local_result(&attempt.id, "g", 1, LocalTransferResult::Delayed, &time())
+        .unwrap();
+    let current = store.message(&message.id).unwrap();
+    assert!(matches!(store.delete_message(&message.id, current.version), Err(Error::TooLate)));
+    store
+        .retain(&RetentionPolicy {
+            keep_read_messages: 0,
+            keep_ended_calls: 0,
+            journal_entries: 10,
+        })
+        .unwrap();
+    assert!(store.message(&message.id).unwrap().body.is_some());
+    assert_eq!(store.quarantine_inflight(&time()).unwrap(), 1);
+    assert_eq!(store.message(&message.id).unwrap().outbox.unwrap().state, OutboxState::Unknown);
+}
+
+#[test]
+fn late_old_attempt_reports_cannot_steal_new_retry_custody() {
+    let (_dir, mut store) = setup();
+    let message = store.submit_outgoing(&submission(&store), &body()).unwrap();
+    let original = store.begin_dispatch(&message.id, &time(), "g").unwrap();
+    store.record_admitted(&original.id, "g", 1, Some(3), &time()).unwrap();
+    store
+        .record_local_result(&original.id, "g", 1, LocalTransferResult::Success, &time())
+        .unwrap();
+    store.queue_retry(&message.id, true, &time()).unwrap();
+    let retry = store.begin_dispatch(&message.id, &time(), "g").unwrap();
+    store
+        .record_remote_report(&original.id, "g", 123, 3, RemoteReport::Delivered, &time())
+        .unwrap();
+    assert_eq!(store.message(&message.id).unwrap().outbox.unwrap().state, OutboxState::Dispatching);
+    assert!(matches!(store.cancel_outgoing(&message.id, &time()), Err(Error::TooLate)));
+    assert_eq!(store.attempts(&message.id).unwrap().last().unwrap().id, retry.id);
+}
+
+#[test]
+fn expired_submission_keys_cannot_be_accepted_as_new_after_receipt_pruning() {
+    let (_dir, mut store) = setup();
+    let key = submission(&store);
+    let message = store.submit_outgoing(&key, &body()).unwrap();
+    let cancelled = store.cancel_outgoing(&message.id, &time()).unwrap();
+    store.delete_message(&message.id, cancelled.version).unwrap();
+    store.close_submission_epoch().unwrap();
+    // Advance the journal past the tombstone before explicitly pruning it.
+    store.append_incoming(&body()).unwrap();
+    store.append_incoming(&body()).unwrap();
+    let retained = store
+        .retain(&RetentionPolicy {
+            keep_read_messages: 10,
+            keep_ended_calls: 10,
+            journal_entries: 1,
+        })
+        .unwrap();
+    assert_eq!(retained.tombstones_pruned, 1);
+    assert!(matches!(store.submit_outgoing(&key, &body()), Err(Error::ResyncRequired)));
+}
+
+#[test]
+fn unfinalized_call_history_closes_as_interrupted_not_a_successful_release() {
+    let (_dir, mut store) = setup();
+    let body = CallBody {
+        direction: Direction::Incoming,
+        kind: CallKind::Private,
+        peer: Some(42),
+        group: None,
+        started: time(),
+        connected: None,
+        ended: None,
+        end_reason: None,
+        interrupted: false,
+        live_call_id: Some(1),
+        engine_generation: Some("g".into()),
+    };
+    let call = store.append_call(&body).unwrap();
+    let after = EventTime {
+        boot_id: "new-boot".into(),
+        monotonic_ms: 0,
+        ..time()
+    };
+    assert_eq!(store.interrupt_open_calls(&after).unwrap(), 1);
+    let closed = store.call(&call.id).unwrap().body.unwrap();
+    assert!(closed.interrupted);
+    assert_eq!(closed.ended, Some(after));
+    assert!(closed.end_reason.unwrap().contains("unknown"));
+    assert_eq!(store.interrupt_open_calls(&time()).unwrap(), 0);
+}
+
+#[test]
+fn unbound_database_adoption_quarantines_queued_sends_conservatively() {
+    let (dir, mut store) = setup();
+    let key = submission(&store);
+    let message = store.submit_outgoing(&key, &body()).unwrap();
+    drop(store);
+    std::fs::remove_file(dir.path().join("binding")).unwrap();
+    let adopted = Store::adopt(&dir.path().join("station.db"), &dir.path().join("binding")).unwrap();
+    assert_eq!(adopted.message(&message.id).unwrap().outbox.unwrap().state, OutboxState::Unknown);
+    assert!(adopted.queued_outgoing(10).unwrap().is_empty());
 }

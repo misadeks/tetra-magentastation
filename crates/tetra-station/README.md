@@ -48,11 +48,25 @@ publication requires explicit `finalize_initialization`; existing unbound v1
 stores require explicit `adopt`. Never remove a pending binding and automatically
 initialize a new radio identity.
 
+`resume_initialization` completes an explicitly pending empty store without
+allocating another identity; `resume_adoption` and `resume_restore` complete their
+respective interrupted recovery operations. Adoption conservatively rotates the
+recovery/submission epochs and quarantines pending sends: an unbound file could
+be an old backup, not proof that its queued items were never transmitted.
+
 Each store uses one connection/writer, verified foreign keys, rollback journal
 `DELETE` and `synchronous=EXTRA`. Typed revision-scoped tables and composite
 foreign keys keep references within an immutable revision. Leaf registration,
 device and range values use typed serde encoding, not an old-TOML database blob.
 Revisions retain bounded rollback history and selected/pinned heads.
+
+The host calls `pin_engine_revision(Some(engine_loaded_revision))` when it has
+actual live initialization evidence, preserving that immutable revision while
+metadata-only Apply advances the logical revision. Clear/update the pin when the
+engine is replaced. This retention-only pin lives in RAM and proves no readiness.
+`compiled_revision` recompiles relational programming and verifies its cached
+fingerprint/compiler before returning an adapter snapshot; changed compiler
+semantics require explicit revalidation/save.
 
 `commit(expected_saved, document, target, submission_key)` atomically records the
 complete validated revision, CAS saved head and durable receipt. Save cannot
@@ -73,6 +87,12 @@ publishes a pending external binding, rotates the recovery/submission epochs and
 quarantines uncertain pending sends. Old tokens/cursors cannot address the new
 generation. IDs use UUIDs, not rolled-back counters. A pending restore remains a
 visible recovery condition if either artifact cannot be completed.
+
+An explicit restore of an unreadable/corrupt destination preserves that file and
+its known journal/WAL sidecars under a unique `.pre-restore-<epoch>-<id>` basename
+before restoring through SQLite into a fresh destination. The operator owns
+retention of these protected recovery bundles; they may contain private data.
+Normal open never performs this operation.
 
 SQLite is not encryption or an authorization boundary. Protect the database,
 binding, journals, backups and exports with service-account filesystem controls.
@@ -97,6 +117,11 @@ custody can be cancelled atomically; later cancellation is too late, not radio
 abort. Admission, handle-correlated local transfer results and peer delivery/read
 reports are distinct evidence. The library never produces transmission success
 from admission.
+
+`record_admission_rejected` records a distinct `admission_rejected` outcome, not
+a fictional local bearer failure. `record_dispatch_unknown` retains an uncertain
+handoff without replay. Late reports update their original attempt but cannot
+take custody away from a newer queued/dispatching retry.
 
 `quarantine_inflight` must run on engine replacement/crash before dispatch resumes.
 Unknown sends are not in `queued_outgoing`; `queue_retry` requires explicit
@@ -127,6 +152,9 @@ specific document. Selections/remembered list intent are not startup programming
 actual affiliations or permission to resume after cold boot. There are no
 persisted PTT/grant/call-control fields. `record_gap` distinguishes known drops
 from unknown crash tails; it does not fabricate loss counts.
+
+`interrupt_open_calls` closes unfinalized observations as interrupted/unknown
+after engine loss; it does not synthesize clean release or successful audio.
 
 The host owns bounded nonblocking semantic capture, fair writer scheduling,
 finite batching/queue-age budgets, engine-generation fencing, real lower-layer

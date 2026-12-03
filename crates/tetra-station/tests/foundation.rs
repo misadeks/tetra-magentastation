@@ -2,7 +2,7 @@ use tetra_station::model::*;
 use tetra_station::{Error, Store, TargetProfile, compile, import_legacy};
 
 fn document() -> StationDocument {
-    import_legacy(include_str!("..\\..\\..\\example_config\\config-offline.toml"))
+    import_legacy(include_str!("../../../example_config/config-offline.toml"))
         .unwrap()
         .document
 }

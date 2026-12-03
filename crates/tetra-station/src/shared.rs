@@ -63,6 +63,7 @@ pub enum OutboxState {
     RemoteReport,
     Unknown,
     Cancelled,
+    AdmissionRejected,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +113,9 @@ pub struct AttemptEvidence {
     pub observed: EventTime,
     pub engine_generation: String,
     pub local_handle: Option<u64>,
+    pub local_admission: Option<bool>,
+    pub admission_reason: Option<String>,
+    pub uncertainty_reason: Option<String>,
     pub remote_reference: Option<u8>,
     pub local_result: Option<LocalTransferResult>,
     pub remote_report: Option<RemoteReport>,
@@ -319,6 +323,7 @@ fn state_name(value: &OutboxState) -> &'static str {
         OutboxState::RemoteReport => "remote_report",
         OutboxState::Unknown => "unknown",
         OutboxState::Cancelled => "cancelled",
+        OutboxState::AdmissionRejected => "admission_rejected",
     }
 }
 fn state_from(value: &str) -> Result<OutboxState> {
@@ -330,6 +335,7 @@ fn state_from(value: &str) -> Result<OutboxState> {
         "remote_report" => Ok(OutboxState::RemoteReport),
         "unknown" => Ok(OutboxState::Unknown),
         "cancelled" => Ok(OutboxState::Cancelled),
+        "admission_rejected" => Ok(OutboxState::AdmissionRejected),
         _ => Err(invalid("invalid stored outbox state")),
     }
 }
@@ -603,6 +609,9 @@ impl Store {
             observed: observed.clone(),
             engine_generation: engine_generation.into(),
             local_handle: None,
+            local_admission: None,
+            admission_reason: None,
+            uncertainty_reason: None,
             remote_reference: None,
             local_result: None,
             remote_report: None,
@@ -666,8 +675,51 @@ impl Store {
                 if reused!=0 { return Err(invalid("SDS reference reused in engine generation; remote report correlation is ambiguous")); }
             }
             attempt.state=OutboxState::Admitted;
+            attempt.evidence.local_admission=Some(true);
             attempt.evidence.local_handle=Some(local_handle);
             attempt.evidence.remote_reference=remote_reference;
+            Ok(())
+        })
+    }
+
+    /// Local command/admission rejection is not a bearer-transfer result.
+    pub fn record_admission_rejected(
+        &mut self,
+        attempt_id: &str,
+        engine_generation: &str,
+        local_handle: u64,
+        reason: &str,
+        observed: &EventTime,
+    ) -> Result<AttemptRecord> {
+        validate_reason(reason)?;
+        self.update_attempt(attempt_id, observed, |_, attempt| {
+            if attempt.evidence.engine_generation != engine_generation || attempt.state != OutboxState::Dispatching {
+                return Err(Error::Conflict);
+            }
+            attempt.state = OutboxState::AdmissionRejected;
+            attempt.evidence.local_handle = Some(local_handle);
+            attempt.evidence.local_admission = Some(false);
+            attempt.evidence.admission_reason = Some(reason.into());
+            Ok(())
+        })
+    }
+
+    pub fn record_dispatch_unknown(&mut self, attempt_id: &str, reason: &str, observed: &EventTime) -> Result<AttemptRecord> {
+        validate_reason(reason)?;
+        self.update_attempt(attempt_id, observed, |_, attempt| {
+            if !(matches!(
+                attempt.state,
+                OutboxState::Dispatching | OutboxState::Admitted | OutboxState::Unknown
+            ) || (attempt.state == OutboxState::LocalResult
+                && matches!(
+                    attempt.evidence.local_result,
+                    Some(LocalTransferResult::Unknown | LocalTransferResult::Delayed)
+                )))
+            {
+                return Err(Error::Conflict);
+            }
+            attempt.state = OutboxState::Unknown;
+            attempt.evidence.uncertainty_reason = Some(reason.into());
             Ok(())
         })
     }
@@ -720,7 +772,11 @@ impl Store {
                 || attempt.evidence.remote_reference != Some(reference)
                 || matches!(
                     attempt.state,
-                    OutboxState::Queued | OutboxState::Dispatching | OutboxState::Cancelled | OutboxState::Unknown
+                    OutboxState::Queued
+                        | OutboxState::Dispatching
+                        | OutboxState::Cancelled
+                        | OutboxState::Unknown
+                        | OutboxState::AdmissionRejected
                 )
             {
                 return Err(Error::Conflict);
@@ -769,8 +825,15 @@ impl Store {
             params![state_name(&attempt.state), encode(&attempt.evidence)?, id],
         )?;
         tx.execute(
-            "UPDATE outbox SET state=?,updated=? WHERE message_id=?",
-            params![state_name(&attempt.state), encode(observed)?, attempt.message_id],
+            "UPDATE outbox SET state=?,updated=? WHERE message_id=? AND state NOT IN ('queued','cancelled')
+             AND ?=(SELECT id FROM attempts WHERE message_id=? ORDER BY rowid DESC LIMIT 1)",
+            params![
+                state_name(&attempt.state),
+                encode(observed)?,
+                attempt.message_id,
+                id,
+                attempt.message_id
+            ],
         )?;
         bump_message(&tx, &attempt.message_id)?;
         tx.commit()?;
@@ -781,7 +844,11 @@ impl Store {
         validate_time(observed)?;
         let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let ids = tx
-            .prepare("SELECT message_id FROM outbox WHERE state IN ('dispatching','admitted')")?
+            .prepare(
+                "SELECT message_id FROM outbox WHERE state IN ('dispatching','admitted')
+                OR (state='local_result' AND (SELECT json_extract(evidence,'$.local_result')
+                    FROM attempts WHERE message_id=outbox.message_id ORDER BY rowid DESC LIMIT 1) IN ('delayed','unknown'))",
+            )?
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for id in &ids {
@@ -790,8 +857,10 @@ impl Store {
                 params![encode(observed)?, id],
             )?;
             tx.execute(
-                "UPDATE attempts SET state='unknown' WHERE message_id=? AND state IN ('dispatching','admitted')",
-                [id],
+                "UPDATE attempts SET state='unknown',evidence=json_set(evidence,'$.observed',json(?))
+                WHERE message_id=? AND (state IN ('dispatching','admitted')
+                    OR (state='local_result' AND json_extract(evidence,'$.local_result') IN ('delayed','unknown')))",
+                params![encode(observed)?, id],
             )?;
             bump_message(&tx, id)?;
         }
@@ -811,7 +880,7 @@ impl Store {
             return Err(Error::NotFound);
         }
         if tx.execute(
-            "UPDATE outbox SET state='queued',updated=? WHERE message_id=? AND state IN ('unknown','local_result','remote_report')",
+            "UPDATE outbox SET state='queued',updated=? WHERE message_id=? AND state IN ('unknown','local_result','remote_report','admission_rejected')",
             params![encode(observed)?, id],
         )? != 1
         {
@@ -872,6 +941,7 @@ impl Store {
             drop(tx);
             return Ok(current);
         }
+
         if current.version != expected {
             return Err(Error::Conflict);
         }
@@ -879,6 +949,27 @@ impl Store {
         journal(&tx, "call", id, current.version + 1, true)?;
         tx.commit()?;
         self.call(id)
+    }
+
+    /// Close observations after engine/host loss; never fabricate clean protocol release.
+    pub fn interrupt_open_calls(&mut self, observed: &EventTime) -> Result<u64> {
+        validate_time(observed)?;
+        let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let rows = tx
+            .prepare("SELECT id,version,body FROM calls WHERE deleted=0 AND json_extract(body,'$.ended') IS NULL")?
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, sql_version(r, 1)?, r.get::<_, String>(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (id, version, body) in &rows {
+            let mut body: CallBody = decode(body)?;
+            body.ended = Some(observed.clone());
+            body.interrupted = true;
+            body.end_reason = Some("engine interrupted; protocol end unknown".into());
+            validate_call(&body)?;
+            tx.execute("UPDATE calls SET version=version+1,body=? WHERE id=?", params![encode(&body)?, id])?;
+            journal(&tx, "call", id, version + 1, false)?;
+        }
+        tx.commit()?;
+        Ok(rows.len() as u64)
     }
 
     pub fn operator_state(&self) -> Result<OperatorRecord> {
@@ -1026,6 +1117,15 @@ pub fn validate_operator(state: &OperatorState, document: &StationDocument) -> R
     }
     let mut groups = std::collections::BTreeSet::new();
     groups.extend(&cp.startup.raw_attach_groups);
+    for id in &cp.startup.attach_talkgroups {
+        groups.insert(
+            &cp.talkgroups
+                .iter()
+                .find(|g| &g.id == id)
+                .ok_or_else(|| invalid("startup policy references deleted talkgroup"))?
+                .gssi,
+        );
+    }
     for (ids, is_scanlist) in [(&state.enabled_scanlists, true), (&state.manual_talkgroups, false)] {
         let mut seen = std::collections::HashSet::new();
         for id in ids {
@@ -1065,6 +1165,12 @@ fn tombstone_message(c: &Connection, id: &str, version: u64) -> Result<()> {
 fn check_limit(limit: u16) -> Result<()> {
     if limit == 0 || limit > MAX_PAGE {
         return Err(invalid("page limit must be 1..=200"));
+    }
+    Ok(())
+}
+fn validate_reason(reason: &str) -> Result<()> {
+    if reason.is_empty() || reason.len() > 512 || reason.chars().any(char::is_control) {
+        return Err(invalid("reason must be 1..=512 bytes without control characters"));
     }
     Ok(())
 }
@@ -1292,7 +1398,7 @@ impl Store {
         let messages = tx
             .prepare(
                 "SELECT m.id,m.version FROM messages m LEFT JOIN outbox o ON o.message_id=m.id
-            WHERE m.deleted=0 AND m.is_read=1 AND (o.state IS NULL OR o.state IN ('cancelled','remote_report')
+            WHERE m.deleted=0 AND m.is_read=1 AND (o.state IS NULL OR o.state IN ('cancelled','remote_report','admission_rejected')
                 OR (o.state='local_result' AND (SELECT json_extract(a.evidence,'$.local_result') IN ('success','failure')
                     FROM attempts a WHERE a.message_id=m.id ORDER BY a.rowid DESC LIMIT 1)))
             ORDER BY m.sequence DESC LIMIT -1 OFFSET ?",
@@ -1322,7 +1428,7 @@ impl Store {
             .prepare(
                 "SELECT o.message_id FROM outbox o JOIN messages m ON m.id=o.message_id
             WHERE m.deleted=1 AND o.submission_epoch<>(SELECT submission_epoch FROM identity)
-            AND o.state IN ('cancelled','remote_report','local_result')
+            AND o.state IN ('cancelled','remote_report','local_result','admission_rejected')
             AND NOT EXISTS(SELECT 1 FROM journal j WHERE j.entity='message' AND j.id=m.id)",
             )?
             .query_map([], |r| r.get::<_, String>(0))?

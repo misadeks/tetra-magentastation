@@ -1,0 +1,253 @@
+use tetra_station::bootstrap::HostConfig;
+use tetra_station::model::Folder;
+use tetra_station::store::{BindingState, StoreBinding};
+use tetra_station::{Error, Store, TargetProfile, import_legacy};
+
+fn document() -> tetra_station::StationDocument {
+    import_legacy(include_str!("../../../example_config/config-offline.toml"))
+        .unwrap()
+        .document
+}
+fn pending(path: &std::path::Path, new_epoch: bool) -> StoreBinding {
+    let mut binding: StoreBinding = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    binding.state = BindingState::Pending;
+    if new_epoch {
+        binding.recovery_epoch = uuid::Uuid::new_v4().to_string();
+    }
+    std::fs::write(path, serde_json::to_vec(&binding).unwrap()).unwrap();
+    binding
+}
+
+#[test]
+fn host_paths_are_anchored_to_toml_and_status_excludes_credential_references() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("host.toml");
+    std::fs::write(
+        &path,
+        r#"
+schema_version=1
+[storage]
+database="data/station.db"
+binding="data/station.binding"
+[management]
+bind="127.0.0.1"
+port=9100
+editor_enabled=true
+served_authorities=["localhost:9100"]
+token_file="secrets/access-token"
+[management.tls]
+certificate_file="secrets/certificate"
+private_key_file="secrets/private-key"
+[logging]
+directory="logs"
+"#,
+    )
+    .unwrap();
+    let cfg = HostConfig::load(&path).unwrap();
+    let root = path.canonicalize().unwrap().parent().unwrap().to_path_buf();
+    assert_eq!(cfg.storage.database, root.join("data").join("station.db"));
+    assert_eq!(
+        cfg.management.token_file.as_ref().unwrap(),
+        &root.join("secrets").join("access-token")
+    );
+    let status = serde_json::to_string(&cfg.status()).unwrap();
+    assert!(!status.contains("private-key"));
+    assert!(!status.contains("access-token"));
+    let mut public = cfg.clone();
+    public.management.bind = "0.0.0.0".parse().unwrap();
+    public.management.tls = None;
+    assert!(public.validate().is_err());
+    public.management.bind = "127.0.0.1".parse().unwrap();
+    public.management.served_authorities = vec!["*".into()];
+    assert!(public.validate().is_err());
+}
+
+#[test]
+fn pending_publication_requires_explicit_finalization_not_normal_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("station.db");
+    let binding = dir.path().join("binding");
+    let store = Store::initialize(&db, &binding, &document(), &TargetProfile::default()).unwrap();
+    let expected = store.heads().unwrap().saved;
+    drop(store);
+    pending(&binding, false);
+    assert!(matches!(Store::open(&db, &binding), Err(Error::ProvisioningPending)));
+    let finished = Store::finalize_initialization(&db, &binding).unwrap();
+    assert_eq!(finished.heads().unwrap().saved, expected);
+}
+
+#[test]
+fn explicit_resume_after_missing_db_preserves_pending_station_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("station.db");
+    let binding = dir.path().join("binding");
+    let store = Store::initialize(&db, &binding, &document(), &TargetProfile::default()).unwrap();
+    drop(store);
+    let expected = pending(&binding, false);
+    std::fs::remove_file(&db).unwrap();
+    assert!(Store::open(&db, &binding).is_err());
+    let resumed = Store::resume_initialization(&db, &binding, &document(), &TargetProfile::default()).unwrap();
+    assert_eq!(resumed.identity().store_id, expected.store_id);
+    assert_eq!(resumed.identity().recovery_epoch, expected.recovery_epoch);
+}
+
+#[test]
+fn interrupted_restore_resumes_same_pending_epoch_and_missing_store_can_be_recovered() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("station.db");
+    let binding = dir.path().join("binding");
+    let backup = dir.path().join("backup.db");
+    let store = Store::initialize(&db, &binding, &document(), &TargetProfile::default()).unwrap();
+    store.backup(&backup).unwrap();
+    drop(store);
+    let expected = pending(&binding, true);
+    assert!(matches!(Store::finalize_initialization(&db, &binding), Err(Error::BindingMismatch)));
+    let resumed = Store::resume_restore(&db, &binding, &backup).unwrap();
+    assert_eq!(resumed.identity().recovery_epoch, expected.recovery_epoch);
+    drop(resumed);
+    std::fs::remove_file(&db).unwrap();
+    let recovered = Store::restore(&db, &binding, &backup).unwrap();
+    assert_ne!(recovered.identity().recovery_epoch, expected.recovery_epoch);
+    assert_eq!(recovered.read_revision(&recovered.heads().unwrap().saved).unwrap(), document());
+}
+
+#[test]
+fn foreign_keys_cannot_point_to_an_object_from_a_different_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("station.db");
+    let binding = dir.path().join("binding");
+    let mut doc = document();
+    doc.codeplug.folders.push(Folder {
+        id: "old-folder".into(),
+        name: "Old".into(),
+        order: 0,
+    });
+    let mut store = Store::initialize(&db, &binding, &doc, &TargetProfile::default()).unwrap();
+    let old = store.heads().unwrap().saved;
+    doc.codeplug.folders.clear();
+    let new = store.commit(&old, &doc, &TargetProfile::default(), "remove-folder").unwrap();
+    drop(store);
+    let connection = rusqlite::Connection::open(&db).unwrap();
+    connection.pragma_update(None, "foreign_keys", true).unwrap();
+    assert!(
+        connection
+            .execute(
+                "INSERT INTO talkgroups VALUES(?,'bad-group','Bad',0,123,'old-folder',NULL)",
+                [&new.revision_id]
+            )
+            .is_err()
+    );
+    let old_exists: i64 = connection
+        .query_row("SELECT count(*) FROM folders WHERE revision_id=?", [&old.revision_id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(old_exists, 1);
+}
+
+#[test]
+fn bounded_revision_retention_preserves_selected_heads_and_shared_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("station.db");
+    let binding = dir.path().join("binding");
+    let mut doc = document();
+    let mut store = Store::initialize(&db, &binding, &doc, &TargetProfile::default()).unwrap();
+    let original = store.heads().unwrap().saved;
+    let apply = store.select_apply(&original, "good").unwrap();
+    store.record_initialized(&apply).unwrap();
+    let mut saved = original.clone();
+    for i in 0..40 {
+        doc.subscriber.issi += 1;
+        saved = store.commit(&saved, &doc, &TargetProfile::default(), &format!("save-{i}")).unwrap();
+    }
+    assert_eq!(store.heads().unwrap().boot_selected, original);
+    assert_eq!(store.heads().unwrap().last_good, Some(original.clone()));
+    assert!(store.read_revision(&original).is_ok());
+    assert_eq!(store.read_revision(&saved).unwrap(), doc);
+    drop(store);
+    let connection = rusqlite::Connection::open(&db).unwrap();
+    let retained: i64 = connection.query_row("SELECT count(*) FROM revisions", [], |r| r.get(0)).unwrap();
+    assert!(retained <= 32);
+    assert!(retained >= 16);
+}
+
+#[test]
+fn a_second_writer_is_refused_and_mismatched_backup_does_not_change_binding() {
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let db = first.path().join("station.db");
+    let binding = first.path().join("binding");
+    let store = Store::initialize(&db, &binding, &document(), &TargetProfile::default()).unwrap();
+    assert!(Store::open(&db, &binding).is_err());
+    let other = Store::initialize(
+        &second.path().join("station.db"),
+        &second.path().join("binding"),
+        &document(),
+        &TargetProfile::default(),
+    )
+    .unwrap();
+    let wrong = second.path().join("wrong-backup.db");
+    other.backup(&wrong).unwrap();
+    let before = std::fs::read(&binding).unwrap();
+    drop(store);
+    assert!(matches!(Store::restore(&db, &binding, &wrong), Err(Error::BindingMismatch)));
+    assert_eq!(std::fs::read(&binding).unwrap(), before);
+}
+
+#[test]
+fn adoption_of_an_unbound_copy_rotates_epoch_instead_of_reusing_old_cursors() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("station.db");
+    let binding = dir.path().join("binding");
+    let store = Store::initialize(&db, &binding, &document(), &TargetProfile::default()).unwrap();
+    let old = store.heads().unwrap().saved;
+    drop(store);
+    std::fs::remove_file(&binding).unwrap();
+    let adopted = Store::adopt(&db, &binding).unwrap();
+    assert_eq!(adopted.identity().store_id, old.store_id);
+    assert_ne!(adopted.identity().recovery_epoch, old.recovery_epoch);
+    drop(adopted);
+    let expected = pending(&binding, true);
+    let resumed = Store::resume_adoption(&db, &binding).unwrap();
+    assert_eq!(resumed.identity().recovery_epoch, expected.recovery_epoch);
+}
+
+#[test]
+fn explicitly_pinned_engine_loaded_revision_survives_metadata_apply_and_many_saves() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("station.db");
+    let binding = dir.path().join("binding");
+    let mut doc = document();
+    let mut store = Store::initialize(&db, &binding, &doc, &TargetProfile::default()).unwrap();
+    let loaded = store.heads().unwrap().saved;
+    store.pin_engine_revision(Some(&loaded)).unwrap();
+    doc.codeplug.id = "metadata-only".into();
+    let selected = store.commit(&loaded, &doc, &TargetProfile::default(), "metadata").unwrap();
+    let apply = store.select_apply(&selected, "metadata-apply").unwrap();
+    store.record_initialized(&apply).unwrap();
+    let mut saved = selected;
+    for i in 0..35 {
+        doc.subscriber.issi += 1;
+        saved = store
+            .commit(&saved, &doc, &TargetProfile::default(), &format!("later-{i}"))
+            .unwrap();
+    }
+    assert!(store.read_revision(&loaded).is_ok());
+    store.pin_engine_revision(None).unwrap();
+    store.commit(&saved, &doc, &TargetProfile::default(), "release-pin").unwrap();
+    assert!(matches!(store.read_revision(&loaded), Err(Error::NotFound)));
+}
+
+#[test]
+fn explicit_restore_can_replace_corruption_without_guessing_a_new_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("station.db");
+    let binding = dir.path().join("binding");
+    let backup = dir.path().join("backup.db");
+    let store = Store::initialize(&db, &binding, &document(), &TargetProfile::default()).unwrap();
+    let id = store.identity().store_id.clone();
+    store.backup(&backup).unwrap();
+    drop(store);
+    std::fs::write(&db, b"intentionally corrupted station database").unwrap();
+    assert!(Store::open(&db, &binding).is_err());
+    let restored = Store::restore(&db, &binding, &backup).unwrap();
+    assert_eq!(restored.identity().store_id, id);
+}
