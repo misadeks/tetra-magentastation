@@ -12,11 +12,11 @@ test("a draft preserves pending saved programming and invalidates staged plans o
   saved.subscriber.issi = 200002;
   const draft = new Draft();
   draft.load({ revision: token(2), document: saved });
-  draft.document.codeplug.contacts[0].name = "Edited contact";
+  draft.document.codeplug.networks[0].name = "Edited network";
   draft.changed();
   const generation = draft.generation;
   assert.equal(draft.document.subscriber.issi, 200002);
-  assert.equal(saved.codeplug.contacts[0].name, "Test contact");
+  assert.equal(saved.codeplug.networks[0].name, "Test network");
   assert.equal(draft.dirty, true);
   assert.equal(draft.staged({ stage_id: "s1", base_revision: token(2), validation: { valid: true } }, generation), true);
   draft.changed();
@@ -46,13 +46,12 @@ test("reference checks prevent hidden cascade deletion and keep stable IDs indep
   assert.deepEqual(referencesTo(document, "folders", "work"), ["Talkgroup Test group"]);
   assert.deepEqual(referencesTo(document, "talkgroups", "group"), ["Scanlist Test scan"]);
   assert.deepEqual(referencesTo(document, "gateways", "gateway"), []);
-  document.codeplug.contacts[0].target = { kind: "external", gateway: "gateway", number: "12" };
-  assert.deepEqual(referencesTo(document, "gateways", "gateway"), ["Contact Test contact"]);
-  const contact = newRecord("contacts", document, "external");
-  assert.equal(contact.target.gateway, "gateway");
-  const id = contact.id;
-  contact.name = "Renamed";
-  assert.equal(contact.id, id);
+  assert.equal(Object.hasOwn(document.codeplug, "contacts"), false);
+  assert.throws(() => newRecord("contacts", document), /not a versioned/);
+  const gateway = newRecord("gateways", document);
+  const id = gateway.id;
+  gateway.name = "Renamed";
+  assert.equal(gateway.id, id);
 });
 
 test("numeric controls reject blank required values, fractions, overflow and malformed lists", () => {

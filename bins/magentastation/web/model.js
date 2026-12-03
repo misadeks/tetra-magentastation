@@ -49,7 +49,7 @@ export const domains = [
   { id: "folders", title: "Folders", singular: "folder", description: "Organize talkgroups without tying them to an RF frequency." },
   { id: "talkgroups", title: "Talkgroups", singular: "talkgroup", description: "Stable IDs preserve references when names or display order change." },
   { id: "scanlists", title: "Scanlists", singular: "scanlist", description: "Program group membership here. Startup policy and current radio affiliations are separate." },
-  { id: "contacts", title: "Contacts", singular: "contact", description: "Individual ISSI or an external number through a programmed gateway." },
+  { id: "contacts", title: "Contacts", description: "The station's shared address book. Saved separately from radio settings." },
   { id: "gateways", title: "Gateways", singular: "gateway", description: "External contacts reference these gateway subscriber identities and optional prefixes." },
   { id: "startup", title: "Startup policy", description: "Choose the power-on home selection or last valid setting. Current calls and PTT are never restored." },
   { id: "subscriber", title: "Subscriber", description: "Device-local subscriber identity and supported registration policy. Not part of ordinary portable codeplug export." },
@@ -142,6 +142,7 @@ export function singletonFields(domain, document) {
 
 export function newRecord(domain, document, variant = null) {
   const rows = document.codeplug[domain];
+  if (!Array.isArray(rows)) throw new Error("This is not a versioned codeplug record.");
   const order = rows.reduce((max, row) => Math.max(max, row.order), 0);
   const id = `${domain.replaceAll("_", "-")}-${crypto.randomUUID()}`;
   const base = { id, name: "", order: Math.min(4294967295, order + 10) };
@@ -151,9 +152,6 @@ export function newRecord(domain, document, variant = null) {
     case "talkgroups": return { ...base, gssi: 1, folder: null, class_of_usage_hint: null };
     case "scanlists": return { ...base, talkgroups: [] };
     case "gateways": return { ...base, gateway_issi: 1, prefix: null };
-    case "contacts": return { ...base, callsign: null, target: variant === "external"
-      ? { kind: "external", gateway: document.codeplug.gateways[0]?.id || "", number: "" }
-      : { kind: "issi", issi: 1 } };
     case "frequency_lists": return { ...base, dwell_ms_hint: 1000, source: variant === "range"
       ? { kind: "range", band: 4, start_carrier: 0, stop_carrier: 0, step: 1, offsets_hz: [0] }
       : { kind: "list", frequencies_hz: [] } };
@@ -240,9 +238,6 @@ export function referencesTo(document, domain, id) {
   }
   if (domain === "scanlists") add(cp.startup.enabled_scanlists.includes(id), "Startup scanlists");
   if (domain === "frequency_lists") add(cp.acquisition.includes(id), "Acquisition order");
-  if (domain === "gateways") for (const contact of cp.contacts) {
-    add(contact.target.kind === "external" && contact.target.gateway === id, `Contact ${contact.name || contact.id}`);
-  }
   const home = startupHome(document);
   const startupLabel = cp.startup.choice.mode === "last_valid" ? "Startup fallback" : "Startup home";
   if (domain === "folders") add(home.folder === id, startupLabel);

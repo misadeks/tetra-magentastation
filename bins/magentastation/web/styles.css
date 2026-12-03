@@ -540,3 +540,16 @@ html { scroll-padding-top: calc(var(--app-header-height,78px) + 10px); }
   .members { overflow-y: auto; }
   .section-links a { font-size: .875rem; min-height: 42px; }
 }
+.contacts-page h1 { overflow-wrap: anywhere; }
+.contact-list-tools { display: flex; gap: .75rem; margin-bottom: .5rem; }
+.contact-list-tools input { flex: 1; min-width: 0; }
+.contact-list { max-height: 65vh; overflow-y: auto; overscroll-behavior: contain; }
+.contact-list-row { display: flex; align-items: center; gap: 1rem; padding: .6rem 1rem; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+.contact-open { flex: 1 1 12rem; text-align: left; overflow-wrap: anywhere; }
+.contact-form-surface { margin-bottom: 1rem; }
+.contact-imports { margin-top: 1.5rem; }
+.contact-imports li { padding: .4rem 0; overflow-wrap: anywhere; }
+@media (max-width: 760px) {
+  .contact-list-tools { flex-wrap: wrap; }
+  .contact-list-tools input { flex-basis: 100%; }
+}

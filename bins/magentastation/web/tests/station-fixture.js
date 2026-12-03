@@ -19,7 +19,6 @@ export function fixtureDocument() {
       startup: { attach_talkgroups: [], raw_attach_groups: [], enabled_scanlists: [],
         choice: { mode: "programmed", home: { talkgroup: null, folder: null, scanlist: null } } },
       gateways: [{ id: "gateway", name: "Test gateway", order: 0, gateway_issi: 8000002, prefix: null }],
-      contacts: [{ id: "contact", name: "Test contact", order: 0, callsign: null, target: { kind: "issi", issi: 100002 } }],
       features: { home_display: { enabled: false, pid: 130 } }, legacy: { carrier_hints: [] },
     },
   };
@@ -60,6 +59,13 @@ export function fixtureHealth() {
 export function fixtureOperator() {
   return { version: 1, state: { selected_talkgroup: null, selected_contact: null, selected_folder: null, enabled_scanlists: [], manual_talkgroups: [], selection_mode: "automatic" } };
 }
+export function fixtureContacts() {
+  return [
+    { contact: { id: "contact", name: "Test contact", callsign: null, target: { kind: "issi", issi: 100002 } }, version: 1 },
+    { contact: { id: "external", name: "Desk number", callsign: null, target: { kind: "external", gateway: "gateway", number: "1234" } }, version: 1 },
+    { contact: { id: "unavailable", name: "Old gateway contact", callsign: null, target: { kind: "external", gateway: "removed", number: "5678" } }, version: 1 },
+  ];
+}
 export const fixtureTime = { boot_id: "fixture-boot", monotonic_ms: 120, utc_ms: null, clock_quality: "unknown" };
 export function fixtureMessages() {
   return [
@@ -81,6 +87,11 @@ export async function installStationFixture(page, name) {
     messages: fixtureMessages(), calls: fixtureCalls(),
     sequence: 0,
     storageFault: false, engineWarnings: [],
+    allowInitialize: false, engineStopped: false,
+    contacts: new Map(fixtureContacts().map((record) => [record.contact.id, record])),
+    contactScope: { store_id: "test-store", recovery_epoch: "test-epoch" },
+    documents: new Map([[token(1).revision_id, structuredClone(document)]]),
+    operator: fixtureOperator(),
   };
   fixture.messages.push({
     id: "fixture-unmatched-report", sequence: 3, version: 1, direction: "incoming", is_read: false, deleted: false, outbox: null,
@@ -91,13 +102,14 @@ export async function installStationFixture(page, name) {
   await page.routeWebSocket("**/ms", (socket) => {
     fixture.socket = socket;
     fixture.sequence = 0;
-    fixture.notify = (event = "configuration") => socket.send(JSON.stringify({ type: "event", sequence: ++fixture.sequence, event, payload: {} }));
+    fixture.notify = (event = "configuration", payload = {}) => socket.send(JSON.stringify({ type: "event", sequence: ++fixture.sequence, event, payload }));
     socket.onMessage((raw) => {
       const request = JSON.parse(raw);
       fixture.requests.push(request);
       const send = (value) => socket.send(JSON.stringify(value));
       const status = () => {
         const result = fixtureStatus(); result.engine.active = fixture.active; result.engine.warnings = fixture.engineWarnings;
+        if (fixture.engineStopped) result.engine.state = "stopped";
         if (fixture.storageFault) {
           result.storage = { state: "unavailable", reason: "Test store failed integrity validation", heads: null };
           result.engine.state = "stopped"; result.engine.active = null; result.engine.reason = "Storage unavailable";
@@ -111,14 +123,28 @@ export async function installStationFixture(page, name) {
       }
       let result;
       const error = (code, message, details) => send({ type: "response", id: request.id, error: { code, message, details } });
+      const currentScope = (scope) => scope?.store_id === fixture.contactScope.store_id && scope?.recovery_epoch === fixture.contactScope.recovery_epoch;
+      const contactRoute = (contact) => {
+        const program = fixture.documents.get((fixture.active?.revision || fixture.boot).revision_id);
+        return contact.target.kind === "external" && !program?.codeplug.gateways.some((gateway) => gateway.id === contact.target.gateway)
+          ? { code: "route_unavailable", message: "The active setup does not have this gateway." } : null;
+      };
       switch (request.op) {
         case "host.status": result = status(); break;
         case "host.health": result = fixtureHealth(); result.storage = status().storage; result.engine = status().engine; break;
         case "host.bootstrap": result = { schema_version: 1, bind: "127.0.0.1", port: 9100, editor_enabled: true, authentication_configured: true, tls_configured: false, hardware: fixtureStatus().hardware }; break;
-        case "operator.read": result = fixtureOperator(); break;
+        case "store.initialize":
+          if (!fixture.allowInitialize) { error("conflict", "Existing files are never replaced."); return; }
+          fixture.saved = structuredClone(request.args.document); fixture.revision = token(++fixture.revisionNumber);
+          fixture.documents.set(fixture.revision.revision_id, structuredClone(fixture.saved));
+          fixture.boot = fixture.revision; fixture.storageFault = false; fixture.engineStopped = true; fixture.active = null; fixture.allowInitialize = false;
+          result = { heads: { saved: fixture.revision, boot_selected: fixture.boot }, requires_engine_start: true }; break;
+        case "operator.read": result = fixture.operator; break;
         case "config.read":
           if (fixture.storageFault) { error("store_unavailable", "Test store failed integrity validation"); return; }
-          result = { revision: fixture.revision, document: fixture.saved, boot_selected: fixture.boot, active: fixture.active, applying: null, last_good: token(1) }; break;
+          result = { revision: request.args.revision || fixture.revision,
+            document: request.args.revision ? fixture.documents.get(request.args.revision.revision_id) : fixture.saved,
+            boot_selected: fixture.boot, active: fixture.active, applying: null, last_good: token(1) }; break;
         case "config.validate": result = { valid: true, errors: [], warnings: [], restart_required: fixture.restart }; break;
         case "config.stage":
           if (fixture.conflict || !same(request.args.base_revision, fixture.revision)) { error("conflict", "Another test editor saved."); return; }
@@ -127,11 +153,43 @@ export async function installStationFixture(page, name) {
         case "config.commit":
           if (!same(request.args.expected_revision, fixture.revision)) { error("conflict", "Saved head changed."); return; }
           fixture.saved = structuredClone(fixture.staged); fixture.revision = token(++fixture.revisionNumber);
+          fixture.documents.set(fixture.revision.revision_id, structuredClone(fixture.saved));
           result = { revision: fixture.revision, document: fixture.saved }; break;
         case "config.apply":
           if (fixture.busyApply) { error("busy", "An active call prevents Apply."); return; }
           fixture.active = { ...fixture.active, revision: request.args.revision }; fixture.boot = request.args.revision;
           result = { revision: request.args.revision, operation_id: "test-apply", state: "active" }; break;
+        case "contacts.list": {
+          if (request.args.scope && !currentScope(request.args.scope)) { error("conflict", "Address book was restored."); return; }
+          const records = [...fixture.contacts.values()].sort((a, b) => a.contact.id.localeCompare(b.contact.id));
+          const start = request.args.after ? records.findIndex((record) => record.contact.id === request.args.after) + 1 : 0;
+          const rows = records.slice(start, start + Math.min(request.args.limit || 100, 2));
+          result = { scope: fixture.contactScope, contacts: rows.map((record) => ({ ...record, route_error: contactRoute(record.contact) })),
+            next: start + rows.length < records.length ? rows.at(-1).contact.id : null }; break;
+        }
+        case "contacts.get": {
+          const record = fixture.contacts.get(request.args.id);
+          if (!record) { error("invalid_request", "Contact no longer exists."); return; }
+          result = { ...record, route_error: contactRoute(record.contact) }; break;
+        }
+        case "contacts.save": {
+          const { contact, expected_version: expected } = request.args;
+          const record = fixture.contacts.get(contact.id);
+          if (!currentScope(request.args.scope) || (record?.version || 0) !== expected) { error("conflict", "Contact version changed."); return; }
+          const route = contactRoute(contact);
+          if (route) { error(route.code, route.message); return; }
+          result = { contact: structuredClone(contact), version: (record?.version || 0) + 1, route_error: null };
+          fixture.contacts.set(contact.id, structuredClone(result)); break;
+        }
+        case "contacts.delete": {
+          const record = fixture.contacts.get(request.args.id);
+          if (!currentScope(request.args.scope) || !record || record.version !== request.args.expected_version) { error("conflict", "Contact version changed."); return; }
+          fixture.contacts.delete(record.contact.id);
+          if (fixture.operator.state.selected_contact === record.contact.id) {
+            fixture.operator.state.selected_contact = null; fixture.operator.version++;
+          }
+          result = { scope: fixture.contactScope, id: record.contact.id, version: record.version + 1, deleted: true }; break;
+        }
         case "history.page": {
           const rows = request.args.entity === "message" ? fixture.messages : fixture.calls;
           const start = request.args.after ? rows.findIndex((row) => row.id === request.args.after.id) + 1 : 0;
@@ -168,8 +226,10 @@ export async function installStationFixture(page, name) {
               imported = { schema_version: 2, subscriber: old.subscriber || fixture.saved.subscriber,
                 legacy_seeds: old.legacy_seeds || fixture.saved.legacy_seeds, codeplug: cp };
             }
-            result = { stage_id: "fixture-import", base_revision: request.args.base_revision, document: imported,
-              validation: { valid: true, errors: [], warnings: [] }, diff: { changed_paths: ["codeplug.contacts"] }, restart_required: false,
+            const contacts = (imported.codeplug.contacts || []).map(({ order, ...contact }) => contact);
+            delete imported.codeplug.contacts;
+            result = { stage_id: "fixture-import", base_revision: request.args.base_revision, document: imported, contacts,
+              validation: { valid: true, errors: [], warnings: [] }, diff: { changed_paths: ["codeplug"] }, restart_required: false,
               import_warnings: migrated ? ["Test migration: global duplex copied to each network; hardware not installed."] : [],
               host_device: migrated ? old.device || null : null };
           } break;
@@ -180,6 +240,9 @@ export async function installStationFixture(page, name) {
       }
       send({ type: "response", id: request.id, result });
       if (request.op === "config.commit" || request.op === "config.apply") fixture.notify(request.op === "config.commit" ? "configuration" : "engine");
+      if (request.op === "contacts.save" || request.op === "contacts.delete") fixture.notify("contacts.changed", {
+        scope: fixture.contactScope, id: result.contact?.id || result.id, version: result.version, deleted: !!result.deleted,
+      });
     });
   });
   return fixture;

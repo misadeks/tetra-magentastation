@@ -14,6 +14,7 @@ const assets = new Map([
   ["/", ["index.html", "text/html"]], ["/styles.css", ["styles.css", "text/css"]],
   ["/app.js", ["app.js", "text/javascript"]], ["/api.js", ["api.js", "text/javascript"]],
   ["/model.js", ["model.js", "text/javascript"]],
+  ["/contacts.js", ["contacts.js", "text/javascript"]],
   ["/magentastation.svg", [join("..", "..", "..", "contrib", "logo", "magentastation.svg"), "image/svg+xml"]],
 ]);
 const server = createServer(async (request, response) => {
@@ -217,8 +218,33 @@ try {
       await page.getByLabel("Find folders", { exact: true }).press("Escape");
       assert.equal(await page.locator(".talkgroup-row").getAttribute("data-group-id"), createdId);
       await domain("Contacts");
+      await page.getByRole("button", { name: "Test contact", exact: true }).click();
       await page.getByLabel("Contact type", { exact: true }).selectOption("external");
+      await page.getByLabel("Gateway", { exact: true }).selectOption("gateway");
       await page.getByLabel("External number", { exact: true }).fill("1234");
+      const radioRequestsBeforeContact = fixture.requests.filter((r) => ["config.stage", "config.commit", "config.apply"].includes(r.op)).length;
+      const radioRevisionBeforeContact = structuredClone(fixture.revision);
+      await page.getByRole("button", { name: "Save contact", exact: true }).click();
+      await page.getByText("Contact saved.", { exact: true }).waitFor();
+      assert.equal(fixture.requests.filter((r) => ["config.stage", "config.commit", "config.apply"].includes(r.op)).length, radioRequestsBeforeContact);
+      assert.deepEqual(fixture.revision, radioRevisionBeforeContact);
+      assert.equal(Object.hasOwn(fixture.contacts.get("contact").contact, "order"), false);
+      await page.getByRole("button", { name: "← Back to contacts", exact: true }).click();
+      await page.getByRole("button", { name: "Load more contacts", exact: true }).click();
+      await page.getByRole("button", { name: "Old gateway contact", exact: true }).waitFor();
+      await capture("contacts");
+      await page.getByRole("button", { name: "Test contact", exact: true }).click();
+      await page.getByLabel("Name", { exact: true }).fill("Local contact draft");
+      fixture.contacts.get("contact").contact.name = "Remote contact change";
+      fixture.contacts.get("contact").version++;
+      fixture.notify("contacts.changed", { scope: fixture.contactScope, id: "contact", version: 3, deleted: false });
+      await page.getByText("This contact or the station data changed.", { exact: false }).waitFor();
+      assert.equal(await page.getByLabel("Name", { exact: true }).inputValue(), "Local contact draft");
+      assert.equal(await page.getByRole("button", { name: "Save contact", exact: true }).isEnabled(), false);
+      await page.getByRole("button", { name: "Reload contact", exact: true }).first().click();
+      await page.getByRole("button", { name: "Reload contact", exact: true }).last().click();
+      await page.getByRole("heading", { name: "Remote contact change", exact: true }).waitFor();
+      await page.getByRole("button", { name: "← Back to contacts", exact: true }).click();
       await domain("Frequencies");
       await page.getByLabel("Acquisition source", { exact: true }).selectOption("range");
       await page.getByLabel("First carrier", { exact: true }).waitFor();
@@ -236,10 +262,10 @@ try {
       assert.deepEqual(fixture.saved.subscriber, fixtureDocument().subscriber);
       assert.deepEqual(fixture.saved.codeplug.scanlists[0].talkgroups, ["group"], "moving folders must preserve scanlist references");
       assert.deepEqual(fixture.saved.codeplug.startup.attach_talkgroups, []);
-      assert.deepEqual(fixture.saved.codeplug.contacts[0].target, { kind: "external", gateway: "gateway", number: "1234" });
-      assert.equal(fixture.saved.codeplug.contacts[0].id, "contact");
+      assert.deepEqual(fixture.contacts.get("contact").contact.target, { kind: "external", gateway: "gateway", number: "1234" });
+      assert.equal(Object.hasOwn(fixture.saved.codeplug, "contacts"), false);
       const importedDocument = structuredClone(fixture.saved);
-      importedDocument.codeplug.contacts[0].name = "Imported contact";
+      importedDocument.codeplug.networks[0].name = "Imported network";
       const beforeImport = fixture.requests.filter((r) => r.op === "config.commit").length;
       await page.getByLabel("Open codeplug file", { exact: true }).setInputFiles({
         name: "test-station.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(importedDocument)),
@@ -316,7 +342,7 @@ try {
       await page.getByLabel("Open codeplug file", { exact: true }).setInputFiles({
         name: "old-station.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(oldStation)),
       });
-      await page.getByText("Old hardware settings are migration data only", { exact: false }).waitFor();
+      await page.getByText("Old hardware settings were not installed.", { exact: false }).waitFor();
       assert.equal(fixture.requests.filter((r) => r.op === "maintenance.import").at(-1).args.format, "station_v1_json");
       assert.equal((await page.locator("#content").innerText()).includes("test-import-selector-not-host-hardware"), false);
       const migratedStation = await exportDraft();
@@ -349,8 +375,9 @@ try {
       assert.deepEqual(fixture.saved.codeplug.startup.choice, { mode: "last_valid", fallback: { folder: null, scanlist: "scan", talkgroup: "group" } });
       const commits = fixture.requests.filter((r) => r.op === "config.commit").length;
       fixture.saved = structuredClone(fixture.saved);
-      fixture.saved.codeplug.contacts[0].name = "Another editor";
+      fixture.saved.codeplug.networks[0].name = "Another editor";
       fixture.revision = token(++fixture.revisionNumber);
+      fixture.documents.set(fixture.revision.revision_id, structuredClone(fixture.saved));
       await page.getByRole("link", { name: "Status & health", exact: true }).click();
       await page.getByRole("heading", { name: "Station overview", exact: true }).waitFor();
       await page.getByRole("button", { name: "Refresh status", exact: true }).click();
@@ -480,6 +507,24 @@ try {
       await page.getByText("An unavailable database is not proof of a first installation.", { exact: false }).waitFor();
       assert.equal(await page.getByRole("button", { name: "Initialize from document", exact: true }).count(), 0);
       assert.equal(fixture.requests.some((r) => r.op === "store.initialize"), false);
+      const setup = page.locator("details").filter({ has: page.locator("summary").getByText("New station setup", { exact: true }) });
+      await setup.locator("summary").click();
+      await page.getByLabel("New station JSON", { exact: true }).setInputFiles({
+        name: "new-station.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(fixtureDocument())),
+      });
+      await page.getByRole("button", { name: "Create new station store", exact: true }).click();
+      await page.getByRole("button", { name: "Cancel", exact: true }).click();
+      assert.equal(fixture.requests.some((r) => r.op === "store.initialize"), false, "cancel must not initialize");
+      await page.getByRole("button", { name: "Create new station store", exact: true }).click();
+      await page.getByRole("button", { name: "Create new store", exact: true }).click();
+      await page.getByText("New station setup was not confirmed.", { exact: false }).waitFor();
+      assert.equal(fixture.storageFault, true);
+      fixture.allowInitialize = true;
+      await page.getByRole("button", { name: "Create new station store", exact: true }).click();
+      await page.getByRole("button", { name: "Create new store", exact: true }).click();
+      await page.getByText("Station store created. The radio has not been started.", { exact: false }).waitFor();
+      assert.equal(fixture.engineStopped, true);
+      assert.equal(fixture.requests.some((r) => r.op === "engine.start"), false);
       fixture.storageFault = false;
     }
     await capture("maintenance");

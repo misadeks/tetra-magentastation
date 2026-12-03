@@ -1,4 +1,5 @@
 import { StationApi, StationError, explainError, writeConfiguration } from "./api.js";
+import { AddressBook } from "./contacts.js";
 import {
   Draft, clone, domains, getPath, setPath, recordFields, singletonFields,
   newRecord, ordered, referencesTo, parseField, sameRevision, revisionLabel, revisionDetail,
@@ -32,6 +33,13 @@ let refreshInFlight = false;
 const sectionMedia = window.matchMedia("(max-width: 900px)");
 let returnSectionFocus = true;
 let focusSectionContent = false;
+const addressBook = new AddressBook(api, {
+  el, button, heading, notice, empty, notify: setNotice, confirm: confirmAction, download: downloadJson,
+  active: () => !state.locked && state.area === "programming" && state.domain === "contacts",
+  busy: () => state.busy,
+  render: () => render(),
+  program: () => activeState()?.revision || state.saved?.boot_selected || null,
+});
 
 function focusMainContent() {
   $("#main").focus({ preventScroll: true });
@@ -193,6 +201,7 @@ async function operation(work, { draftWrite = false } = {}) {
   }
 }
 function updateActions() {
+  if (!state.locked && state.area === "programming" && state.domain === "contacts") { addressBook.syncControls(); return; }
   for (const control of document.querySelectorAll("#content input, #content select, #content textarea")) {
     control.disabled = state.busy;
   }
@@ -300,6 +309,7 @@ async function readSaved({ replace = false } = {}) {
   const result = await api.request("config.read");
   state.saved = result;
   if (!replace && draft.base && (draft.base.store_id !== result.revision.store_id || draft.base.recovery_epoch !== result.revision.recovery_epoch)) {
+    addressBook.scopeChanged = !!addressBook.scope;
     draft.conflict = true; draft.stage = null; state.acknowledgedWrite = null;
     state.lastPlan = null;
     state.historyInvalid = true; state.historyStale = true;
@@ -343,6 +353,7 @@ async function refreshStation({ config = true, operator = true } = {}) {
   return results.every((result) => result.status === "fulfilled");
 }
 function scheduleRefresh(event) {
+  if (event === "contacts.changed") return;
   if (state.busy) { state.refreshQueued = true; return; }
   if (event === "history") {
     state.historyStale = true;
@@ -352,6 +363,7 @@ function scheduleRefresh(event) {
   refreshTimer = setTimeout(async () => {
     refreshTimer = null;
     await refreshStation();
+    addressBook.programChanged();
     if (state.applyWatch) {
       if (sameRevision(activeState()?.revision, state.applyWatch.revision)) {
         const target = state.applyWatch.revision;
@@ -1242,6 +1254,7 @@ async function reloadDraft() {
 }
 function renderProgramming() {
   const domain = domains.find((item) => item.id === state.domain);
+  if (domain.id === "contacts") return addressBook.render();
   if (domain.id === "device") return renderHardwareSetup();
   const result = el("div", {}, heading(domain.title, domain.id === "talkgroups"
     ? "Manage folders and talkgroups. Edit names and identities directly." : domain.description,
@@ -1311,10 +1324,12 @@ async function importJsonFile(selected) {
     const format = legacy ? portable ? "codeplug_v1_json" : "station_v1_json" : "station_json";
     let imported = await api.request("maintenance.import", { format, document, base_revision: clone(draft.base) });
     const migrationWarnings = [...(imported.import_warnings || [])];
+    addressBook.queueImport(imported.contacts || [], selected.name);
     if (portable && legacy && imported.document?.schema_version === DOCUMENT_VERSION) {
       imported = await api.request("maintenance.import", {
         format: "station_json", document: { ...current, codeplug: imported.document.codeplug }, base_revision: clone(draft.base),
       });
+      addressBook.queueImport(imported.contacts || [], selected.name);
     }
     const validation = imported.validation;
     if (!validation?.valid) {
@@ -1328,7 +1343,8 @@ async function importJsonFile(selected) {
     location.hash = "talkgroups"; render();
     setNotice([...new Set(["File opened into the local draft only. Undo restores the previous draft; Write to station when ready.",
       ...migrationWarnings, ...(imported.import_warnings || []),
-      legacy && !portable ? "Old hardware settings are migration data only and were not installed in host TOML." : ""].filter(Boolean))].join(" "), "warning");
+      legacy && !portable ? "Old hardware settings were not installed." : "",
+      addressBook.imports.length ? "The file's contacts are waiting in Contacts. Import them there; radio Write will not save them." : ""].filter(Boolean))].join(" "), "warning");
   }, { draftWrite: true });
 }
 
@@ -1544,11 +1560,13 @@ function renderMaintenance() {
       const imported = await api.request("maintenance.import", { format: "legacy_toml", document: await file.text(), base_revision: clone(draft.base) });
       if (!imported.document) throw new StationError("protocol", "The station did not return the typed imported document for review.");
       remember(); draft.document = clone(imported.document); changed();
+      addressBook.queueImport(imported.contacts || [], file.name);
       state.fieldErrors.clear(); state.rawValues.clear();
       if (!draft.staged(imported, draft.generation)) throw new StationError("conflict", "The import base no longer matches this draft.");
       state.serverErrors = imported.validation.errors || [];
       location.hash = "talkgroups"; render();
-      setNotice((imported.import_warnings || []).join(" ") || "Legacy import loaded into the local draft. Not saved or applied.", "warning");
+      setNotice([...(imported.import_warnings || []), "Radio settings loaded into the draft.",
+        imported.contacts?.length ? "Contacts are waiting for a separate import in Contacts." : ""].filter(Boolean).join(" "), "warning");
     }, { draftWrite: true }), { "data-online": true }))));
   grid.append(surface("Configuration import & export", "Readable snapshots are not another live settings store or a database backup.", exportBody));
   grid.append(renderBackups());
@@ -1615,7 +1633,7 @@ function renderRecovery() {
     el("p", {}, "A missing, corrupt, or mismatched store must inhibit radio startup. Preserve the existing database and external binding. No recovery action below runs automatically."),
     facts([["Store state", state.status?.storage?.state, state.status?.storage?.reason]]));
   if (state.status?.storage?.state !== "ready") {
-    body.append(notice("An unavailable database is not proof of a first installation. Preserve the database, journals, backups and external binding. Initialization and filesystem provisioning require a verified local setup workflow; no reset, default replacement or initialization is offered here.", "warning"));
+    body.append(notice("An unavailable database is not proof of a first installation. Keep the existing files and backups. New station setup is only for a verified new installation, not a way to repair or replace missing data.", "warning"));
     for (const [title, op, description] of [
       ["Finalize interrupted initialization", "store.finalize_initialization", "Finalize only a pending database/binding provisioning operation that the host can validate. This does not authorize creation of an empty replacement store."],
       ["Adopt existing store", "store.adopt", "Validate and bind an existing unbound database. Do not adopt an unexpected or untrusted database. The host checks identity, schema, and recovery preconditions."],
@@ -1626,6 +1644,29 @@ function renderRecovery() {
         setNotice("The station completed the recovery operation. Inspect current status before starting the engine.", "warning");
       }), { className: "danger", "data-online": true }))));
   }
+  const setupFile = el("input", { id: "new-station-file", type: "file", accept: ".json,application/json", className: "file-input" });
+  body.append(el("details", { className: "subsection" }, el("summary", {}, "New station setup"),
+    el("p", {}, "For a verified new installation only. Supply full station version 2 JSON. The host must already have its hardware and safety limits configured. This creates a new store; it cannot replace existing files or start the radio."),
+    el("label", { for: "new-station-file" }, "New station JSON"), setupFile,
+    el("div", { className: "actions" }, button("Create new station store", () => operation(async () => {
+      const file = setupFile.files[0];
+      if (!file || file.size > 768 * 1024) throw new StationError("invalid_request", "Choose a full station JSON file no larger than 768 KiB.");
+      let document;
+      try { document = JSON.parse(await file.text()); }
+      catch { throw new StationError("invalid_request", "The selected file is not valid JSON."); }
+      if (document?.schema_version !== DOCUMENT_VERSION || !document.subscriber || !document.codeplug ||
+        Object.hasOwn(document, "device") || Object.hasOwn(document.codeplug, "contacts")) {
+        throw new StationError("invalid_request", "Supply full station version 2 JSON, without host hardware or embedded contacts. Contacts are saved separately after setup.");
+      }
+      if (!await confirmAction("Create a new station store?", "Use this only for a verified new installation. Create a new store from this file? Existing files will not be replaced. The radio will remain stopped.", "Create new store", true)) return;
+      try { await api.request("store.initialize", { document }); }
+      catch (error) {
+        setNotice(`New station setup was not confirmed. ${explainError(error)} Existing files must be kept.`, "error");
+        return;
+      }
+      await refreshStation(); addressBook.onReconnect(); render();
+      setNotice("Station store created. The radio has not been started. Import contacts separately if needed.", "success");
+    }), { "data-online": true }))));
   return surface("Database recovery", "Preserve data; use supported explicit recovery rather than reset or guessed defaults.", body);
 }
 
@@ -1695,7 +1736,12 @@ api.addEventListener("snapshot", ({ detail }) => {
   state.status = detail.status; state.health = detail.health;
   state.statusObservedAt = Date.now(); state.healthObservedAt = Date.now();
 });
-api.addEventListener("event", ({ detail }) => scheduleRefresh(detail.event));
+api.addEventListener("event", ({ detail }) => {
+  if (detail.event === "contacts.changed") {
+    addressBook.onChange(detail.payload);
+    if (detail.payload?.deleted) scheduleRefresh("operator");
+  } else scheduleRefresh(detail.event);
+});
 api.addEventListener("resync", () => {
   state.historyStale = true;
   setNotice("A live event sequence gap was detected. Refreshing authoritative status; history needs an explicit refresh.", "warning");
@@ -1717,6 +1763,7 @@ $("#auth-form").addEventListener("submit", async (event) => {
     $("#disconnect").textContent = "Lock";
     setNotice(); route();
     await refreshStation();
+    addressBook.onReconnect();
     state.loading = false; render();
     focusMainContent();
   } catch (error) {
@@ -1763,7 +1810,7 @@ window.addEventListener("keydown", (event) => {
   }
 });
 window.addEventListener("beforeunload", (event) => {
-  if (!draft.dirty && !state.fieldErrors.size) return;
+  if (!draft.dirty && !state.fieldErrors.size && !addressBook.hasUnsaved()) return;
   event.preventDefault(); event.returnValue = "";
 });
 setInterval(() => {
