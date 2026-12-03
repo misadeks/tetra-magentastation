@@ -619,6 +619,32 @@ impl Store {
         self.message(id)
     }
 
+    /// Settle invalid host-owned queued work without creating RF attempt evidence.
+    /// The caller must report `reason`; only the terminal state/time is persisted here.
+    pub fn reject_queued(&mut self, id: &str, reason: &str, observed: &EventTime) -> Result<MessageRecord> {
+        validate_reason(reason)?;
+        validate_time(observed)?;
+        let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let state: String = tx
+            .query_row("SELECT state FROM outbox WHERE message_id=?", [id], |row| row.get(0))
+            .optional()?
+            .ok_or(Error::NotFound)?;
+        if state == "admission_rejected" {
+            drop(tx);
+            return self.message(id);
+        }
+        if tx.execute(
+            "UPDATE outbox SET state='admission_rejected',updated=? WHERE message_id=? AND state='queued'",
+            params![encode(observed)?, id],
+        )? != 1
+        {
+            return Err(Error::TooLate);
+        }
+        bump_message(&tx, id)?;
+        tx.commit()?;
+        self.message(id)
+    }
+
     pub fn queued_outgoing(&self, limit: u16) -> Result<Vec<MessageRecord>> {
         check_limit(limit)?;
         let ids = self

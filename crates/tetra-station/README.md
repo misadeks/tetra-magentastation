@@ -143,6 +143,12 @@ engine generation is rejected for remote-report tracking rather than guessed.
 No exactly-once over-the-air claim follows from durable local deduplication.
 An exhausted per-message attempt budget rejects retry in the same transaction,
 without advancing state/version/journal or inserting an undispatchable queued item.
+The host can settle invalid legacy queued work with `reject_queued`: it atomically
+persists `admission_rejected` plus a version/journal update without allocating an
+RF attempt or inventing a bearer result/handle, even when the attempt budget is
+already exhausted. Dispatch that acquired custody first returns `TooLate`.
+The method validates the bounded diagnostic reason; the host must return/broadcast
+that reason because this attempt-free rejection persists only terminal state/time.
 
 `messages_page`/`calls_page` use a bounded keyset and store/epoch/dataset boundary.
 Capture the boundary journal high-water mark, finish paging, then request

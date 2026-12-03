@@ -110,6 +110,65 @@ fn exhausted_attempt_retry_is_rejected_without_mutating_or_blocking_later_messag
 }
 
 #[test]
+fn rejecting_legacy_poisoned_queued_work_needs_no_attempt_or_forged_radio_evidence() {
+    let (dir, mut store) = setup();
+    let exhausted = store.submit_outgoing(&submission(&store), &body()).unwrap();
+    for index in 0..16 {
+        if index != 0 {
+            store.queue_retry(&exhausted.id, true, &time()).unwrap();
+        }
+        let attempt = store.begin_dispatch(&exhausted.id, &time(), "g").unwrap();
+        store
+            .record_dispatch_unknown(&attempt.id, "handoff evidence lost", &time())
+            .unwrap();
+    }
+    let next_key = SubmissionKey {
+        key: "after-poisoned".into(),
+        ..submission(&store)
+    };
+    let next = store.submit_outgoing(&next_key, &body()).unwrap();
+    let attempts = serde_json::to_value(store.attempts(&exhausted.id).unwrap()).unwrap();
+    drop(store);
+    // Reproduce an already-persisted queued row written before retry budget validation.
+    let db = dir.path().join("station.db");
+    let connection = rusqlite::Connection::open(&db).unwrap();
+    connection
+        .execute("UPDATE outbox SET state='queued' WHERE message_id=?", [&exhausted.id])
+        .unwrap();
+    drop(connection);
+    let mut store = Store::open(&db, &dir.path().join("binding")).unwrap();
+    assert_eq!(store.queued_outgoing(1).unwrap()[0].id, exhausted.id);
+    let cursor = store.sync_status().unwrap().head;
+    let old_version = store.message(&exhausted.id).unwrap().version;
+    let rejected = store
+        .reject_queued(&exhausted.id, "message attempt budget exhausted", &time())
+        .unwrap();
+    assert_eq!(rejected.outbox.unwrap().state, OutboxState::AdmissionRejected);
+    assert_eq!(rejected.version, old_version + 1);
+    assert_eq!(serde_json::to_value(store.attempts(&exhausted.id).unwrap()).unwrap(), attempts);
+    let changes = store.changes(&cursor, 10).unwrap();
+    assert_eq!(changes.entries.len(), 1);
+    assert_eq!(changes.entries[0].id, exhausted.id);
+    assert_eq!(
+        store.reject_queued(&exhausted.id, "same rejection", &time()).unwrap().version,
+        old_version + 1
+    );
+    assert_eq!(store.sync_status().unwrap().head, changes.next);
+    let queued = store.queued_outgoing(1).unwrap();
+    assert_eq!(queued[0].id, next.id);
+    store.begin_dispatch(&next.id, &time(), "g").unwrap();
+    let before_race = serde_json::to_value(store.message(&next.id).unwrap()).unwrap();
+    assert!(matches!(store.reject_queued(&next.id, "too late", &time()), Err(Error::TooLate)));
+    assert_eq!(serde_json::to_value(store.message(&next.id).unwrap()).unwrap(), before_race);
+    drop(store);
+    let reopened = Store::open(&db, &dir.path().join("binding")).unwrap();
+    assert_eq!(
+        reopened.message(&exhausted.id).unwrap().outbox.unwrap().state,
+        OutboxState::AdmissionRejected
+    );
+}
+
+#[test]
 fn admission_local_result_and_peer_reports_are_different_evidence() {
     let (_dir, mut store) = setup();
     let message = store.submit_outgoing(&submission(&store), &body()).unwrap();
