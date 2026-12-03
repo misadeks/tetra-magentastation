@@ -16,7 +16,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tetra_station::{Error, RevisionToken, StationDocument, Store, TargetProfile, bootstrap::HostConfig, compile, store::ApplySelection};
+use tetra_station::{Error, RevisionToken, StationDocument, Store, TargetProfile, bootstrap::HostConfig, store::ApplySelection};
 
 #[cfg(test)]
 #[path = "api_tests.rs"]
@@ -255,56 +255,55 @@ impl Worker {
         }
     }
 
-    fn target(&self, revision: &RevisionToken, operation_id: String) -> Result<Target, ApiError> {
+    fn target(&self, revision: &RevisionToken, operation_id: String) -> Result<(Target, tetra_station::shared::OperatorState), ApiError> {
         let document = self.store()?.read_revision(revision).map_err(storage_error)?;
-        let compiled = compile(&document, &self.target).map_err(storage_error)?;
-        let intent = self
-            .current_intent
-            .as_ref()
-            .map(|state| runtime_intent(&document, state))
-            .transpose()?;
-        Ok(Target {
-            revision: serde_json::to_value(revision).map_err(|_| ApiError::new("internal", "cannot encode revision"))?,
-            engine_toml: compiled.engine_toml,
-            fingerprint: compiled.engine_fingerprint,
-            operation_id,
-            intent,
-        })
+        let device = self.config.device.as_ref().ok_or_else(|| {
+            ApiError::new(
+                "engine_unavailable",
+                "host TOML has no device configuration; explicitly provision hardware before engine startup",
+            )
+        })?;
+        let effective = if let Some(current) = &self.current_intent {
+            tetra_station::materialize_with_intent(&document, &self.target, device, current)
+        } else {
+            let remembered = self.store()?.operator_state().map_err(storage_error)?;
+            tetra_station::materialize_engine(&document, &self.target, device, Some(&remembered.state))
+        }
+        .map_err(storage_error)?;
+        let intent = runtime_intent(&document, &effective.startup_operator)?;
+        Ok((
+            Target {
+                revision: serde_json::to_value(revision).map_err(|_| ApiError::new("internal", "cannot encode revision"))?,
+                engine_toml: effective.engine_toml,
+                settings: effective.engine_settings,
+                network_duplex: effective.network_duplex,
+                warnings: effective.warnings,
+                operation_id,
+                intent: Some(intent),
+            },
+            effective.startup_operator,
+        ))
     }
 
     fn start_boot(&mut self) -> ApiResult {
         let heads = self.store()?.heads().map_err(storage_error)?;
-        if self.current_intent.is_none() {
-            let record = self.store()?.operator_state().map_err(storage_error)?;
-            let document = self.store()?.read_revision(&heads.boot_selected).map_err(storage_error)?;
-            let intent = if record.state.resume_on_cold_boot {
-                record.state.clone()
-            } else {
-                tetra_station::shared::OperatorState {
-                    enabled_scanlists: document.codeplug.startup.enabled_scanlists.clone(),
-                    ..Default::default()
-                }
-            };
-            runtime_intent(&document, &intent)?;
-            if intent != record.state {
-                self.store_mut()?
-                    .update_operator(record.version, &intent, &document)
-                    .map_err(storage_error)?;
-            }
-            self.current_intent = Some(intent);
-        }
-        let selection = match self.store()?.applying().map_err(storage_error)? {
+        let pending = self.store()?.applying().map_err(storage_error)?;
+        let revision = pending
+            .as_ref()
+            .map_or_else(|| heads.boot_selected.clone(), |selection| selection.revision.clone());
+        let operation_id = pending
+            .as_ref()
+            .map_or_else(|| uuid::Uuid::new_v4().to_string(), |selection| selection.operation_id.clone());
+        let (target, intent) = self.target(&revision, operation_id.clone())?;
+        let selection = match pending {
             Some(selection) => selection,
-            None => {
-                let id = uuid::Uuid::new_v4().to_string();
-                self.store_mut()?.select_apply(&heads.boot_selected, &id).map_err(storage_error)?
-            }
+            None => self.store_mut()?.select_apply(&revision, &operation_id).map_err(storage_error)?,
         };
-        let target = self.target(&selection.revision, selection.operation_id.clone())?;
-        self.service
-            .supervisor
-            .start(target)
-            .map_err(|e| ApiError::new("engine_unavailable", e))?;
+        if let Err(reason) = self.service.supervisor.start(target) {
+            self.store_mut()?.fail_apply(&selection).map_err(storage_error)?;
+            return Err(ApiError::new("engine_unavailable", reason));
+        }
+        self.current_intent = Some(intent);
         Ok(json!({"revision":selection.revision,"operation_id":selection.operation_id,"state":"applying"}))
     }
 
@@ -323,11 +322,19 @@ impl Worker {
                 }
                 let result = (|| {
                     let revision: RevisionToken = decode(target.revision.clone())?;
+                    if let Some(intent) = self.current_intent.clone() {
+                        let record = self.store()?.operator_state().map_err(storage_error)?;
+                        if record.state != intent {
+                            let document = self.store()?.read_revision(&revision).map_err(storage_error)?;
+                            self.store_mut()?
+                                .update_operator(record.version, &intent, &document)
+                                .map_err(storage_error)?;
+                        }
+                    }
                     self.store_mut()?.pin_engine_revision(Some(&revision)).map_err(storage_error)?;
                     let selection = ApplySelection {
                         operation_id: target.operation_id,
                         revision,
-                        engine_fingerprint: target.fingerprint,
                     };
                     self.store_mut()?.record_initialized(&selection).map_err(storage_error)?;
                     Ok::<_, ApiError>(())
@@ -376,7 +383,6 @@ impl Worker {
                             && serde_json::to_value(&selection.revision)
                                 .map_err(|_| ApiError::new("internal", "cannot encode activation"))?
                                 == activation.identity.revision
-                            && selection.engine_fingerprint == activation.identity.engine_fingerprint
                         {
                             self.store_mut()?.fail_apply(&selection).map_err(storage_error)?;
                         }
@@ -485,17 +491,31 @@ impl Worker {
     }
 
     fn validation(&self, document: &StationDocument) -> Value {
-        match compile(document, &self.target) {
-            Ok(compiled) => {
+        let Some(device) = &self.config.device else {
+            return json!({"valid":false,"errors":[{"path":"$host.device",
+                "message":"host hardware settings are missing; configure a device or choose backend None before saving"}],
+                "warnings":[],"restart_required":null});
+        };
+        let compiled = tetra_station::materialize_engine(document, &self.target, device, self.current_intent.as_ref());
+        match compiled {
+            Ok(effective) => {
                 let state = self.service.supervisor.snapshot();
-                let digest = state.active.as_ref().and_then(|active| active["engine_fingerprint"].as_str());
-                json!({"valid":true,"errors":[],"warnings":compiled.warnings,
-                    "engine_fingerprint":compiled.engine_fingerprint,
-                    "restart_required":state.state!="ready"||digest!=Some(compiled.engine_fingerprint.as_str())})
+                json!({"valid":true,"errors":[],"warnings":effective.warnings,
+                    "restart_required":!state.matches_settings(&effective.engine_settings)})
             }
             Err(error) => json!({"valid":false,"errors":[{"path":"$","message":storage_error(error).message}],
-                "warnings":[],"engine_fingerprint":null,"restart_required":null}),
+                "warnings":[],"restart_required":null}),
         }
+    }
+
+    fn validate_for_write(&self, document: &StationDocument) -> ApiResult {
+        let validation = self.validation(document);
+        if validation["valid"] != true {
+            let mut error = ApiError::new("validation_failed", "candidate could not be compiled");
+            error.details = Some(json!({"validation":validation}));
+            return Err(error);
+        }
+        Ok(validation)
     }
 
     fn stage(&mut self, session: &str, document: StationDocument, base: RevisionToken) -> ApiResult {
@@ -503,12 +523,7 @@ impl Worker {
         if current != base {
             return Err(ApiError::new("conflict", "stage base is not the current saved revision"));
         }
-        let validation = self.validation(&document);
-        if validation["valid"] != true {
-            let mut error = ApiError::new("validation_failed", "candidate could not be compiled");
-            error.details = Some(json!({"validation":validation}));
-            return Err(error);
-        }
+        let validation = self.validate_for_write(&document)?;
         self.stages.retain(|_, stage| stage.session != session);
         if self.stages.len() >= 16 {
             return Err(ApiError::new("busy", "stage capacity reached"));
@@ -549,9 +564,8 @@ impl Worker {
             return Err(ApiError::new("busy", "an engine lifecycle operation is already in progress"));
         }
         let id = uuid::Uuid::new_v4().to_string();
-        let target = self.target(&args.revision, id.clone())?;
-        let same = engine.state == "ready"
-            && engine.active.as_ref().and_then(|active| active["engine_fingerprint"].as_str()) == Some(&target.fingerprint);
+        let (target, intent) = self.target(&args.revision, id.clone())?;
+        let same = engine.matches_settings(&target.settings);
         if !same && engine.state == "ready" {
             self.service
                 .supervisor
@@ -572,6 +586,7 @@ impl Worker {
                 return Err(ApiError::new("engine_unavailable", reason));
             }
         }
+        self.current_intent = Some(intent);
         self.refresh_storage();
         self.service.broadcast("configuration", self.service.status());
         Ok(json!({"revision":args.revision,"operation_id":id,"state":if same{"active"}else{"applying"}}))
@@ -631,6 +646,7 @@ impl Worker {
                     return Err(ApiError::new("conflict", "commit revision differs from stage base"));
                 }
                 let document = stage.document.clone();
+                self.validate_for_write(&document)?;
                 let target = self.target.clone();
                 let revision = self
                     .store_mut()?
@@ -683,6 +699,7 @@ impl Worker {
             }
             "store.initialize" => {
                 let document = decode::<DocumentArgs>(args)?.document;
+                self.validate_for_write(&document)?;
                 if self.store.is_some() {
                     return Err(ApiError::new("conflict", "station is already initialized"));
                 }
@@ -709,6 +726,7 @@ impl Worker {
             }
             "store.resume_initialization" => {
                 let document = decode::<DocumentArgs>(args)?.document;
+                self.validate_for_write(&document)?;
                 if self.store.is_some() {
                     return Err(ApiError::new("conflict", "station is already open"));
                 }
@@ -737,6 +755,7 @@ impl Worker {
                     document: String,
                 }
                 let imported = tetra_station::import_legacy(&decode::<Args>(args)?.document).map_err(storage_error)?;
+                self.validate_for_write(&imported.document)?;
                 if self.store.is_some() {
                     return Err(ApiError::new("conflict", "station is already initialized"));
                 }
@@ -752,7 +771,7 @@ impl Worker {
                 );
                 self.refresh_storage();
                 Ok(
-                    json!({"heads":self.store()?.heads().map_err(storage_error)?,"document":imported.document,"warnings":imported.warnings,"requires_engine_start":true}),
+                    json!({"heads":self.store()?.heads().map_err(storage_error)?,"document":imported.document,"warnings":imported.warnings,"host_device":imported.host_device,"requires_engine_start":true}),
                 )
             }
             "maintenance.export" => {
@@ -767,10 +786,9 @@ impl Worker {
                 let document = self.store()?.read_revision(&revision).map_err(storage_error)?;
                 let result = match args.format.as_str() {
                     "station_json" => serde_json::to_value(&document).map_err(|_| ApiError::new("internal", "cannot encode station"))?,
-                    "legacy_toml" => Value::String(tetra_station::compiler::export_legacy(&document).map_err(storage_error)?.toml),
                     "codeplug_json" => serde_json::to_value(document.portable_codeplug())
                         .map_err(|_| ApiError::new("internal", "cannot encode codeplug"))?,
-                    _ => return Err(ApiError::new("invalid_request", "format must be station_json or legacy_toml")),
+                    _ => return Err(ApiError::new("invalid_request", "format must be station_json or codeplug_json")),
                 };
                 Ok(json!({"format":args.format,"document":result,"revision":revision}))
             }
@@ -783,29 +801,40 @@ impl Worker {
                     base_revision: RevisionToken,
                 }
                 let args: Args = decode(args)?;
-                let (document, warnings) = match args.format.as_str() {
-                    "station_json" => (decode::<StationDocument>(args.document)?, Vec::new()),
+                let (document, warnings, host_device) = match args.format.as_str() {
+                    "station_json" => (decode::<StationDocument>(args.document)?, Vec::new(), None),
+                    "station_v1_json" => {
+                        let import = tetra_station::migrate_document_v1(&args.document.to_string()).map_err(storage_error)?;
+                        (import.document, import.warnings, import.host_device)
+                    }
                     "legacy_toml" => {
                         let text = args
                             .document
                             .as_str()
                             .ok_or_else(|| ApiError::new("invalid_request", "legacy document must be TOML string"))?;
                         let import = tetra_station::import_legacy(text).map_err(storage_error)?;
-                        (import.document, import.warnings)
+                        (import.document, import.warnings, import.host_device)
                     }
                     "codeplug_json" => {
                         let portable: tetra_station::model::PortableCodeplug = decode(args.document)?;
-                        if portable.schema_version != 1 {
+                        if portable.schema_version != tetra_station::model::DOCUMENT_VERSION {
                             return Err(ApiError::new("validation_failed", "unsupported portable codeplug version"));
                         }
                         let mut document = self.store()?.read_revision(&args.base_revision).map_err(storage_error)?;
                         document.codeplug = portable.codeplug;
-                        (document, Vec::new())
+                        (document, Vec::new(), None)
                     }
-                    _ => return Err(ApiError::new("invalid_request", "format must be station_json or legacy_toml")),
+                    "codeplug_v1_json" => {
+                        let import = tetra_station::migrate_codeplug_v1(&args.document.to_string()).map_err(storage_error)?;
+                        let mut document = self.store()?.read_revision(&args.base_revision).map_err(storage_error)?;
+                        document.codeplug = import.codeplug;
+                        (document, import.warnings, None)
+                    }
+                    _ => return Err(ApiError::new("invalid_request", "unsupported programming import format")),
                 };
                 let mut result = self.stage(session, document, args.base_revision)?;
                 result["import_warnings"] = json!(warnings);
+                result["host_device"] = json!(host_device);
                 Ok(result)
             }
             "maintenance.backup" => {
@@ -1145,6 +1174,12 @@ impl Worker {
                 }
                 let args: Args = decode(args)?;
                 let engine = self.service.supervisor.snapshot();
+                if matches!(engine.state.as_str(), "starting" | "stopping") || engine.applying.is_some() {
+                    return Err(ApiError::new(
+                        "busy",
+                        "operator intent cannot change during an engine lifecycle operation",
+                    ));
+                }
                 let revision = match engine
                     .applying
                     .as_ref()
@@ -1160,7 +1195,6 @@ impl Worker {
                     .store_mut()?
                     .update_operator(args.expected_version, &args.state, &document)
                     .map_err(storage_error)?;
-                self.current_intent = Some(args.state);
                 self.history_changed();
                 let engine = self.service.supervisor.snapshot();
                 match self.service.supervisor.set_intent(intent) {
@@ -1170,12 +1204,14 @@ impl Worker {
                         Err(error)
                     }
                     Err(reason) => {
+                        self.current_intent = Some(args.state);
                         let mut value = json!(record);
                         value["radio_admission"] =
                             json!({"state":"pending_next_start","reason":reason,"network_affiliation_confirmed":false});
                         encode(value)
                     }
                     Ok(()) => {
+                        self.current_intent = Some(args.state);
                         let mut value = json!(record);
                         value["radio_admission"] = json!({"state":"accepted","network_affiliation_confirmed":false});
                         encode(value)

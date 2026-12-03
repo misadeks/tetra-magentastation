@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 use tetra_core::freqs::DuplexTable;
 
@@ -196,9 +197,42 @@ pub struct SharedConfig {
     cfg: Arc<RwLock<Arc<StackConfig>>>,
     /// Mutable state guarded with RwLock (write by the stack, read by others).
     state: Arc<RwLock<StackState>>,
+    network_duplex: Arc<Option<BTreeMap<(u16, u16), DuplexTable>>>,
 }
 
 impl SharedConfig {
+    /// Hosted immutable policy. None preserves explicit legacy global-table behavior.
+    pub fn with_network_duplex_policies(mut self, policies: Vec<(u16, u16, DuplexTable)>) -> Result<Self, String> {
+        if policies.len() > 4096 {
+            return Err("too many network duplex policies".into());
+        }
+        let mut tables = BTreeMap::new();
+        for (mcc, mnc, table) in policies {
+            if mcc > 1023 || mnc > 16383 || tables.insert((mcc, mnc), table).is_some() {
+                return Err("invalid or duplicate duplex-policy network".into());
+            }
+        }
+        self.network_duplex = Arc::new(Some(tables));
+        Ok(self)
+    }
+
+    pub fn has_network_duplex_policies(&self) -> bool {
+        self.network_duplex.is_some()
+    }
+
+    pub fn duplex_for_network(&self, network: Option<(u16, u16)>) -> Result<DuplexTable, String> {
+        match self.network_duplex.as_ref() {
+            None => Ok(self.config().duplex_table.clone()),
+            Some(tables) => {
+                let network = network.ok_or("received serving network is not known")?;
+                tables
+                    .get(&network)
+                    .cloned()
+                    .ok_or_else(|| format!("no programmed duplex policy for received network {}/{}", network.0, network.1))
+            }
+        }
+    }
+
     pub fn from_parts(cfg: StackConfig, state: Option<StackState>) -> Self {
         // Check config for validity before returning the SharedConfig object
         match cfg.validate() {
@@ -209,6 +243,7 @@ impl SharedConfig {
         Self {
             cfg: Arc::new(RwLock::new(Arc::new(cfg))),
             state: Arc::new(RwLock::new(state.unwrap_or_default())),
+            network_duplex: Arc::new(None),
         }
     }
 

@@ -174,11 +174,17 @@ pub enum SapMsgInner {
     TnccTxConfirm(TnccTxConfirm),
     /// Application operator result, not an ETSI-defined LMM primitive.
     LmmMleOperatorResultInd(tetra_core::control::OperatorOutcome),
+    TlmcRadioNetworkContext(crate::tlmc::RadioNetworkContext),
+    TmvTxInhibitReq,
+    TpcTxInhibitReq,
 }
 
 impl Display for SapMsgInner {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::TlmcRadioNetworkContext(_) => write!(f, "TlmcRadioNetworkContext"),
+            Self::TmvTxInhibitReq => write!(f, "TmvTxInhibitReq"),
+            Self::TpcTxInhibitReq => write!(f, "TpcTxInhibitReq"),
             SapMsgInner::LmmMleOperatorResultInd(_) => write!(f, "LmmMleOperatorResultInd"),
             // TP-SAP
             // SapMsgInner::TpUnitdataInd(_) => write!(f, "TpUnitdataInd"),

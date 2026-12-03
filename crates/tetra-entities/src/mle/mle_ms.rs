@@ -176,6 +176,18 @@ impl MleMs {
     }
 
     fn forward_control(&mut self, queue: &mut MessageQueue, actions: Vec<MleAction>) {
+        if self.config.has_network_duplex_policies() {
+            let state = self.core.state();
+            queue.push_back(SapMsg {
+                sap: Sap::TlmcSap,
+                src: TetraEntity::Mle,
+                dest: TetraEntity::Umac,
+                msg: SapMsgInner::TlmcRadioNetworkContext(tetra_saps::tlmc::RadioNetworkContext {
+                    network: state.serving_cell.map(|cell| (cell.mcc, cell.mnc)),
+                    selected: state.activate_confirmed && !state.scanning && !state.survey && !state.out_of_service,
+                }),
+            });
+        }
         for action in actions {
             let completed_camp = matches!(action, MleAction::Activate { .. })
                 .then(|| self.camp_context.take())

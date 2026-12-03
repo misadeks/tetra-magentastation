@@ -586,6 +586,7 @@ pub fn run() -> Result<(), String> {
     stream.set_read_timeout(Some(Duration::from_secs(10))).map_err(|e| e.to_string())?;
     let ToEngine::Initialize {
         engine_toml,
+        network_duplex,
         intent,
         identity,
         logging,
@@ -599,7 +600,20 @@ pub fn run() -> Result<(), String> {
     config.telemetry = None;
     config.control = None;
     let backend = format!("{:?}", config.phy_io.backend);
-    let mut config = SharedConfig::from_parts(config, None);
+    let policies = network_duplex
+        .into_iter()
+        .map(|network| {
+            let mut table = tetra_core::freqs::DuplexTable::default();
+            for (index, spacing) in network.overrides {
+                if index > 7 {
+                    return Err("invalid compiled network duplex index".to_string());
+                }
+                table.set(index, Some(spacing));
+            }
+            Ok((network.mcc, network.mnc, table))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let mut config = SharedConfig::from_parts(config, None).with_network_duplex_policies(policies)?;
     let _logs = super::logging::initialize(&logging, "radio.log")?;
     let running = Arc::new(AtomicBool::new(true));
     let signal = running.clone();

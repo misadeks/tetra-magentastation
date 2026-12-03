@@ -11,13 +11,12 @@ use std::{
 use tetra_station::{StationDocument, Store, TargetProfile, import_legacy};
 use tungstenite::{Message, WebSocket, client::IntoClientRequest};
 
-const TOKEN: &str = "offline-test-credential-not-a-real-secret";
-
 struct Fixture {
     child: Child,
     directory: PathBuf,
     port: u16,
     document: StationDocument,
+    token: String,
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
@@ -33,10 +32,14 @@ impl Fixture {
     }
 
     fn start_options(initialized: bool, tls: bool, init_timeout_ms: u64) -> Self {
+        Self::start_configured(initialized, tls, init_timeout_ms, true, |_| {})
+    }
+
+    fn start_configured(initialized: bool, tls: bool, init_timeout_ms: u64, device: bool, edit: impl FnOnce(&mut StationDocument)) -> Self {
         let directory = std::env::temp_dir().join(format!("magentastation-host-test-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&directory).unwrap();
         fs::create_dir(directory.join("backups")).unwrap();
-        let document = import_legacy(
+        let mut document = import_legacy(
             r#"
 config_version = "0.7"
 stack_mode = "Ms"
@@ -56,6 +59,7 @@ issi = 1000002
         )
         .unwrap()
         .document;
+        edit(&mut document);
         if initialized {
             drop(
                 Store::initialize(
@@ -67,7 +71,8 @@ issi = 1000002
                 .unwrap(),
             );
         }
-        fs::write(directory.join("token"), TOKEN).unwrap();
+        let token = format!("offline-test-{}", uuid::Uuid::new_v4());
+        fs::write(directory.join("token"), &token).unwrap();
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         drop(listener);
@@ -81,11 +86,13 @@ issi = 1000002
             ""
         };
         let scheme = if tls { "https" } else { "http" };
+        let device_section = if device { "[device]\nbackend = \"None\"" } else { "" };
         fs::write(
             directory.join("config.toml"),
             format!(
                 r#"
 schema_version = 1
+{device_section}
 [storage]
 database = "station.sqlite"
 binding = "station.binding"
@@ -119,6 +126,7 @@ init_timeout_ms = {init_timeout_ms}
             directory,
             port,
             document,
+            token,
         };
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -132,7 +140,27 @@ init_timeout_ms = {init_timeout_ms}
         fixture
     }
     fn connect(&self, roles: &[&str]) -> Client {
-        Client::connect(self.port, roles, TOKEN)
+        Client::connect(self.port, roles, &self.token)
+    }
+    fn restart_host(&mut self) {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+        self.child = Command::new(env!("CARGO_BIN_EXE_magentastation"))
+            .arg(self.directory.join("config.toml"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while TcpStream::connect(("127.0.0.1", self.port)).is_err() {
+            assert!(
+                self.child.try_wait().unwrap().is_none(),
+                "restarted host exited before management bind"
+            );
+            assert!(Instant::now() < deadline, "restarted host listener did not start");
+            thread::sleep(Duration::from_millis(10));
+        }
     }
     fn http(&self, path: &str, authority: &str, origin: Option<&str>) -> String {
         let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
@@ -223,6 +251,213 @@ impl Client {
             thread::sleep(Duration::from_millis(10));
         }
     }
+}
+
+#[test]
+fn missing_host_hardware_keeps_drafts_and_history_available_but_blocks_save_and_radio() {
+    let fixture = Fixture::start_configured(true, false, 3000, false, |_| {});
+    let mut editor = fixture.connect(&["management"]);
+    let bootstrap = editor.ok("host.bootstrap", json!({}));
+    assert_eq!(bootstrap["hardware"]["configured"], false);
+    assert!(bootstrap["hardware"]["device"].is_null());
+    let configuration = editor.ok("config.read", json!({}));
+    assert_eq!(configuration["document"]["schema_version"], 2);
+    assert!(configuration["document"].get("device").is_none());
+    let status = editor.ok("host.status", json!({}));
+    assert_eq!(status["hardware"], bootstrap["hardware"]);
+    assert_eq!(status["engine"]["generation"], 0);
+    assert!(status["engine"]["active"].is_null() && status["engine"]["applying"].is_null());
+    assert_eq!(editor.call("engine.start", json!({}))["error"]["code"], "engine_unavailable");
+    let validation = editor.ok("config.validate", json!({"document":configuration["document"]}));
+    assert_eq!(validation["valid"], false);
+    assert_eq!(validation["errors"][0]["path"], "$host.device");
+    assert!(validation["restart_required"].is_null());
+    editor.ok("history.sync", json!({}));
+    let stage = editor.call(
+        "config.stage",
+        json!({"document":configuration["document"],"base_revision":configuration["revision"]}),
+    );
+    assert_eq!(stage["error"]["code"], "validation_failed");
+}
+
+#[test]
+fn explicit_v1_imports_preserve_real_subscriber_and_never_adopt_imported_hardware() {
+    let fixture = Fixture::start(true);
+    let mut editor = fixture.connect(&["management"]);
+    editor.ready();
+    let before = editor.ok("config.read", json!({}));
+    let hardware = editor.ok("host.bootstrap", json!({}))["hardware"].clone();
+    let mut old = before["document"].clone();
+    old["schema_version"] = json!(1);
+    old["device"] = json!({"backend":"None","soapysdr":null});
+    old["codeplug"]["startup"].as_object_mut().unwrap().remove("choice");
+    old["codeplug"]["duplex"] = json!({"7":9_400_000});
+    for network in old["codeplug"]["networks"].as_array_mut().unwrap() {
+        network.as_object_mut().unwrap().remove("duplex");
+    }
+    assert_eq!(
+        editor.call(
+            "maintenance.import",
+            json!({
+                "format":"station_json","document":old,"base_revision":before["revision"]
+            })
+        )["error"]["code"],
+        "invalid_request"
+    );
+    let full = editor.ok(
+        "maintenance.import",
+        json!({
+            "format":"station_v1_json","document":old,"base_revision":before["revision"]
+        }),
+    );
+    assert_eq!(full["document"]["schema_version"], 2);
+    assert!(full["document"].get("device").is_none());
+    assert_eq!(full["host_device"]["backend"], "None");
+    assert!(!full["import_warnings"].as_array().unwrap().is_empty());
+    let portable = editor.ok(
+        "maintenance.import",
+        json!({
+            "format":"codeplug_v1_json","document":{"schema_version":1,"codeplug":old["codeplug"]},
+            "base_revision":before["revision"]
+        }),
+    );
+    assert!(portable["host_device"].is_null());
+    assert_eq!(portable["document"]["subscriber"], before["document"]["subscriber"]);
+    assert_eq!(portable["document"]["codeplug"]["networks"][0]["duplex"]["7"], 9_400_000);
+    assert_eq!(editor.ok("host.bootstrap", json!({}))["hardware"], hardware);
+    assert_eq!(editor.ok("config.read", json!({}))["revision"], before["revision"]);
+    let export = editor.ok("maintenance.export", json!({"format":"codeplug_json"}));
+    assert_eq!(export["document"]["schema_version"], 2);
+    assert!(export["document"].get("subscriber").is_none());
+    assert_eq!(
+        editor.call("maintenance.export", json!({"format":"legacy_toml"}))["error"]["code"],
+        "invalid_request"
+    );
+}
+
+#[test]
+fn offline_migration_refuses_a_live_host_without_stopping_management() {
+    let fixture = Fixture::start(true);
+    let mut editor = fixture.connect(&["management"]);
+    editor.ready();
+    let result = Command::new(env!("CARGO_BIN_EXE_magentastation"))
+        .arg("--migrate-store")
+        .arg(fixture.directory.join("config.toml"))
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("listener is live"));
+    editor.ok("config.read", json!({}));
+    assert!(
+        !fs::read_dir(&fixture.directory)
+            .unwrap()
+            .any(|entry| entry.unwrap().file_name().to_string_lossy().contains(".backup"))
+    );
+}
+
+#[test]
+fn startup_home_live_intent_metadata_and_cold_last_use_their_own_policies() {
+    let mut fixture = Fixture::start_configured(true, false, 3000, true, |document| {
+        let cp = &mut document.codeplug;
+        cp.folders = serde_json::from_value(json!([{"id":"folder","name":"Folder","order":0}])).unwrap();
+        cp.talkgroups = serde_json::from_value(json!([
+            {"id":"a","name":"A","order":0,"gssi":101,"folder":"folder","class_of_usage_hint":null},
+            {"id":"b","name":"B","order":1,"gssi":102,"folder":"folder","class_of_usage_hint":null},
+            {"id":"c","name":"C","order":2,"gssi":103,"folder":"folder","class_of_usage_hint":null}
+        ]))
+        .unwrap();
+        cp.scanlists = serde_json::from_value(json!([
+            {"id":"listen-a","name":"Listen A","order":0,"talkgroups":["a"]},
+            {"id":"listen-b","name":"Listen B","order":1,"talkgroups":["b"]}
+        ]))
+        .unwrap();
+        cp.startup.choice = serde_json::from_value(json!({
+            "mode":"programmed","home":{"talkgroup":"a","folder":"folder","scanlist":"listen-a"}
+        }))
+        .unwrap();
+    });
+    let mut editor = fixture.connect(&["management"]);
+    let initial = editor.ready();
+    let first = editor.ok("operator.read", json!({}));
+    assert_eq!(first["state"]["selected_talkgroup"], "a");
+    assert_eq!(first["state"]["manual_talkgroups"], json!(["a"]));
+    assert_eq!(first["state"]["enabled_scanlists"], json!(["listen-a"]));
+    let live_state = json!({
+        "selected_talkgroup":"b","selected_contact":null,"selected_folder":"folder",
+        "enabled_scanlists":["listen-b"],"manual_talkgroups":[],"selection_mode":"automatic"
+    });
+    let admitted = editor.ok("operator.update", json!({"expected_version":first["version"],"state":live_state}));
+    assert_eq!(admitted["radio_admission"]["state"], "accepted");
+    assert_eq!(admitted["radio_admission"]["network_affiliation_confirmed"], false);
+    let before = editor.ok("config.read", json!({}));
+    let mut edited = before["document"].clone();
+    edited["codeplug"]["contacts"][0]["name"] = json!("Metadata after live selection");
+    edited["codeplug"]["startup"]["choice"] = json!({
+        "mode":"programmed","home":{"talkgroup":"c","folder":"folder","scanlist":null}
+    });
+    let stage = editor.ok("config.stage", json!({"document":edited,"base_revision":before["revision"]}));
+    assert_eq!(stage["restart_required"], false);
+    let saved = editor.ok(
+        "config.commit",
+        json!({"stage_id":stage["stage_id"],"expected_revision":before["revision"]}),
+    );
+    assert_eq!(editor.ok("config.apply", json!({"revision":saved["revision"]}))["state"], "active");
+    let metadata = editor.ok("host.status", json!({}));
+    assert_eq!(metadata["engine"]["generation"], initial["engine"]["generation"]);
+    assert_eq!(metadata["engine"]["process_id"], initial["engine"]["process_id"]);
+    assert_eq!(metadata["engine"]["active"]["engine_loaded_revision"], before["revision"]);
+    assert_eq!(editor.ok("operator.read", json!({}))["state"], live_state);
+    editor.ok("engine.stop", json!({}));
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while editor.ok("host.status", json!({}))["engine"]["state"] != "stopped" {
+        assert!(Instant::now() < deadline, "engine stop deadline");
+        thread::sleep(Duration::from_millis(10));
+    }
+    editor.ok("engine.start", json!({}));
+    editor.ready();
+    assert_eq!(editor.ok("operator.read", json!({}))["state"], live_state);
+    edited["codeplug"]["startup"]["choice"] = json!({
+        "mode":"last_valid","fallback":{"talkgroup":"c","folder":"folder","scanlist":null}
+    });
+    let stage = editor.ok("config.stage", json!({"document":edited,"base_revision":saved["revision"]}));
+    let last = editor.ok(
+        "config.commit",
+        json!({"stage_id":stage["stage_id"],"expected_revision":saved["revision"]}),
+    );
+    assert_eq!(editor.ok("config.apply", json!({"revision":last["revision"]}))["state"], "active");
+    drop(editor);
+    fixture.restart_host();
+    let mut editor = fixture.connect(&["management"]);
+    editor.ready();
+    assert_eq!(editor.ok("operator.read", json!({}))["state"], live_state);
+    let active = editor.ok("config.read", json!({}));
+    let mut future = active["document"].clone();
+    future["codeplug"]["talkgroups"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|group| group["id"] != "b");
+    future["codeplug"]["scanlists"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|list| list["id"] != "listen-b");
+    let stage = editor.ok("config.stage", json!({"document":future,"base_revision":active["revision"]}));
+    let saved = editor.ok(
+        "config.commit",
+        json!({"stage_id":stage["stage_id"],"expected_revision":active["revision"]}),
+    );
+    editor.ok("config.select_startup", json!({"revision":saved["revision"]}));
+    drop(editor);
+    fixture.restart_host();
+    let mut editor = fixture.connect(&["management"]);
+    let fallback = editor.ready();
+    assert!(
+        fallback["engine"]["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|warning| warning.as_str().unwrap().contains("explicit programmed fallback selected"))
+    );
+    assert_eq!(editor.ok("operator.read", json!({}))["state"]["selected_talkgroup"], "c");
 }
 
 #[test]
@@ -449,7 +684,7 @@ fn tls_listener_requires_certificate_trust_and_uses_the_same_authenticated_api()
     let (mut socket, _) = connect(true).unwrap();
     socket
         .send(Message::Text(
-            json!({"type":"hello","version":1,"token":TOKEN,"roles":["management"]}).to_string(),
+            json!({"type":"hello","version":1,"token":fixture.token,"roles":["management"]}).to_string(),
         ))
         .unwrap();
     let welcome = Client::read(&mut socket);
@@ -498,7 +733,8 @@ fn failed_initialization_is_bounded_and_does_not_close_management() {
         "fault retry budget must be finite"
     );
     let configuration = editor.ok("config.read", json!({}));
-    assert_eq!(configuration["document"]["device"]["backend"], "None");
+    assert!(configuration["document"].get("device").is_none());
+    assert_eq!(editor.ok("host.bootstrap", json!({}))["hardware"]["device"]["backend"], "None");
     editor.ok("config.select_startup", json!({"revision":configuration["revision"]}));
     let retry = editor.ok(
         "config.apply",
@@ -648,8 +884,9 @@ fn native_control_latency_is_measured_while_management_reads_a_large_saved_docum
     for _ in 0..2 {
         let running = running.clone();
         let port = fixture.port;
+        let token = fixture.token.clone();
         workers.push(thread::spawn(move || {
-            let mut reader = Client::connect(port, &["management"], TOKEN);
+            let mut reader = Client::connect(port, &["management"], &token);
             let deadline = Instant::now() + Duration::from_secs(15);
             let mut reads = 0;
             while running.load(std::sync::atomic::Ordering::Acquire) && Instant::now() < deadline {
@@ -739,7 +976,7 @@ fn rejected_credentials_roles_and_oversized_hello_do_not_gain_authority() {
     let mut editor = fixture.connect(&["management"]);
     editor.ready();
     assert_eq!(editor.call("radio.acquire", json!({}))["error"]["code"], "forbidden");
-    for (token, oversized) in [("wrong-token", false), (TOKEN, true)] {
+    for (token, oversized) in [("wrong-token", false), (fixture.token.as_str(), true)] {
         let stream = TcpStream::connect(("127.0.0.1", fixture.port)).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         stream.set_write_timeout(Some(Duration::from_secs(3))).unwrap();

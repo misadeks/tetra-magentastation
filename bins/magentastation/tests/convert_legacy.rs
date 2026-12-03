@@ -87,10 +87,11 @@ fn hardware_is_extracted_to_host_toml_not_codeplug_or_diagnostics() {
     let input = fixture.0.join("legacy.toml");
     let output = fixture.0.join("station.json");
     let hardware = fixture.0.join("hardware.toml");
-    let source = OFFLINE.replace(
+    let mut source = OFFLINE.replace(
         "backend = \"None\"",
         "backend = \"SoapySdr\"\n[phy_io.soapysdr]\ndevice = \"driver=fixture,secret=private-hardware-value\"\nsample_rate = 600000\nppm_err = 1.5\n",
     );
+    source.push_str("\n[[frequency_list]]\nname = \"fixture-rx\"\nmode = \"List\"\nfrequencies = [439825000]\n");
     fs::write(&input, &source).unwrap();
     let result = Command::new(env!("CARGO_BIN_EXE_magentastation"))
         .args(["--convert-legacy"])

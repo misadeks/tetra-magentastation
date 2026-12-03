@@ -27,6 +27,42 @@ fn peer(service: &Service, session: &str) -> Receiver<Value> {
 }
 
 #[test]
+fn host_bootstrap_and_status_never_publish_hardware_selectors_or_private_settings() {
+    let (mut service, worker) = fixture();
+    let mut config: tetra_station::bootstrap::HostConfig = toml::from_str(include_str!("../../../../example_config/host.toml")).unwrap();
+    let mut device = tetra_station::import_legacy(include_str!("../../../../example_config/config-ms.toml"))
+        .unwrap()
+        .host_device
+        .unwrap();
+    device.soapysdr.as_mut().unwrap().selector = Some("private-selector-sentinel".into());
+    config.device = Some(device);
+    service.configure_bootstrap(&config);
+    service.supervisor.state.lock().unwrap().loaded_settings = Some(Arc::new(json!({"private":"private-settings-sentinel"})));
+    let response = service
+        .request("test".into(), "host.bootstrap".into(), json!({}))
+        .unwrap()
+        .recv()
+        .unwrap()
+        .unwrap();
+    assert_eq!(response["hardware"]["device"]["soapysdr"]["selector_configured"], true);
+    assert!(response["hardware"]["device"]["soapysdr"].get("selector").is_none());
+    let published = json!({"bootstrap":response,"status":service.status(),"health":service.health()}).to_string();
+    assert!(!published.contains("private-selector-sentinel"));
+    assert!(!published.contains("private-settings-sentinel"));
+    assert_eq!(
+        service
+            .request("test".into(), "host.bootstrap".into(), json!({"set":true}))
+            .unwrap()
+            .recv()
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "invalid_request"
+    );
+    worker.join().unwrap();
+}
+
+#[test]
 fn private_events_do_not_create_other_peers_sequence_gaps() {
     let (service, worker) = fixture();
     let a = peer(&service, "a");

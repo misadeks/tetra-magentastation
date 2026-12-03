@@ -206,7 +206,15 @@ pub(crate) fn build_ms_stack(
 
     // Add remaining components
     let lmac = LmacMs::new(cfg.clone());
-    let umac = UmacMs::new(cfg.clone());
+    let umac = if let Some(intent) = &initial_intent {
+        let mut groups = cfg.config().initial_groups().expect("host validated initial groups");
+        for group in &intent.manual_groups {
+            groups.insert(*group).expect("host validated manual affiliation");
+        }
+        UmacMs::try_new_with_initial_receive_groups(cfg.clone(), groups.as_slice()).expect("host validated initial receive groups")
+    } else {
+        UmacMs::new(cfg.clone())
+    };
     let llc = Llc::new(cfg.clone());
     let mle = MleMs::new(cfg.clone());
     let mm = {

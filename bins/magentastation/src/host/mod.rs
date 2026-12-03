@@ -31,7 +31,8 @@ pub fn run(path: &std::path::Path) -> Result<(), String> {
         config.logging.clone(),
     );
     let (requests, request_rx) = crossbeam_channel::bounded(32);
-    let service = service::Service::new(lifetime, supervisor, requests, &config.storage.database);
+    let mut service = service::Service::new(lifetime, supervisor, requests, &config.storage.database);
+    service.configure_bootstrap(&config);
     let server = server::Server::bind(&config, service.clone(), running.clone())?;
     let monitor_service = service.clone();
     let monitor_running = running.clone();
@@ -45,6 +46,7 @@ pub fn run(path: &std::path::Path) -> Result<(), String> {
                 if !monitor_running.load(Ordering::Acquire) {
                     break;
                 }
+
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
         }
@@ -65,4 +67,61 @@ pub fn run(path: &std::path::Path) -> Result<(), String> {
     voice_thread.join().map_err(|_| "speech router panicked")?;
     monitor.join().map_err(|_| "host resource monitor panicked")?;
     result
+}
+
+pub fn migrate_store(path: &std::path::Path) -> Result<(), String> {
+    use std::{
+        fs::OpenOptions,
+        net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream},
+        time::Duration,
+    };
+    let config = tetra_station::bootstrap::HostConfig::load(path).map_err(|error| error.to_string())?;
+    let bind = match config.management.bind {
+        IpAddr::V4(address) if address.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(address) if address.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        address => address,
+    };
+    if TcpStream::connect_timeout(&SocketAddr::new(bind, config.management.port), Duration::from_millis(250)).is_ok() {
+        return Err("configured management listener is live; stop the host before offline store migration".into());
+    }
+    let migration = tetra_station::Store::migrate_v1(
+        &config.storage.database,
+        &config.storage.binding,
+        &tetra_station::TargetProfile::default(),
+    )
+    .map_err(|error| error.to_string())?;
+    let mut receipt_name = migration.backup.as_os_str().to_os_string();
+    receipt_name.push(".receipt.json");
+    let receipt_path = std::path::PathBuf::from(receipt_name);
+    let result = (|| {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut receipt = options.open(&receipt_path)?;
+        serde_json::to_writer_pretty(
+            &mut receipt,
+            &serde_json::json!({
+                "schema_version":2,"backup":migration.backup,
+                "legacy_devices":migration.legacy_devices,"warnings":migration.warnings
+            }),
+        )?;
+        receipt.sync_all()?;
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })();
+    if let Err(error) = result {
+        return Err(format!(
+            "store migrated, but protected receipt could not be completed: {error}; recover legacy hardware from backup {}",
+            migration.backup.display()
+        ));
+    }
+    eprintln!(
+        "Store migrated. Backup: {}. Migration receipt: {}.",
+        migration.backup.display(),
+        receipt_path.display()
+    );
+    Ok(())
 }

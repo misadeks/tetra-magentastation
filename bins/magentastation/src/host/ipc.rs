@@ -1,4 +1,4 @@
-//! Private, bounded, generation-fenced local IPC. Never exposed as an MMI listener.
+//! Private host/radio messages, limited in size and checked against the current host and engine.
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::io::{self, Read, Write};
 use tetra_entities::{
@@ -6,8 +6,8 @@ use tetra_entities::{
     net_control::{ControlCommand, ControlResponse},
 };
 
-pub const MAX_IPC_BYTES: usize = 1 << 20;
-pub const IPC_VERSION: u16 = 1;
+pub const MAX_IPC_BYTES: usize = 4 << 20;
+pub const IPC_VERSION: u16 = 2;
 pub const SPEECH_MAX_AGE_MS: u64 = 120;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -36,7 +36,7 @@ pub struct Authenticate {
 #[serde(deny_unknown_fields)]
 pub struct EngineIdentity {
     pub revision: serde_json::Value,
-    pub engine_fingerprint: String,
+    pub operation_id: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -44,6 +44,7 @@ pub struct EngineIdentity {
 pub enum ToEngine {
     Initialize {
         engine_toml: String,
+        network_duplex: Vec<tetra_station::NetworkDuplex>,
         intent: Option<tetra_entities::net_control::channel::HostOperatorIntent>,
         identity: EngineIdentity,
         logging: tetra_station::bootstrap::LoggingConfig,

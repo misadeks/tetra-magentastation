@@ -3,6 +3,17 @@ use std::collections::VecDeque;
 use serde::Serialize;
 use tetra_core::control::{OperatorOutcome, SurveyProgress};
 
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct ServingRfState {
+    pub mcc: u16,
+    pub mnc: u16,
+    pub downlink_hz: u32,
+    pub uplink_hz: u32,
+    pub duplex_index: u8,
+    pub spacing_hz: u32,
+    pub override_applied: bool,
+}
+
 /// Mutable application state shared by MS entities.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct StackState {
@@ -16,6 +27,8 @@ pub struct StackState {
     #[serde(skip)]
     pub(crate) operator_outcomes: VecDeque<OperatorOutcome>,
     pub operator_outcomes_dropped: u64,
+    pub serving_rf: Option<ServingRfState>,
+    pub uplink_policy_error: Option<String>,
 }
 
 impl StackState {

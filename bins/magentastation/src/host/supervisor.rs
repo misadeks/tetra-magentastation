@@ -19,7 +19,9 @@ use tetra_entities::net_control::ControlCommand;
 pub struct Target {
     pub revision: Value,
     pub engine_toml: String,
-    pub fingerprint: String,
+    pub settings: Value,
+    pub network_duplex: Vec<tetra_station::NetworkDuplex>,
+    pub warnings: Vec<String>,
     pub operation_id: String,
     pub intent: Option<tetra_entities::net_control::channel::HostOperatorIntent>,
 }
@@ -36,7 +38,7 @@ impl Target {
             operation_id: self.operation_id.clone(),
             identity: ipc::EngineIdentity {
                 revision: self.revision.clone(),
-                engine_fingerprint: self.fingerprint.clone(),
+                operation_id: self.operation_id.clone(),
             },
         }
     }
@@ -58,6 +60,15 @@ pub struct EngineState {
     pub last_observation_ms: Option<u64>,
     pub last_active: Option<Value>,
     pub operator_state: Option<Value>,
+    pub warnings: Vec<String>,
+    #[serde(skip)]
+    pub loaded_settings: Option<Arc<Value>>,
+}
+
+impl EngineState {
+    pub fn matches_settings(&self, settings: &Value) -> bool {
+        self.state == "ready" && self.loaded_settings.as_deref() == Some(settings)
+    }
 }
 
 pub enum Notice {
@@ -111,7 +122,12 @@ struct Process {
     stopping_at: Option<Instant>,
     started_at: Instant,
     stop_admission: Option<(String, Sender<Result<(), String>>)>,
-    intents: std::collections::HashMap<String, Sender<Result<(), String>>>,
+    intents: std::collections::HashMap<String, PendingIntent>,
+}
+
+struct PendingIntent {
+    response: Sender<Result<(), String>>,
+    intent: tetra_entities::net_control::channel::HostOperatorIntent,
 }
 
 impl Drop for Process {
@@ -201,10 +217,11 @@ fn spawn(
             &fence,
             &ToEngine::Initialize {
                 engine_toml: target.engine_toml.clone(),
+                network_duplex: target.network_duplex.clone(),
                 intent: target.intent.clone(),
                 identity: ipc::EngineIdentity {
                     revision: target.revision.clone(),
-                    engine_fingerprint: target.fingerprint.clone(),
+                    operation_id: target.operation_id.clone(),
                 },
                 logging: logging.clone(),
             },
@@ -365,12 +382,6 @@ impl Supervisor {
                             let _ = response.send(Ok(()));
                         }
                         Action::Intent { intent, response } => {
-                            if let Some(target) = desired.as_mut() {
-                                target.intent = Some(intent.clone());
-                            }
-                            if let Some(target) = replacement.as_mut() {
-                                target.intent = Some(intent.clone());
-                            }
                             if let Some(process) = &mut process {
                                 if process.stopping_at.is_some() {
                                     let _ = response.send(Err(
@@ -379,9 +390,16 @@ impl Supervisor {
                                     continue;
                                 }
                                 let id = uuid::Uuid::new_v4().to_string();
-                                if process.intents.len() < 8 && process.writer.try_send(ToEngine::Intent { id: id.clone(), intent }).is_ok()
+                                if process.intents.len() < 8
+                                    && process
+                                        .writer
+                                        .try_send(ToEngine::Intent {
+                                            id: id.clone(),
+                                            intent: intent.clone(),
+                                        })
+                                        .is_ok()
                                 {
-                                    process.intents.insert(id, response);
+                                    process.intents.insert(id, PendingIntent { response, intent });
                                 } else {
                                     let _ = response.send(Err("host intent IPC unavailable".into()));
                                 }
@@ -417,10 +435,7 @@ impl Supervisor {
                         }
                         Action::Metadata(target, response) => {
                             let mut snapshot = state.lock().unwrap();
-                            if snapshot.state == "ready"
-                                && snapshot.active.as_ref().and_then(|active| active["engine_fingerprint"].as_str())
-                                    == Some(target.fingerprint.as_str())
-                            {
+                            if snapshot.matches_settings(&target.settings) {
                                 if let Some(active) = snapshot.active.as_mut() {
                                     active["revision"] = target.revision.clone();
                                 }
@@ -429,7 +444,9 @@ impl Supervisor {
                                 desired = Some(target);
                                 let _ = response.send(Ok(()));
                             } else {
-                                let _ = response.send(Err("metadata publication requires a live equal-fingerprint engine".into()));
+                                let _ = response.send(Err(
+                                    "metadata publication requires a live engine with unchanged radio settings".into()
+                                ));
                             }
                         }
                         _ => {}
@@ -496,7 +513,7 @@ impl Supervisor {
                             FromEngine::Ready { backend, identity }
                                 if process.stopping_at.is_none()
                                     && identity.revision == process.target.revision
-                                    && identity.engine_fingerprint == process.target.fingerprint =>
+                                    && identity.operation_id == process.target.operation_id =>
                             {
                                 let mut snapshot = state.lock().unwrap();
                                 snapshot.state = "ready".into();
@@ -504,10 +521,12 @@ impl Supervisor {
                                 snapshot.reason = None;
                                 snapshot.active = Some(json!({
                                     "revision":process.target.revision,"engine_loaded_revision":process.target.revision,
-                                    "engine_fingerprint":process.target.fingerprint,"engine_generation":generation,
+                                    "engine_generation":generation,
                                     "initialized_ms":ipc::monotonic_ms()
                                 }));
                                 snapshot.last_active = snapshot.active.clone();
+                                snapshot.loaded_settings = Some(Arc::new(process.target.settings.clone()));
+                                snapshot.warnings = process.target.warnings.clone();
                                 snapshot.applying = None;
                                 if notices
                                     .try_send(Notice::Ready {
@@ -535,12 +554,22 @@ impl Supervisor {
                                 snapshot.last_observation_ms = Some(ipc::monotonic_ms());
                             }
                             FromEngine::IntentOutcome { id, accepted, reason } => {
-                                if let Some(response) = process.intents.remove(id) {
-                                    let _ = response.send(if *accepted {
-                                        Ok(())
-                                    } else {
-                                        Err(reason.clone().unwrap_or_else(|| "MM rejected intent".into()))
-                                    });
+                                if let Some(pending) = process.intents.remove(id) {
+                                    if pending
+                                        .response
+                                        .send(if *accepted {
+                                            Ok(())
+                                        } else {
+                                            Err(reason.clone().unwrap_or_else(|| "MM rejected intent".into()))
+                                        })
+                                        .is_err()
+                                    {
+                                        ended = Some("radio replied after the host stopped waiting; result is unknown".into());
+                                        break;
+                                    }
+                                    if *accepted && let Some(target) = desired.as_mut() {
+                                        target.intent = Some(pending.intent);
+                                    }
                                 }
                             }
                             FromEngine::StopAdmission { id, accepted, reason } => {
@@ -562,7 +591,7 @@ impl Supervisor {
                                 state.lock().unwrap().operator_state = Some(operator_state.clone());
                             }
                             FromEngine::Ready { .. } if process.stopping_at.is_none() => {
-                                ended = Some("engine initialization identity/fingerprint did not match the pinned target".into());
+                                ended = Some("radio started with a different operation or saved revision".into());
                             }
                             FromEngine::Fault { reason } => {
                                 ended = Some(reason.clone());
@@ -605,6 +634,8 @@ impl Supervisor {
                     snapshot.process_id = None;
                     snapshot.runtime = None;
                     snapshot.operator_state = None;
+                    snapshot.warnings.clear();
+                    snapshot.loaded_settings = None;
                     snapshot.calls.clear();
                     snapshot.pending_originations = 0;
                     snapshot.state = if expected { "stopped" } else { "fault" }.into();
@@ -732,9 +763,13 @@ impl Supervisor {
         self.actions
             .try_send(Action::Intent { intent, response })
             .map_err(|_| "host intent supervisor queue full")?;
-        receiver
-            .recv_timeout(Duration::from_secs(3))
-            .map_err(|_| "host intent admission deadline expired")?
+        match receiver.recv_timeout(Duration::from_secs(3)) {
+            Ok(result) => result,
+            Err(_) => {
+                self.emergency.store(true, Ordering::Release);
+                Err("host intent admission outcome unknown; engine authority revoked".into())
+            }
+        }
     }
 
     pub fn controller(&self, lease: u64) -> Result<(), String> {

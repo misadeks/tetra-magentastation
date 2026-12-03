@@ -118,6 +118,7 @@ pub struct Service {
     pub recording_max_delay_ms: Arc<AtomicU64>,
     pub recording_commit_ms: Arc<AtomicU64>,
     pub recording_deadline_overruns: Arc<AtomicU64>,
+    bootstrap: Arc<Value>,
 }
 
 impl Service {
@@ -135,12 +136,39 @@ impl Service {
             recording_max_delay_ms: Arc::default(),
             recording_commit_ms: Arc::default(),
             recording_deadline_overruns: Arc::default(),
+            bootstrap: Arc::new(json!({"hardware":{"configured":false,"device":null,"reason":"host bootstrap not loaded"}})),
         }
+    }
+
+    pub fn configure_bootstrap(&mut self, config: &tetra_station::bootstrap::HostConfig) {
+        let hardware = match &config.device {
+            None => json!({"configured":false,"device":null,"reason":"host TOML has no device configuration"}),
+            Some(device) => {
+                let soapy = device.soapysdr.as_ref().map(|soapy| {
+                    json!({
+                        "sample_rate":soapy.sample_rate,"ppm_error":soapy.ppm_error,
+                        "rx_channel":soapy.rx_channel,"tx_channel":soapy.tx_channel,
+                        "rx_antenna":soapy.rx_antenna,"tx_antenna":soapy.tx_antenna,
+                        "rx_gains":soapy.rx_gains,"tx_gains":soapy.tx_gains,
+                        "selector_configured":soapy.selector.as_ref().is_some_and(|selector| !selector.is_empty())
+                    })
+                });
+                let reason = tetra_station::compiler::validate_device(device, &tetra_station::TargetProfile::default())
+                    .err()
+                    .map(|error| error.to_string());
+                json!({"configured":true,"device":{"backend":device.backend,"soapysdr":soapy},"reason":reason})
+            }
+        };
+        self.bootstrap = Arc::new(json!({
+            "schema_version":config.schema_version,"bind":config.management.bind,"port":config.management.port,
+            "editor_enabled":config.management.editor_enabled,"authentication_configured":config.management.token_file.is_some(),
+            "tls_configured":config.management.tls.is_some(),"hardware":hardware
+        }));
     }
 
     pub fn capabilities(&self) -> Value {
         json!({
-            "protocol":PROTOCOL,"document_schema":1,"management":true,"controller_lease":true,
+            "protocol":PROTOCOL,"document_schema":tetra_station::model::DOCUMENT_VERSION,"management":true,"controller_lease":true,
             "primitive_catalog":tetra_entities::management::MS_INTERFACE_SCHEMA_VERSION,
             "configuration_cas":true,"durable_history":true,"durable_outbox":true,
             "standard_sds_transfer_result":false,
@@ -170,6 +198,7 @@ impl Service {
         json!({
             "host_lifetime":self.lifetime,"storage":*self.storage.lock().unwrap(),
             "engine":engine,"controller":{"held":held},
+            "hardware":self.bootstrap["hardware"],
             "capabilities":self.capabilities()
         })
     }
@@ -362,6 +391,11 @@ impl Service {
     pub fn request(&self, session: String, op: String, args: Value) -> Result<Receiver<ApiResult>, ApiError> {
         let (response, receive) = bounded(1);
         let immediate = match op.as_str() {
+            "host.bootstrap" => Some(if args.as_object().is_some_and(|args| args.is_empty()) {
+                Ok((*self.bootstrap).clone())
+            } else {
+                Err(ApiError::new("invalid_request", "host.bootstrap requires an empty argument object"))
+            }),
             "host.status" => Some(Ok(self.status())),
             "host.health" | "health" => Some(Ok(self.health())),
             "radio.acquire" => Some(self.acquire(&session)),

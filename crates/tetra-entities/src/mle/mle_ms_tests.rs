@@ -60,6 +60,49 @@ fn camp(mle: &mut MleMs) {
 /// MLE-BREAK to CMCE, clear the serving cell, and re-arm cell selection
 /// (cl. 18.3.4.5.3).
 #[test]
+fn host_network_context_tracks_received_visited_cell_and_clears_on_loss() {
+    let mut cfg = from_toml_str(MS_TOML).unwrap();
+    cfg.codeplug.networks.push(tetra_config::magentastation::CfgNetwork {
+        mcc: 901,
+        mnc: 9998,
+        name: Some("Visited".into()),
+        priority: 0,
+    });
+    let cfg = SharedConfig::from_parts(cfg, None)
+        .with_network_duplex_policies(vec![
+            (901, 9999, tetra_core::freqs::DuplexTable::default()),
+            (901, 9998, tetra_core::freqs::DuplexTable::default()),
+        ])
+        .unwrap();
+    let mut mle = MleMs::new(cfg);
+    let mut queue = MessageQueue::new();
+    mle.rx_tlmb_prim(&mut queue, sync_ind(901, 9998));
+    mle.rx_tlmb_prim(&mut queue, sysinfo_ind(2, 1));
+    let contexts = queue
+        .iter()
+        .filter_map(|message| match message.msg {
+            SapMsgInner::TlmcRadioNetworkContext(context) => Some(context),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(contexts[0].network, Some((901, 9998)));
+    assert!(!contexts[0].selected);
+    assert_eq!(contexts.last().unwrap().network, Some((901, 9998)));
+    assert!(contexts.last().unwrap().selected);
+    mle.rx_tlmb_monitor_ind(&mut queue, false);
+    let last = queue
+        .iter()
+        .filter_map(|message| match message.msg {
+            SapMsgInner::TlmcRadioNetworkContext(context) => Some(context),
+            _ => None,
+        })
+        .last()
+        .unwrap();
+    assert_eq!(last.network, None);
+    assert!(!last.selected);
+}
+
+#[test]
 fn test_downlink_failure_declares_out_of_service_and_breaks() {
     let mut mle = ms_mle();
     camp(&mut mle);

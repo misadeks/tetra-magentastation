@@ -1,66 +1,72 @@
-# Persistent host API
+# MagentaStation host API
 
-The host configuration uses `tetra_station::bootstrap::HostConfig` version 1.
-Paths are relative to the host TOML directory. Radio programming is a typed
-`StationDocument` in the bound SQLite store, not a second editable host TOML.
-Opening a missing, corrupt, unbound, or interrupted store leaves management
-online and the engine inhibited. Initialization and recovery are explicit.
+The host runs the editor, API, database, and shared history. The radio runs
+in a separate child process. Restarting the radio does not close the editor
+or disconnect management clients.
 
-The same listener serves `/`, `/index.html`, `/styles.css`, `/app.js`, `/api.js`,
-`/model.js`, `/magentastation.svg`, and the `/ms` WebSocket upgrade.
-`GET /health` reports listener liveness only; authenticated `host.health`
-reports storage, radio, and TETRA observations independently.
+Host TOML version 1 holds the database paths, listener, access rules, logging,
+and SDR settings. Relative paths start at the TOML file's directory. SDR
+settings belong in `[device]` and `[device.soapysdr]`.
 
-## Trust and sessions
+The database holds version-2 `StationDocument` radio programming, operator
+choices, and history. Programming does not contain SDR settings or passwords.
+If the database cannot be opened, management stays available and the radio
+stays off. Missing hardware settings also keep the radio off; the host never
+picks a default device.
 
-Configure exact `served_authorities` and `allowed_origins`. Authority is
-validated before Origin, including for static requests. Non-loopback access
-requires actual TLS certificate/private-key files and host-owned credentials.
-Do not expose a plaintext loopback listener through an unprotected forwarding
-service. Certificate enrollment is an administrator operation: provide a
-certificate/name trusted by the browser/OS, or explicitly install the
-deployment CA using that platform's trust controls. JavaScript cannot pin or
-override an untrusted certificate. Native clients must use their configured
-CA or independently verified certificate pin, never disable verification.
+## Connect and sign in
 
-The protected token file contains either one administrator token (at least
-24 bytes, management and controller authorization), or least-privilege JSON:
+One listener serves `/`, `/index.html`, `/styles.css`, `/app.js`, `/api.js`,
+`/model.js`, `/magentastation.svg`, and the `/ms` WebSocket connection.
+`GET /health` checks only that the listener is running. Use authenticated
+`host.health` for database and radio details.
+
+Configure exact `served_authorities` and `allowed_origins`. The host checks
+the requested authority before checking Origin, including for static files.
+Non-loopback access requires TLS certificate/key files and configured
+credentials. Do not expose a plaintext loopback listener through an
+unprotected forwarding service.
+
+The browser or native client must trust the server certificate. Use a
+certificate trusted by the platform, install the deployment CA explicitly,
+or use an independently checked native certificate pin. Never turn off
+certificate checks. JavaScript cannot override an untrusted certificate.
+
+The protected token file contains one administrator token of at least
+24 bytes, or JSON with separate credentials and allowed roles:
 
 ```json
 {"credentials":[{"token":"replace-with-a-random-provisioned-token","roles":["management"]}]}
 ```
 
-Tokens are not store data, URLs, embedded assets, or browser local storage.
-The host can authenticate recovery sessions while SQLite is unavailable.
-Clients request roles; the server grants only the credential's configured roles.
-Management sessions do not seize or release the single RF controller lease.
+Tokens are not stored in the database, URLs, embedded assets, or browser
+local storage. Signing in still works when the database is unavailable.
+Clients request roles; the host grants only roles allowed by that credential.
+Management access does not take control of the radio.
 
-Negotiate `Sec-WebSocket-Protocol: magentastation-host-v1`, then send:
+Use `Sec-WebSocket-Protocol: magentastation-host-v1`, then send:
 
 ```json
 {"type":"hello","version":1,"token":"provisioned-token","roles":["management"]}
 ```
 
-`welcome` supplies `session`, `host_lifetime`, granted `roles`, capabilities,
-limits and an optional controller acquisition result. A `snapshot` follows
-with `sequence`, `status`, and `health`. Messages are bounded to 1 MiB,
-connections to 16, pending requests to eight per session, and staged documents
-to one per editor. Ping interval is five seconds; an unanswered ping expires
-after 15 seconds. Initial HTTP/hello deadlines are two seconds.
+The host sends `welcome` with `session`, `host_lifetime`, granted `roles`,
+capabilities, limits, and an optional controller result. Next it sends a
+`snapshot` with `sequence`, `status`, and `health`.
 
 ```json
 {"type":"request","session":"welcome-session","id":"1","op":"config.read","args":{}}
 ```
 
-Replies are `{type:"response",id,result}` or
-`{type:"response",id,error:{code,message,details?}}`. Request IDs are canonical
-decimal `u64` strings, strictly increasing within a session (no leading zero,
-reuse, or 4096-request lifetime cap). Events are
-`{type:"event",sequence,event,payload}`. Each authenticated session has its own
-consecutive event sequence, starting after its snapshot boundary. Assignment
-and enqueue are ordered together; a private event for one client creates no
-gap for another. Pre-snapshot events are superseded, not replayed backward.
-This ephemeral session sequence is not a durable history cursor.
+A reply contains either `{type:"response",id,result}` or
+`{type:"response",id,error:{code,message,details?}}`. Request IDs are decimal
+`u64` strings. Increase them within a session; do not reuse IDs or add leading
+zeroes. There is no 4096-request session limit.
+
+Events use `{type:"event",sequence,event,payload}`. Each session has its own
+sequence after its snapshot. A private event for another client does not
+create a gap. Events from before the snapshot are replaced by the snapshot,
+not replayed afterward. This sequence is not a history cursor.
 
 ### Wire types and authorization
 
@@ -112,79 +118,117 @@ local transmit intent. The radio-specific event payloads are defined below.
 RPC responses and asynchronous events can interleave; correlate responses by
 request ID and do not infer command success from their arrival order.
 
-## Programming and lifecycle
+## Read, save, and apply programming
 
 | Operation | Arguments | Result |
 | --- | --- | --- |
+| `host.bootstrap` | `{}` | read-only host version, listener/editor/auth/TLS settings, and safe `hardware`; works without SQLite |
+| `host.status` | `{}` | database state, radio state, controller state, safe `hardware`, capabilities |
+| `host.health` | `{}` | health and measurements; `health` is an alias |
 | `config.read` | optional `revision` | `revision, document, boot_selected, active, applying, last_good` |
-| `config.validate` | `document` | `valid, errors:[{path,message}], warnings, engine_fingerprint, restart_required` |
+| `config.validate` | `document` | `valid, errors:[{path,message}], warnings, restart_required` |
 | `config.stage` | `document, base_revision` | `stage_id, base_revision, document, validation, diff.changed_paths, restart_required` |
-| `config.commit` | `stage_id, expected_revision` | durable `revision, document` |
+| `config.commit` | `stage_id, expected_revision` | saved `revision, document` |
 | `config.apply` | `revision, allow_disruption:false` | exact `revision, operation_id, state` |
-| `config.select_startup` | `revision` | `boot_selected`; no live activation |
-| `engine.start` | `{}` | boot-selected activation operation |
+| `config.select_startup` | `revision` | `boot_selected`; does not change the running radio |
+| `engine.start` | `{}` | starts the selected revision and returns its operation |
 | `engine.stop` | `allow_disruption:false` | `state:"stopping"` |
 
-Revision tokens are opaque objects `{store_id,recovery_epoch,revision_id}`.
-Save never selects a startup or fault-restart target. Apply pins an immutable
-revision. A label-only/equal-fingerprint Apply requires a live matching ready
-engine and publishes only the host projection; `engine_loaded_revision`
-remains the actual initialization evidence. Changed engine settings restart
-only the child process. The RF/router owner admits nondisruptive stop against
-actual calls and pending originations, not a periodic UI snapshot.
+Revision tokens are opaque `{store_id,recovery_epoch,revision_id}` objects.
+Send them back unchanged. Staging and committing reject an outdated base
+instead of overwriting another editor's work.
 
-An admitted stop followed by a failed durable selection can leave the engine
-off with an explicit error; it never silently changes the selected revision.
-Active is unavailable without a live acknowledged engine. Last-good is
-historical, not proof of current readiness.
+Save and Apply are separate. A save is acknowledged only after the database
+commit succeeds. It does not change the radio or its restart target.
+Apply selects one exact saved revision. If only labels or future startup
+choices changed, the host updates its view without restarting the radio.
+`engine_loaded_revision` still identifies the revision that the child
+actually loaded.
 
-Current validated operator intent survives same-host engine restarts.
-Cold boot uses programmed startup policy unless `resume_on_cold_boot` was
-explicitly selected. PTT, grants, pending call requests and uncertain sends
-never resume. `operator.read` returns `{version,state}`; `operator.update`
-takes `{expected_version,state}`. Its durable intent is distinct from observed
-network affiliation; radio admission failures are explicit.
-Use stable-ID `operator.update` for scanlist activation, manual affiliations
-and persistent selection mode. Direct legacy wrappers for those changes are
-rejected in this host catalog so they cannot bypass station-owned intent.
+Changed radio/device settings require a radio restart. Without
+`allow_disruption:true`, the radio's own processing loop checks that no call
+or pending outgoing call would be interrupted. A periodic UI snapshot cannot
+approve that stop. If a stop succeeds but a later database write fails, the
+radio can remain off; the API reports the failure and does not silently pick
+another revision.
 
-## Native radio lane
+`active` requires a running radio that acknowledged startup. `last_good`
+records a previous successful selection; it does not mean the radio is
+running now.
 
-`radio.acquire` and `radio.release` manage the controller lease. Native clients
-may request management and controller roles together. `radio.command` takes
-`{engine_generation,lease,payload:ControlCommand}` and returns a queued
-`command_id`, not radio success. `radio.response` and `radio.operation` events
-provide local admission and correlated scan/camp outcomes. Reconnect status
-includes the radio operator/survey state plus bounded pending/recent operation
-identities. Discard outcomes from an obsolete engine/lease. Camp's legacy `register` flag means
-force registration versus normal policy; `false` is not receive-only.
-The host allocates per-engine SAP handles; correlate by the outer `command_id`,
-not the supplied legacy payload handle. Raw `GetConfig` is an engine-loaded
-diagnostic export, not the saved or metadata-published programming head.
+Validation uses the configured host hardware and target safety limits.
+With no hardware configured, the editor can read programming and keep a draft,
+but saves are blocked and `restart_required` is `null`. Choose explicit
+backend `None` for offline work. Neither `host.status.hardware` nor
+`host.bootstrap.hardware` returns the SDR selector. They return
+`selector_configured` instead.
 
-The queued result is
-`{command_id,state:"queued",engine_generation,lease}`.
+## Startup and operator choices
+
+`codeplug.startup.choice` selects programmed HOME or LAST valid operator
+choices with an explicit programmed fallback. A HOME folder selects its
+first talkgroup by `(order,id)`, not every group in the folder.
+
+The preferred TX group is separate from the groups being monitored. Manual
+monitoring and enabled scanlists form the desired receive group set. These
+are requests, not proof that the network accepted an affiliation.
+
+`operator.read` returns `{version,state}`. `operator.update` takes
+`{expected_version,state}` and reports whether the running radio accepted the
+change locally. A failed radio update can still have saved the requested
+choice; the error explains that difference. Rejected changes are not treated
+as the running radio's accepted choices.
+
+Accepted current choices survive a radio restart within the same host run.
+A fresh host start follows HOME/LAST policy. `engine.warnings` contains
+warnings from the startup that actually happened, including a LAST fallback.
+A label-only Apply keeps those warnings; it does not pretend a new startup
+policy ran.
+
+Calls, PTT, grants, pending call requests, and uncertain sends are never
+restored. Use `operator.update` for scanlists, manual receive groups, and
+selection mode. Legacy write wrappers for those settings are rejected.
+
+Each programmed network owns its duplex overrides. TX frequency comes from
+the selected received network and fresh SYSINFO: use that network's override,
+or the ETSI default. Unknown networks never borrow the home/global table.
+Survey, loss of the serving cell, and retuning clear TX readiness.
+
+## Native radio commands and speech
+
+Only one client can hold the radio controller lease. Native clients may
+request both management and controller roles. `radio.acquire` and
+`radio.release` manage that lease.
+
+`radio.command` takes `{engine_generation,lease,payload:ControlCommand}` and
+returns a queued `command_id`, not radio success. `radio.response` reports
+the local result. `radio.operation` reports scan/camp outcomes.
+Status includes current survey/operator state and a bounded list of recent
+and pending operations. Ignore replies from an old generation or lease.
+
+The host allocates internal SAP handles. Match results by outer `command_id`,
+not the handle supplied in the legacy payload. Camp's legacy `register` flag
+means forced registration versus normal policy; `false` is not receive-only.
+Raw `GetConfig` describes what the child loaded, not a later saved revision.
+Unversioned `SetConfig` and `ApplyConfig` cannot write this database.
+
+The queued result is `{command_id,state:"queued",engine_generation,lease}`.
 A `radio.response` event's payload is either
 `{command_id,engine_generation,lease,payload:ControlResponse}` or
 `{command_id,engine_generation,error:{code,message}}`.
-The rejection variant has no lease field: correlate it with the original
-pending command and its captured lease; never reattach an old command to a
-new lease. `radio.operation` carries
+The rejection has no lease field. Match it to the original pending command
+and its saved lease; never attach an old command to a new lease.
+`radio.operation` carries
 `{engine_generation,operation_id,outcome:OperatorOutcome}`.
 `radio.event` carries `{engine_generation,payload:ServerFrame}`.
 The nested [`ServerFrame`](../../crates/tetra-entities/src/ms_interface/mod.rs)
-is an engine observation, not a second outer handshake/session.
+describes an engine event. It is not a second client handshake.
 
-Unversioned `SetConfig`/`ApplyConfig` cannot write this store. Use the typed CAS
-operations. SDS submissions use the durable messages API rather than a
-controller-owned transient command.
-
-Speech has a separate frame:
+Speech uses a separate frame:
 `{type:"speech",session,engine_generation,lease,payload:MsUplinkSpeech}`.
-Downlink speech frames carry the fresh generation and lease. Local IPC speech
-is bounded to two frames and 120 ms age, using process-independent OS
-monotonic uptime, never a serialized Rust `Instant`. Reliable PTT/release
-commands are not put in a lossy speech queue.
+Downlink speech also carries the current generation and lease. Speech queues
+hold two frames and drop frames older than 120 ms using an OS monotonic clock.
+PTT/release commands use the reliable command path, not the speech queue.
 
 Uplink `payload` is the externally tagged `ControlCommand` variant:
 `{"MsUplinkSpeech":{"call_identifier":7,"frame_bits":274,"data":bits}}`,
@@ -202,59 +246,100 @@ Its nested `ServerFrame::Speech.payload` is
 `frame_bits`, `bad_frame`, and `data`. Honor its sequence/BFI and bit layout.
 Do not use the nested engine session string as the outer host session ID.
 
-## History, custody and maintenance
+## Shared history and outgoing messages
 
-`history.sync` returns the store's `SyncStatus`; `history.page` takes
-`{entity:"message"|"call",boundary?,after?,limit?:50}` and returns
-`{records,boundary,next}`. Limits are 1..100. `history.changes` takes
-`{cursor,limit?:100}`. `history.get` takes `{entity,id}`.
-`history.read` takes `{id,expected_version,is_read}`.
-`history.delete` takes `{entity,id,expected_version}`. These return typed
-records/tombstones. `history.gaps` exposes detected loss and uncertain tails.
-Restore invalidates revision tokens, history cursors and submission epochs.
+| Operation | Arguments | Result |
+| --- | --- | --- |
+| `history.sync` | `{}` | `SyncStatus` |
+| `history.page` | `entity:"message"|"call", boundary?, after?, limit?:50` | `records, boundary, next` |
+| `history.changes` | `cursor, limit?:100` | changes since that cursor |
+| `history.get` | `entity, id` | one record |
+| `history.read` | `id, expected_version, is_read` | updated message |
+| `history.delete` | `entity, id, expected_version` | deleted-record marker |
+| `history.gaps` | optional `limit` | known lost records or uncertain endings |
+
+Page/change limits are 1..100. Restoring a backup invalidates old revision
+tokens, history cursors, and outgoing submission epochs.
 
 `messages.submit` takes `submission_key:{epoch,key}`, `destination`, `group`,
-`pid`, packed `payload` bytes and `bit_length` (at most 2023 SDS-TL user bits).
-Admission is persisted before acknowledgment and is idempotent by key/content.
-The client does not supply observation time. `messages.cancel {id}` succeeds
-only before dispatch; afterward it returns too-late. `messages.attempts {id}`
-shows real custody/admission evidence. `messages.retry` requires
-`{id,acknowledge_duplicate_risk:true}`; uncertain attempts never auto-replay.
+`pid`, packed `payload` bytes, and `bit_length`. SDS-TL supports PID 128..255,
+SSI 1..16777215, and up to 2023 user-data bits. The host saves the job before
+acknowledging it. Repeating the same key/content does not create another job.
+Accepted jobs belong to the station and survive an MMI disconnect.
 
-This backend has no handle-correlated lower-layer transfer reporter. Local
-admission is not transmission. Local transfer results remain unavailable.
-Delivery/read requests other than `None` are rejected explicitly by this
-durable submission API. Received TLSDS reports remain unmatched history
-evidence: their eight-bit reference does not prove a host/engine epoch.
-Records label `body.kind` (`sds_tl`, `unitdata`, `status`, or
-`unmatched_tlsds_report`) and retain optional `sds_reference`/`report_status`.
-An unmatched received report is not promoted into outgoing delivery evidence.
+`messages.cancel {id}` cancels only a job not yet dispatched.
+`messages.attempts {id}` shows the known results of each attempt.
+`messages.retry {id,acknowledge_duplicate_risk:true}` requires the caller to
+accept the risk of a duplicate. Uncertain attempts are not retried
+automatically. Clients do not supply the observation time.
 
-`maintenance.export {format,revision?}` supports `station_json`,
-`codeplug_json`, and explicit `legacy_toml`. Import takes
-`{format,document,base_revision}` and produces a reviewable stage, never an
-implicit commit. Full JSON preserves stable IDs; legacy export cannot.
-Portable codeplug export excludes subscriber/device settings and history.
+This backend cannot match a lower-layer transfer result to a specific send.
+Local acceptance is not transmission or delivery. Delivery/read requests
+other than `None` are rejected. Received TLSDS reports remain unmatched:
+their eight-bit reference alone cannot identify a send across restarts.
+History keeps `body.kind` (`sds_tl`, `unitdata`, `status`, or
+`unmatched_tlsds_report`) and optional `sds_reference`/`report_status`.
 
-`maintenance.backup {}` returns `{id,bytes}`; `maintenance.list_backups {}`
-returns `{backups}`. Restore takes `{id,allow_disruption:false}` and requires a
-stopped engine unless disruption is explicitly authorized. Backup IDs are
-server-generated UUIDs, never filesystem paths. SQLite's online backup API
-is used; full restore quarantines pending sends and requires explicit start.
+## Import, backups, and recovery
 
-`store.initialize {document}`, `store.finalize_initialization {}`, and
-`store.adopt {}` are authenticated explicit provisioning/recovery operations.
-`store.initialize_legacy {document}` explicitly imports a legacy TOML into a
-new store, returning the typed document and warnings. Interrupted provisioning
-has explicit `store.resume_initialization {document}`,
-`store.resume_adoption {}`, and `store.resume_restore {id,allow_disruption}`.
-They never open RF automatically in that same initialization request.
-OS ownership must protect the DB, binding, credential files, journals,
-backups and logs. SQLite is not encryption or secure erasure.
+`maintenance.export {format,revision?}` supports version-2 `station_json` and
+`codeplug_json`. Portable codeplug JSON excludes the subscriber and history.
+Neither native version-2 format includes host hardware.
 
-Host and engine logging both consume the host logging filter/directory through
-bounded nonblocking writers (`host.log` / `radio.log`, daily rotation).
-Health caches real disk-free and host RSS observations off the RF/network
-lanes; unavailable measurements retain reasons and ages. Recording reports its
-250 ms software deadline, measured queue-to-commit delay/commit duration and
-overruns, not a claim of qualified flash power-loss survival.
+`maintenance.import {format,document,base_revision}` creates a reviewable
+stage, never an automatic save. It accepts native version-2 formats and these
+explicit old formats:
+
+| Format | Input |
+| --- | --- |
+| `station_v1_json` | full old station document |
+| `codeplug_v1_json` | old portable `{schema_version:1,codeplug}` |
+| `legacy_toml` | TOML string |
+
+Portable import uses the real base subscriber; it never invents an identity
+or device. Results include `import_warnings` and nullable migration-only
+`host_device`. Extracted hardware is never installed remotely.
+
+`maintenance.backup {}` returns `{id,bytes}`.
+`maintenance.list_backups {}` returns `{backups}`.
+`maintenance.restore {id,allow_disruption:false}` requires a stopped radio
+unless disruption is explicitly allowed. Backup IDs are server-generated
+UUIDs, not filesystem paths. Backups use SQLite's backup API. Restore blocks
+old pending sends from replaying and requires an explicit radio start.
+
+First-use setup and recovery are explicit authenticated operations:
+`store.initialize {document}`, `store.initialize_legacy {document}`,
+`store.finalize_initialization {}`, and `store.adopt {}`. Legacy initialization
+returns the converted document, warnings, and extracted hardware without
+adopting that hardware. Interrupted work uses
+`store.resume_initialization {document}`, `store.resume_adoption {}`, or
+`store.resume_restore {id,allow_disruption}`. These requests never start RF
+automatically. An unavailable database alone is not evidence of first use
+and must not be presented as an invitation to reset it.
+
+`--migrate-store HOST_TOML` runs offline. It refuses a live configured listener
+and respects SQLite writer exclusion. It keeps a SQLite-aware backup and a
+new protected JSON receipt with old hardware settings and warnings. It does
+not start the radio or select hardware. If writing the receipt fails, the
+error names the recoverable backup.
+
+Configure persistent local storage for database, binding, and backups. The
+host never falls back to a temporary/default database. Protect these files,
+credentials, journals, backups, and logs with OS ownership/permissions.
+SQLite does not encrypt data or guarantee physical erasure of deleted rows.
+
+## Limits, logging, and health
+
+Messages are limited to 1 MiB, sessions to 16, pending requests to eight per
+session, and stages to one per editor. HTTP/hello deadlines are two seconds.
+The host pings every five seconds and closes a connection after 15 seconds
+without a pong.
+
+Host and radio logs use the host filter/directory with bounded writers:
+`host.log` and `radio.log`, rotated daily. Disk-free and host RSS observations
+are collected away from radio processing. Missing measurements include a
+reason and age rather than a made-up value.
+
+Recording reports dropped records, unknown endings, and observed delays.
+Software tests do not prove over-air timing, physical power-loss behavior,
+RF authorization, or complete ETSI conformance.
