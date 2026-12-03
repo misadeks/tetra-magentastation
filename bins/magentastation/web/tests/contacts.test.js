@@ -35,6 +35,18 @@ test("a contact conflict preserves the draft and original version without replay
   await book.save();
   assert.equal(requests.length, 1);
 });
+test("full, read-only and I/O contact failures retain unsaved edits", async () => {
+  for (const code of ["storage_full", "read_only", "io"]) {
+    const { book, entry, requests } = setup(() => { throw new StationError(code, "Cannot commit"); });
+    entry.draft.name = "Not saved";
+    await book.save();
+    assert.equal(book.dirty(entry), true);
+    assert.equal(entry.original.name, "Test contact");
+    assert.equal(entry.version, 1);
+    assert.equal(entry.saving, false);
+    assert.equal(requests.length, 1);
+  }
+});
 test("restored-book notices fence old drafts even after reading the new book", async () => {
   const newer = { ...scope, recovery_epoch: "restored" };
   const { book, entry, requests } = setup((op) => {

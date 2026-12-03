@@ -25,7 +25,8 @@ export const errorMessages = {
   protocol: "This page and station could not agree on the management protocol. Reload the page from this device.",
   cursor_expired: "This history cursor expired. Refresh history explicitly to begin a new station snapshot.",
   cursor_reset: "The station history generation changed. Refresh history explicitly; old cached records are no longer authoritative.",
-  resync_required: "The history cursor expired or its store generation changed. Reset the history view explicitly to load a new station snapshot.",
+  resync_required: "Station data changed or the saved position expired. Reload this view; your local edits are still here.",
+  route_unavailable: "This contact cannot be routed in the current radio setup.",
 };
 
 export function explainError(error) {

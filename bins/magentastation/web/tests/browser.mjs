@@ -36,10 +36,19 @@ try {
     const page = await context.newPage();
     const errors = [];
     const received = [];
+    const sentOps = [];
     page.on("pageerror", (error) => errors.push(error.message));
-    page.on("websocket", (socket) => socket.on("framereceived", ({ payload }) => {
-      if (typeof payload === "string" && payload.startsWith("{")) received.push(JSON.parse(payload));
-    }));
+    page.on("websocket", (socket) => {
+      socket.on("framereceived", ({ payload }) => {
+        if (typeof payload === "string" && payload.startsWith("{")) received.push(JSON.parse(payload));
+      });
+      socket.on("framesent", ({ payload }) => {
+        if (typeof payload === "string" && payload.startsWith("{")) {
+          const op = JSON.parse(payload).op;
+          if (op) sentOps.push(op);
+        }
+      });
+    });
     const fixture = realUrl ? null : await installStationFixture(page, name);
     if (realUrl && process.env.MS_OVERLAY_ASSETS === "1") {
       await page.route("**/*", async (route) => {
@@ -232,8 +241,10 @@ try {
       await page.getByRole("button", { name: "← Back to contacts", exact: true }).click();
       await page.getByRole("button", { name: "Load more contacts", exact: true }).click();
       await page.getByRole("button", { name: "Old gateway contact", exact: true }).waitFor();
+      assert.equal(await page.locator(".contacts-page").evaluate((root) => [...root.childNodes].some((node) => node.nodeType === Node.TEXT_NODE && node.textContent.trim() === "null")), false);
       await capture("contacts");
       await page.getByRole("button", { name: "Test contact", exact: true }).click();
+      await capture("contact-editor");
       await page.getByLabel("Name", { exact: true }).fill("Local contact draft");
       fixture.contacts.get("contact").contact.name = "Remote contact change";
       fixture.contacts.get("contact").version++;
@@ -273,6 +284,28 @@ try {
       await page.getByText("File opened into the local draft only.", { exact: false }).waitFor();
       assert.equal(fixture.requests.filter((r) => r.op === "config.commit").length, beforeImport);
       assert.equal(fixture.requests.find((r) => r.op === "maintenance.import").args.format, "station_json");
+      await page.getByRole("button", { name: "Undo", exact: true }).click();
+      const oldContactFile = { schema_version: 1, codeplug: structuredClone(fixture.saved.codeplug) };
+      oldContactFile.codeplug.duplex = {};
+      delete oldContactFile.codeplug.startup.choice;
+      oldContactFile.codeplug.contacts = [
+        { id: "contact", name: "Do not overwrite", callsign: null, target: { kind: "issi", issi: 100003 }, order: 0 },
+        { id: "imported-contact", name: "Imported address", callsign: null, target: { kind: "issi", issi: 100004 }, order: 1 },
+      ];
+      const beforeBookImport = fixture.requests.filter((r) => r.op === "contacts.save").length;
+      await page.getByLabel("Open codeplug file", { exact: true }).setInputFiles({
+        name: "old-contacts.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(oldContactFile)),
+      });
+      await page.getByText("The file's contacts are waiting in Contacts.", { exact: false }).waitFor();
+      assert.equal(fixture.requests.filter((r) => r.op === "contacts.save").length, beforeBookImport, "opening a file must not save its contacts");
+      await domain("Contacts");
+      await page.getByRole("button", { name: "Add new contacts", exact: true }).click();
+      await page.getByText("1 contact added. 1 still need attention.", { exact: true }).waitFor();
+      assert.equal(fixture.contacts.get("contact").contact.name, "Remote contact change");
+      assert.equal(fixture.contacts.get("imported-contact").version, 1);
+      assert.ok(fixture.requests.filter((r) => r.op === "contacts.save").slice(-2).every((request) => request.args.expected_version === 0));
+      await page.getByRole("button", { name: "Clear import list", exact: true }).click();
+      await domain("Talkgroups");
       await page.getByRole("button", { name: "Undo", exact: true }).click();
       const readLatest = async () => {
         if (!await page.locator(".station-details").evaluate((details) => details.open)) await page.locator(".station-details > summary").click();
@@ -464,6 +497,23 @@ try {
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, `${name}/${section} page-wide overflow`);
       if (section === "Subscriber") await capture("subscriber");
       if (section === "Contacts") assert.equal(await page.getByLabel("Display order", { exact: true }).count(), 0, "contacts must not expose internal display-order bookkeeping");
+      if (section === "Contacts" && realUrl) {
+        await page.waitForFunction(() => [...document.querySelectorAll("button")].some((button) => button.textContent === "New contact" && !button.disabled));
+        if (name === "desktop" && process.env.MS_TEST_WRITES === "1") {
+          const before = sentOps.filter((op) => ["config.stage", "config.commit", "config.apply"].includes(op)).length;
+          await page.getByRole("button", { name: "New contact", exact: true }).click();
+          await page.getByLabel("Name", { exact: true }).fill(`Offline browser contact ${Date.now()}`);
+          await page.getByLabel("Individual ISSI", { exact: true }).fill("100002");
+          await page.getByRole("button", { name: "Save contact", exact: true }).click();
+          await page.getByText("Contact saved.", { exact: true }).waitFor();
+          await capture("contact-editor");
+          await page.getByRole("button", { name: "Delete contact", exact: true }).click();
+          await page.getByRole("button", { name: "Delete contact", exact: true }).last().click();
+          await page.getByText("Contact deleted.", { exact: true }).waitFor();
+          assert.equal(sentOps.filter((op) => ["config.stage", "config.commit", "config.apply"].includes(op)).length, before, "live contact UI must not write or apply radio settings");
+        }
+        await capture("contacts");
+      }
     }
     await page.getByRole("link", { name: "Status & health", exact: true }).click();
     await capture("status");

@@ -44,15 +44,15 @@ export class Draft {
 }
 
 export const domains = [
-  { id: "networks", title: "Networks & home", singular: "network", description: "Allowed networks apply to the whole codeplug. Home is an explicit network reference." },
-  { id: "frequency_lists", title: "Frequencies", singular: "frequency list", description: "Program downlink acquisition lists or carrier ranges. These are not talkgroup channels." },
+  { id: "networks", title: "Networks & home", singular: "network", description: "Set allowed networks and choose the home network." },
+  { id: "frequency_lists", title: "Frequencies", singular: "frequency list", description: "Set the frequencies or carrier ranges to search." },
   { id: "folders", title: "Folders", singular: "folder", description: "Organize talkgroups without tying them to an RF frequency." },
-  { id: "talkgroups", title: "Talkgroups", singular: "talkgroup", description: "Stable IDs preserve references when names or display order change." },
-  { id: "scanlists", title: "Scanlists", singular: "scanlist", description: "Program group membership here. Startup policy and current radio affiliations are separate." },
+  { id: "talkgroups", title: "Talkgroups", singular: "talkgroup", description: "Organize groups in folders and edit their names and GSSIs." },
+  { id: "scanlists", title: "Scanlists", singular: "scanlist", description: "Choose the groups in each scanlist. Enable startup lists in Startup policy." },
   { id: "contacts", title: "Contacts", description: "The station's shared address book. Saved separately from radio settings." },
-  { id: "gateways", title: "Gateways", singular: "gateway", description: "External contacts reference these gateway subscriber identities and optional prefixes." },
+  { id: "gateways", title: "Gateways", singular: "gateway", description: "Set gateways and dial prefixes for external phone numbers." },
   { id: "startup", title: "Startup policy", description: "Choose the power-on home selection or last valid setting. Current calls and PTT are never restored." },
-  { id: "subscriber", title: "Subscriber", description: "Device-local subscriber identity and supported registration policy. Not part of ordinary portable codeplug export." },
+  { id: "subscriber", title: "Subscriber", description: "This station's radio identity. Portable codeplugs do not include it." },
   { id: "device", title: "Hardware setup", description: "Read-only host-managed hardware. Not part of the codeplug document." },
   { id: "advanced", title: "Advanced", description: "Home-display policy and preserved legacy diagnostics. Duplex settings belong to each network." },
 ];
@@ -76,10 +76,10 @@ export function recordFields(domain, row) {
     case "folders": return nameFields;
     case "talkgroups": return [
       ...nameFields, number("gssi", "GSSI", 1, 16777215),
-      number("class_of_usage_hint", "Class-of-usage hint", 0, 7, { nullable: true, help: "Stored only; not an enforced startup affiliation class." }),
+      number("class_of_usage_hint", "Class-of-usage hint", 0, 7, { nullable: true, help: "Stored for compatibility; does not control group attachment." }),
     ];
     case "scanlists": return [...nameFields, refs("talkgroups", "Member talkgroups", "talkgroups", {
-      ordered: true, help: "Member order is explicit. A home scanlist without an explicit talkgroup selects its first member.",
+      ordered: true, help: "Order matters: a home scanlist starts with its first member unless you choose a home talkgroup.",
     })];
     case "gateways": return [
       ...nameFields, number("gateway_issi", "Gateway ISSI", 1, 16777215),
@@ -94,7 +94,7 @@ export function recordFields(domain, row) {
     case "frequency_lists": return [
       ...nameFields,
       ...(row.source.kind === "list" ? [
-        { path: "source.frequencies_hz", label: "Downlink frequencies (Hz)", type: "numbers", min: 1, max: 4294967295, help: "One frequency per line, in acquisition order. No automatic range expansion in the browser." },
+        { path: "source.frequencies_hz", label: "Downlink frequencies (Hz)", type: "numbers", min: 1, max: 4294967295, help: "One frequency per line, in search order." },
       ] : [
         number("source.band", "Band (100 MHz units)", 0, 8),
         number("source.start_carrier", "First carrier", 0, 3999),
@@ -102,7 +102,7 @@ export function recordFields(domain, row) {
         number("source.step", "Carrier step", 1, 3999),
         { path: "source.offsets_hz", label: "Offsets (Hz)", type: "offsets", help: "Choose the permitted offsets to probe for each carrier." },
       ]),
-      number("dwell_ms_hint", "Dwell hint (ms)", 0, 4294967295, { help: "Stored only; not a per-list PHY dwell timer." }),
+      number("dwell_ms_hint", "Dwell hint (ms)", 0, 4294967295, { help: "Stored for compatibility; does not change the radio's search timing." }),
     ];
     default: return [];
   }
@@ -113,12 +113,12 @@ export function singletonFields(domain, document) {
     const root = `codeplug.startup.choice.${document.codeplug.startup.choice.mode === "last_valid" ? "fallback" : "home"}`;
     return [
     ref(`${root}.folder`, "Home folder", "folders", { nullable: true, emptyLabel: "No folder scope" }),
-    ref(`${root}.scanlist`, "Home scanlist", "scanlists", { nullable: true, emptyLabel: "No startup scanlist", help: "A chosen scanlist enables its complete membership as desired startup affiliations." }),
+    ref(`${root}.scanlist`, "Home scanlist", "scanlists", { nullable: true, emptyLabel: "No startup scanlist", help: "At startup, request attachment to all groups in this scanlist." }),
     ref(`${root}.talkgroup`, "Home talkgroup", "talkgroups", { nullable: true, emptyLabel: "First in the chosen scope, otherwise none",
-      help: "An explicit talkgroup must match any selected folder and scanlist. HOME seeds a desired group, not proof of network attachment." }),
+      help: "Must belong to the chosen folder and scanlist. This requests a group; the network still has to accept attachment." }),
     refs("codeplug.startup.attach_talkgroups", "Attach these talkgroups at startup", "talkgroups"),
     refs("codeplug.startup.enabled_scanlists", "Enable these scanlists at startup", "scanlists"),
-    { path: "codeplug.startup.raw_attach_groups", label: "Legacy raw startup GSSIs", type: "numbers", min: 0, max: 16777215, help: "Preserved legacy identities. Prefer stable talkgroup references; the station validates the total affiliation union." },
+    { path: "codeplug.startup.raw_attach_groups", label: "Legacy raw startup GSSIs", type: "numbers", min: 0, max: 16777215, help: "Kept for older files. Prefer selecting programmed talkgroups above." },
   ]; }
   if (domain === "subscriber") return [
     number("subscriber.issi", "Own ISSI", 1, 16777215),

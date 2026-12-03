@@ -37,6 +37,42 @@ try {
   status = await ready();
   const generation = status.engine.generation;
   const original = structuredClone(saved.document);
+  assert.equal(Object.hasOwn(original.codeplug, "contacts"), false);
+  const nativeImport = await api.request("maintenance.import", { format: "station_json", document: original, base_revision: saved.revision });
+  assert.deepEqual(nativeImport.contacts, []);
+  const oldCodeplug = structuredClone(original.codeplug);
+  const importedContact = { id: `offline-import-${crypto.randomUUID()}`, name: "Offline import check", callsign: null, target: { kind: "issi", issi: 100002 } };
+  oldCodeplug.contacts = [{ ...importedContact, order: 0 }];
+  oldCodeplug.duplex = oldCodeplug.networks[0].duplex;
+  for (const network of oldCodeplug.networks) delete network.duplex;
+  delete oldCodeplug.startup.choice;
+  const migrated = await api.request("maintenance.import", {
+    format: "codeplug_v1_json", document: { schema_version: 1, codeplug: oldCodeplug }, base_revision: saved.revision,
+  });
+  assert.equal(migrated.document.schema_version, 2);
+  assert.equal(Object.hasOwn(migrated.document.codeplug, "contacts"), false);
+  assert.deepEqual(migrated.contacts, [importedContact]);
+  await assert.rejects(api.request("contacts.get", { id: importedContact.id }), "Import must not save extracted contacts");
+  const book = await api.request("contacts.list", { limit: 1 });
+  const newContact = { ...importedContact, id: `offline-book-${crypto.randomUUID()}` };
+  let created;
+  let deleted = false;
+  try {
+    created = await api.request("contacts.save", { scope: book.scope, expected_version: 0, contact: newContact });
+    assert.equal(created.version, 1);
+    assert.deepEqual((await api.request("contacts.get", { id: newContact.id })).contact, newContact);
+    const updated = await api.request("contacts.save", { scope: book.scope, expected_version: created.version, contact: { ...newContact, name: "Updated offline contact" } });
+    await assert.rejects(api.request("contacts.save", { scope: book.scope, expected_version: created.version, contact: newContact }), (error) => error.code === "conflict");
+    const deletion = await api.request("contacts.delete", { scope: book.scope, id: newContact.id, expected_version: updated.version });
+    deleted = true;
+    assert.equal(deletion.deleted, true);
+    assert.ok(sameRevision((await api.request("config.read")).revision, saved.revision), "Contact writes must not create radio revisions");
+  } finally {
+    if (created && !deleted) {
+      const current = await api.request("contacts.get", { id: newContact.id });
+      await api.request("contacts.delete", { scope: book.scope, id: newContact.id, expected_version: current.version });
+    }
+  }
   const candidate = structuredClone(original);
   candidate.codeplug.networks[0].name = `${candidate.codeplug.networks[0].name || "Test"} (offline browser test)`;
   const stage = await api.request("config.stage", { document: candidate, base_revision: saved.revision });
@@ -57,7 +93,7 @@ try {
   await api.request("config.apply", { revision: restored.revision, allow_disruption: false });
   await ready(restored.revision);
   assert.deepEqual((await api.request("config.read")).document, original);
-  console.log("Real offline host: typed read/stage/CAS save, saved-vs-boot-vs-active separation, stale-base rejection, metadata Apply, live session, original document restored.");
+  console.log("Real offline host: separate contact CRUD/CAS, explicit v1 contact extraction without saving, v2 import, radio stage/CAS save, saved/boot/active separation, metadata Apply, original settings restored.");
 } finally {
   api.close();
 }

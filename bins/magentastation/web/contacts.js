@@ -56,6 +56,9 @@ export class AddressBook {
     for (const control of document.querySelectorAll("[data-contact-save]")) control.disabled = !this.canSave(entry);
     for (const control of document.querySelectorAll("[data-contact-online]")) control.disabled = !this.api.connected || this.ui.busy() || !!entry?.saving;
     for (const control of document.querySelectorAll("#contact-form input, #contact-form select")) control.disabled = !!entry?.saving || this.ui.busy();
+    for (const control of document.querySelectorAll("[data-contact-import]")) {
+      control.disabled = this.importing || !this.api.connected || this.scopeChanged || !this.scope || !this.imports.some((item) => item.state === "pending" || item.state === "error");
+    }
     const label = document.querySelector("#contact-edit-state");
     if (label && entry) label.textContent = entry.saving ? "Saving…" : entry.uncertain ? "Save not confirmed"
       : entry.conflict ? "Changed on the station" : this.dirty(entry) ? "Unsaved contact" : "Contact saved";
@@ -79,8 +82,8 @@ export class AddressBook {
     this.refreshNeeded = true;
     if (this.ui.active() && !this.loading && ![...this.edits.values()].some((entry) => entry.saving)) void this.load();
   }
-  programChanged() {
-    if (!sameRevision(this.ui.program(), this.routeRevision)) {
+  programChanged(force = false) {
+    if (force || !sameRevision(this.ui.program(), this.routeRevision)) {
       this.refreshNeeded = true;
       if (this.ui.active() && !this.loading) void this.load();
     }
@@ -263,7 +266,7 @@ export class AddressBook {
     const root = el("div", { className: "contacts-page" });
     if (entry) {
       root.append(button("← Back to contacts", () => { this.selected = null; this.redraw(); }, { className: "back" }),
-        heading(entry.draft.name || "New contact", "Saved to the address book. No radio Write or restart is needed.", [
+        heading(entry.draft.name || "New contact", "Save changes here, separately from radio programming.", [
           el("span", { id: "contact-edit-state", className: "draft-state", role: "status" }),
           button("Save contact", () => this.save(), { className: "primary", "data-contact-save": true }),
         ]));
@@ -326,8 +329,8 @@ export class AddressBook {
       populate();
       root.append(el("div", { className: "contact-list-tools" }, search,
         button("Refresh contacts", () => this.load(), { "data-contact-online": true })), count,
-        el("section", { className: "surface" }, list),
-        this.next ? el("div", { className: "actions" }, button("Load more contacts", () => this.load({ more: true }), { "data-contact-online": true })) : null);
+        el("section", { className: "surface" }, list));
+      if (this.next) root.append(el("div", { className: "actions" }, button("Load more contacts", () => this.load({ more: true }), { "data-contact-online": true })));
     }
     if (this.error) root.append(notice(this.error, "error"));
     if (this.scopeChanged) root.append(notice("The station data was restored or replaced. Reload the book; unsaved drafts will remain separate.", "warning", [
@@ -344,9 +347,11 @@ export class AddressBook {
       el("summary", {}, `Contacts from files: ${pending.length} waiting`),
       el("p", { className: "help" }, "Import adds new contacts only. Existing contacts are never overwritten. External numbers need a gateway in the active radio setup."),
       el("ul", {}, this.imports.map((item) => el("li", {},
-        el("strong", {}, item.contact.name), ` · ${item.state === "saved" ? "Added" : item.error || item.source}`))),
+        el("strong", {}, item.contact.name), ` · ${item.state === "saved" ? "Saved" : item.error || item.source}`,
+        item.state === "uncertain" ? button("Check saved copy", () => this.checkImport(item), { disabled: this.importing || !this.api.connected }) : null,
+        item.state === "error" ? button("Edit as new contact", () => this.newContact(item.contact), { disabled: this.importing }) : null))),
       el("div", { className: "actions" },
-        button(this.importing ? "Importing…" : "Add new contacts", () => this.importContacts(), { className: "primary", disabled: this.importing || !pending.length || !this.scope || this.scopeChanged || !this.api.connected }),
+        button(this.importing ? "Importing…" : "Add new contacts", () => this.importContacts(), { className: "primary", "data-contact-import": true, disabled: this.importing || !pending.length || !this.scope || this.scopeChanged || !this.api.connected }),
         button("Clear import list", () => { if (!this.importing) { this.imports = []; this.redraw(); } }, { disabled: this.importing })));
   }
   async importContacts() {
@@ -355,6 +360,7 @@ export class AddressBook {
     const scope = clone(this.scope);
     let added = 0;
     for (const item of this.imports.filter((row) => row.state !== "saved" && row.state !== "uncertain")) {
+      item.scope = clone(scope);
       try {
         const record = await this.api.request("contacts.save", { scope, expected_version: 0, contact: clone(item.contact) });
         this.records.set(record.contact.id, record); item.state = "saved"; item.error = null; added++;
@@ -366,6 +372,18 @@ export class AddressBook {
     }
     this.importing = false; this.redraw();
     const remaining = this.imports.filter((item) => item.state !== "saved").length;
-    this.notify(`${added} contacts added. ${remaining} still need attention.`, remaining ? added ? "warning" : "error" : "success");
+    this.notify(`${added} ${added === 1 ? "contact" : "contacts"} added. ${remaining} still need attention.`, remaining ? added ? "warning" : "error" : "success");
+  }
+  async checkImport(item) {
+    try {
+      await this.api.request("contacts.list", { scope: clone(item.scope), limit: 1 });
+      const record = await this.api.request("contacts.get", { id: item.contact.id });
+      if (sameDocument(record.contact, item.contact)) {
+        item.state = "saved"; item.error = null; this.records.set(record.contact.id, record);
+      } else {
+        item.state = "error"; item.error = "A contact with this ID has different details. It was not overwritten.";
+      }
+    } catch (error) { item.error = explainError(error); }
+    this.redraw();
   }
 }

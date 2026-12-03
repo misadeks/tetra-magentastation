@@ -363,7 +363,7 @@ function scheduleRefresh(event) {
   refreshTimer = setTimeout(async () => {
     refreshTimer = null;
     await refreshStation();
-    addressBook.programChanged();
+    addressBook.programChanged(event === "configuration");
     if (state.applyWatch) {
       if (sameRevision(activeState()?.revision, state.applyWatch.revision)) {
         const target = state.applyWatch.revision;
@@ -1512,11 +1512,9 @@ async function checkHistoryChanges() {
 }
 
 function renderMaintenance() {
-  const result = el("div", {}, heading("Maintenance", "Inspect supported operations before import, backup, or recovery."));
+  const result = el("div", {}, heading("Maintenance", "Import settings, manage backups, and check the station."));
   const grid = el("div", { className: "maintenance-grid" });
-  grid.append(surface("Host configuration", "One authority for listener, authentication, and database location.", el("div", { className: "surface-body" },
-    el("p", {}, "Host TOML settings are managed locally by the device administrator. Radio Apply does not edit listener addresses, origins, TLS, credentials, logging, or the database location."),
-    el("p", { className: "help" }, "There is no raw filesystem editor or second SQLite settings authority in this browser."),
+  grid.append(surface("Host configuration", "Read-only. Change these settings locally in host TOML.", el("div", { className: "surface-body" },
     facts([
       ["Host schema", state.bootstrap?.schema_version],
       ["Listener address", state.bootstrap?.bind],
@@ -1527,7 +1525,7 @@ function renderMaintenance() {
     ]),
     el("div", { className: "actions" }, button("Hardware details (read-only)", () => { location.hash = "device"; })))));
   const exportBody = el("div", { className: "surface-body" },
-    el("p", {}, "Download the complete typed saved revision or local draft. Full version 2 documents include subscriber identity but no host hardware. Portable exports omit subscriber identity. Protect all exports appropriately."),
+    el("p", {}, "Full station JSON includes subscriber identity. Portable codeplugs omit it. Neither includes host hardware, contacts, or history. Keep these files private."),
     el("div", { className: "actions" },
       button("Export portable codeplug", () => operation(async () => {
         const exported = await api.request("maintenance.export", { format: "codeplug_json" });
@@ -1545,13 +1543,13 @@ function renderMaintenance() {
       button("Export local draft", exportLocalDraft, { disabled: !draft.document })));
   const file = el("input", { type: "file", accept: ".json,application/json", className: "file-input", id: "aggregate-import" });
   exportBody.append(el("div", { className: "subsection" }, el("label", { for: "aggregate-import" }, "Load portable codeplug or full station JSON into the local draft"),
-    file, el("p", { className: "help" }, "Portable imports preserve local subscriber edits and diagnostic seeds. Full station imports replace those radio domains. Version 1 JSON uses explicit migration; extracted hardware never changes host TOML. History is not replaced, and nothing takes effect until Write."),
+    file, el("p", { className: "help" }, "Portable files keep your subscriber edits. Full station files replace them. Nothing takes effect until Write. Old contacts wait for separate import in Contacts; old hardware settings are never installed."),
     el("div", { className: "actions" }, button("Load into draft", () => importJsonFile(file.files[0]), { "data-online": true }))));
   const legacyFile = el("input", { id: "legacy-import", type: "file", accept: ".toml,text/plain,application/toml", className: "file-input" });
   exportBody.append(el("div", { className: "subsection" },
-    el("label", { for: "legacy-import" }, "Stage a legacy TOML import"),
+    el("label", { for: "legacy-import" }, "Load legacy TOML"),
     legacyFile,
-    el("p", { className: "help" }, "The station converts legacy radio settings into the typed model and reports migration warnings. Host credentials and listener settings are not imported."),
+    el("p", { className: "help" }, "Converts old radio settings and shows any warnings. Host settings are not imported."),
     el("div", { className: "actions" }, button("Validate legacy import", () => operation(async () => {
       if (!draft.document) throw new StationError("invalid_request", "Load a saved revision before staging an import.");
       const file = legacyFile.files[0];
@@ -1568,9 +1566,9 @@ function renderMaintenance() {
       setNotice([...(imported.import_warnings || []), "Radio settings loaded into the draft.",
         imported.contacts?.length ? "Contacts are waiting for a separate import in Contacts." : ""].filter(Boolean).join(" "), "warning");
     }, { draftWrite: true }), { "data-online": true }))));
-  grid.append(surface("Configuration import & export", "Readable snapshots are not another live settings store or a database backup.", exportBody));
+  grid.append(surface("Configuration import & export", "Save or open radio settings files. These are not database backups.", exportBody));
   grid.append(renderBackups());
-  grid.append(surface("Engine maintenance", "Starts use the explicit boot-selected revision, never an unapplied saved head.", el("div", { className: "surface-body" },
+  grid.append(surface("Engine maintenance", "Start uses the boot-selected version, not newer saved-only edits.", el("div", { className: "surface-body" },
     facts([
       ["Engine state", state.status?.engine?.state, state.status?.engine?.reason],
       ["Boot-selected revision", revisionLabel(state.saved?.boot_selected)],
@@ -1587,13 +1585,13 @@ function renderMaintenance() {
         const result = await api.request("engine.stop", { allow_disruption: false });
         await refreshStation(); render(); setNotice(`Engine ${result.state}.`, "warning");
       }), { className: "danger", "data-online": true })))));
-  grid.append(surface("Diagnostics", "These are actual station responses, not browser measurements.", el("div", { className: "surface-body" },
+  grid.append(surface("Diagnostics", "Status reported by the station.", el("div", { className: "surface-body" },
     el("div", { className: "actions" },
       button("Refresh diagnostics", () => operation(async () => { await refreshStation(); render(); }), { "data-online": true }),
       button("Download diagnostics", () => downloadJson({ status: state.status, health: state.health }, "magentastation-diagnostics.json"), { disabled: !state.status && !state.health })),
     el("details", { className: "subsection" }, el("summary", {}, "Station status and capabilities"),
       el("pre", { className: "json-view" }, JSON.stringify(state.status, null, 2))),
-    el("details", { className: "subsection" }, el("summary", {}, "Health and observation evidence"),
+    el("details", { className: "subsection" }, el("summary", {}, "Health details"),
       el("pre", { className: "json-view" }, JSON.stringify(state.health, null, 2))))));
   grid.append(renderRecovery());
   result.append(grid); return result;
@@ -1601,7 +1599,7 @@ function renderMaintenance() {
 
 function renderBackups() {
   const body = el("div", { className: "surface-body" },
-    el("p", {}, "Database backups include radio configuration, shared history, outbox, read state, and portable preferences. Host TOML, hardware setup, credentials and certificates need separate protected backups. This page never accepts filesystem paths."),
+    el("p", {}, "Backups include radio settings, contacts, messages, calls, and saved preferences. Back up host TOML, hardware setup, credentials, and certificates separately."),
     el("div", { className: "actions" },
       button("Create device backup", () => operation(async () => {
         const backup = await api.request("maintenance.backup");
@@ -1630,7 +1628,7 @@ function renderBackups() {
 }
 function renderRecovery() {
   const body = el("div", { className: "surface-body" },
-    el("p", {}, "A missing, corrupt, or mismatched store must inhibit radio startup. Preserve the existing database and external binding. No recovery action below runs automatically."),
+    el("p", {}, "Do not delete or replace files to fix a database error. Keep the database, its binding file, journals, and backups. Recovery never starts the radio automatically."),
     facts([["Store state", state.status?.storage?.state, state.status?.storage?.reason]]));
   if (state.status?.storage?.state !== "ready") {
     body.append(notice("An unavailable database is not proof of a first installation. Keep the existing files and backups. New station setup is only for a verified new installation, not a way to repair or replace missing data.", "warning"));
@@ -1667,7 +1665,7 @@ function renderRecovery() {
       await refreshStation(); addressBook.onReconnect(); render();
       setNotice("Station store created. The radio has not been started. Import contacts separately if needed.", "success");
     }), { "data-online": true }))));
-  return surface("Database recovery", "Preserve data; use supported explicit recovery rather than reset or guessed defaults.", body);
+  return surface("Database recovery", "Keep existing data. Recovery and new-station setup are separate actions.", body);
 }
 
 function render() {
@@ -1743,6 +1741,7 @@ api.addEventListener("event", ({ detail }) => {
   } else scheduleRefresh(detail.event);
 });
 api.addEventListener("resync", () => {
+  addressBook.onReconnect();
   state.historyStale = true;
   setNotice("A live event sequence gap was detected. Refreshing authoritative status; history needs an explicit refresh.", "warning");
   scheduleRefresh();
