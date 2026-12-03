@@ -77,6 +77,39 @@ fn outbox_deduplicates_before_ack_and_cancel_respects_custody() {
 }
 
 #[test]
+fn exhausted_attempt_retry_is_rejected_without_mutating_or_blocking_later_messages() {
+    let (_dir, mut store) = setup();
+    let exhausted = store.submit_outgoing(&submission(&store), &body()).unwrap();
+    for index in 0..16 {
+        if index != 0 {
+            store.queue_retry(&exhausted.id, true, &time()).unwrap();
+        }
+        let attempt = store.begin_dispatch(&exhausted.id, &time(), "g").unwrap();
+        store
+            .record_dispatch_unknown(&attempt.id, "handoff evidence lost", &time())
+            .unwrap();
+    }
+    let next_key = SubmissionKey {
+        key: "next-message".into(),
+        ..submission(&store)
+    };
+    let next = store.submit_outgoing(&next_key, &body()).unwrap();
+    let before = serde_json::to_value(store.message(&exhausted.id).unwrap()).unwrap();
+    let cursor = store.sync_status().unwrap().head;
+    assert!(matches!(
+        store.queue_retry(&exhausted.id, true, &time()),
+        Err(Error::Quota("message attempts"))
+    ));
+    assert_eq!(serde_json::to_value(store.message(&exhausted.id).unwrap()).unwrap(), before);
+    assert_eq!(store.sync_status().unwrap().head, cursor);
+    assert!(store.changes(&cursor, 10).unwrap().entries.is_empty());
+    assert_eq!(store.attempts(&exhausted.id).unwrap().len(), 16);
+    let queued = store.queued_outgoing(1).unwrap();
+    assert_eq!(queued[0].id, next.id);
+    store.begin_dispatch(&queued[0].id, &time(), "g").unwrap();
+}
+
+#[test]
 fn admission_local_result_and_peer_reports_are_different_evidence() {
     let (_dir, mut store) = setup();
     let message = store.submit_outgoing(&submission(&store), &body()).unwrap();

@@ -141,6 +141,8 @@ must match a durable attempt, engine generation, reference and destination; the
 host must still establish protocol-context certainty. Reference reuse within an
 engine generation is rejected for remote-report tracking rather than guessed.
 No exactly-once over-the-air claim follows from durable local deduplication.
+An exhausted per-message attempt budget rejects retry in the same transaction,
+without advancing state/version/journal or inserting an undispatchable queued item.
 
 `messages_page`/`calls_page` use a bounded keyset and store/epoch/dataset boundary.
 Capture the boundary journal high-water mark, finish paging, then request

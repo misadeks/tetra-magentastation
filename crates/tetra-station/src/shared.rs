@@ -913,6 +913,10 @@ impl Store {
         if current.deleted || current.body.is_none() {
             return Err(Error::NotFound);
         }
+        let attempts: i64 = tx.query_row("SELECT count(*) FROM attempts WHERE message_id=?", [id], |r| r.get(0))?;
+        if attempts >= MAX_ATTEMPTS {
+            return Err(Error::Quota("message attempts"));
+        }
         if tx.execute(
             "UPDATE outbox SET state='queued',updated=? WHERE message_id=? AND state IN ('unknown','local_result','remote_report','admission_rejected')",
             params![encode(observed)?, id],
