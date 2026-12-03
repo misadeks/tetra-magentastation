@@ -32,6 +32,9 @@ certificate-verification bypass. The environment credential is not placed in
 the URL, output, or browser storage. Printed programming/history can still
 contain private operator data; protect captured output.
 
+Run its focused protocol checks with
+`python -m unittest discover -s examples\ms-interface -p test_reference_client.py`.
+
 ## Sessions and ownership
 
 A client authenticates with `hello`, requests roles, and uses only the roles

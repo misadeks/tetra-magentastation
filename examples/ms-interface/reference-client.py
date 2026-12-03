@@ -31,10 +31,14 @@ async def receive(socket):
     return frame
 
 
-def event_sequence(frame, current):
-    sequence = frame.get("sequence")
-    if not isinstance(sequence, int) or isinstance(sequence, bool):
+def sequence_number(value):
+    if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value < 1 << 64:
         raise RuntimeError("invalid event sequence")
+    return value
+
+
+def event_sequence(frame, current):
+    sequence = sequence_number(frame.get("sequence"))
     if sequence <= current:
         return current
     if sequence != current + 1:
@@ -70,9 +74,7 @@ async def session(args):
         if (snapshot.get("type") != "snapshot"
                 or snapshot.get("status", {}).get("host_lifetime") != welcome.get("host_lifetime")):
             raise RuntimeError("expected the current host snapshot")
-        sequence = snapshot.get("sequence")
-        if not isinstance(sequence, int) or isinstance(sequence, bool):
-            raise RuntimeError("invalid snapshot sequence")
+        sequence = sequence_number(snapshot.get("sequence"))
         print(json.dumps(snapshot, ensure_ascii=True), flush=True)
 
         operations = ["host.status", "host.health"]
