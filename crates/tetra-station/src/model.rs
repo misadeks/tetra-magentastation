@@ -3,17 +3,16 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 pub use tetra_config::magentastation::{CfgMmRegistration as Registration, PhyBackend};
 
-pub const DOCUMENT_VERSION: u32 = 1;
+pub const DOCUMENT_VERSION: u32 = 2;
 pub const MAX_DOCUMENT_BYTES: usize = 768 * 1024;
 pub const MAX_OBJECTS: usize = 4096;
 
-/// The authoritative radio document. Host listeners, logging and secrets have no fields here.
+/// Radio programming only. Device hardware, listeners, logging and secrets belong to host TOML.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StationDocument {
     pub schema_version: u32,
     pub subscriber: Subscriber,
-    pub device: Device,
     #[serde(default)]
     pub legacy_seeds: LegacySeeds,
     pub codeplug: Codeplug,
@@ -30,10 +29,13 @@ pub struct Subscriber {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Device {
+pub struct DeviceConfig {
     pub backend: PhyBackend,
     pub soapysdr: Option<SoapyDevice>,
 }
+
+/// Compatibility name for host-side consumers; never a StationDocument field.
+pub type Device = DeviceConfig;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -97,8 +99,6 @@ pub struct Codeplug {
     #[serde(default)]
     pub contacts: Vec<Contact>,
     #[serde(default)]
-    pub duplex: BTreeMap<u8, u32>,
-    #[serde(default)]
     pub features: Features,
     #[serde(default)]
     pub legacy: LegacyHints,
@@ -114,6 +114,9 @@ pub struct Network {
     pub mnc: u16,
     /// Imported data only. Current cell selection does not rank by this value.
     pub priority_hint: u32,
+    /// Network-specific spacing overrides; unlisted indices use standardized band defaults.
+    #[serde(default)]
+    pub duplex: BTreeMap<u8, u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -178,6 +181,30 @@ pub struct Startup {
     /// Lossless legacy base membership, including legacy zero. Not a programmed TG.
     pub raw_attach_groups: Vec<u32>,
     pub enabled_scanlists: Vec<String>,
+    pub choice: StartupChoice,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HomeSelection {
+    pub talkgroup: Option<String>,
+    pub folder: Option<String>,
+    pub scanlist: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum StartupChoice {
+    Programmed { home: HomeSelection },
+    LastValid { fallback: HomeSelection },
+}
+
+impl Default for StartupChoice {
+    fn default() -> Self {
+        Self::Programmed {
+            home: HomeSelection::default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

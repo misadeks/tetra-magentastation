@@ -5,6 +5,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+use crate::model::DeviceConfig;
 use crate::{Result, invalid};
 
 /// Authoritative host settings. Credential files contain secrets; this document only references them.
@@ -13,6 +14,9 @@ use crate::{Result, invalid};
 pub struct HostConfig {
     pub schema_version: u32,
     pub storage: StorageConfig,
+    /// Required for engine startup; absent legacy host files must be migrated explicitly.
+    #[serde(default)]
+    pub device: Option<DeviceConfig>,
     pub management: ManagementConfig,
     #[serde(default)]
     pub logging: LoggingConfig,
@@ -139,6 +143,9 @@ impl HostConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if let Some(device) = &self.device {
+            crate::compiler::validate_device(device, &crate::TargetProfile::default())?;
+        }
         let m = &self.management;
         if self.schema_version != 1
             || m.port == 0

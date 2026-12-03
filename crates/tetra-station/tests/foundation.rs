@@ -31,10 +31,15 @@ attach_groups=[0,25]
     assert_eq!(migrated.document.legacy_seeds.initial_downlink_hz, Some(439825000.0));
     assert_eq!(migrated.document.legacy_seeds.initial_uplink_hz, Some(430425000.0));
     assert_eq!(migrated.document.codeplug.startup.raw_attach_groups, vec![0, 25]);
-    let cfg = compile(&migrated.document, &TargetProfile::default())
-        .unwrap()
-        .stack_config()
-        .unwrap();
+    let cfg = tetra_station::materialize_engine(
+        &migrated.document,
+        &TargetProfile::default(),
+        migrated.host_device.as_ref().unwrap(),
+        None,
+    )
+    .unwrap()
+    .stack_config()
+    .unwrap();
     assert_eq!(cfg.phy_io.soapysdr.unwrap().dl_freq, 439825000.0);
     assert!(migrated.warnings.iter().any(|w| w.contains("zero")));
     assert_eq!(import_legacy(input).unwrap().document, migrated.document);

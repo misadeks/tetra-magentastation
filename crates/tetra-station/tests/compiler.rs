@@ -23,7 +23,10 @@ fn complete_example_migrates_all_supported_domains_without_authored_seed_inventi
     let compiled = compile(new, &TargetProfile::default()).unwrap();
     assert_eq!(compiled.scan_candidates_hz, previous.codeplug.scan_candidate_frequencies());
     assert_eq!(compiled.initial_groups, previous.initial_groups().unwrap().as_slice());
-    let now = compiled.stack_config().unwrap();
+    let now = tetra_station::materialize_engine(new, &TargetProfile::default(), migrated.host_device.as_ref().unwrap(), None)
+        .unwrap()
+        .stack_config()
+        .unwrap();
     let hardware = now.phy_io.soapysdr.unwrap();
     let old = previous.phy_io.soapysdr.unwrap();
     assert_eq!(hardware.rx_gains, old.rx_gains);

@@ -6,7 +6,7 @@ use tetra_config::magentastation as old;
 
 use crate::{Result, invalid, model::*};
 
-pub const COMPILER_VERSION: &str = "tetra-station-engine/1";
+pub const COMPILER_VERSION: &str = "tetra-station-engine/2";
 
 /// Deployment constraints are trusted host input, not remotely editable programming.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -67,7 +67,49 @@ impl CompiledStation {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImportResult {
     pub document: StationDocument,
+    /// Explicit migration output, never implicitly installed as host hardware configuration.
+    pub host_device: Option<DeviceConfig>,
     pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkDuplex {
+    pub mcc: u16,
+    pub mnc: u16,
+    pub overrides: BTreeMap<u8, u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EffectiveStation {
+    pub engine_toml: String,
+    /// Ready/init evidence must match this fingerprint, not programming-only compile output.
+    pub engine_fingerprint: String,
+    pub programming_fingerprint: String,
+    pub network_duplex: Vec<NetworkDuplex>,
+    pub startup_operator: crate::shared::OperatorState,
+    pub initial_groups: Vec<u32>,
+    pub warnings: Vec<String>,
+}
+
+impl EffectiveStation {
+    pub fn stack_config(&self) -> Result<old::StackConfig> {
+        old::from_toml_str(&self.engine_toml).map_err(|_| invalid("effective engine snapshot failed validation"))
+    }
+
+    /// Resolve a serving network explicitly; an unknown MNI is not the home network.
+    pub fn duplex_for_network(&self, mcc: u16, mnc: u16) -> Result<old::DuplexTableDto> {
+        let network = self
+            .network_duplex
+            .iter()
+            .find(|n| n.mcc == mcc && n.mnc == mnc)
+            .ok_or_else(|| invalid("serving network is absent from the compiled codeplug"))?;
+        Ok(old::DuplexTableDto {
+            overrides: Some(network.overrides.iter().map(|(i, hz)| (*i, *hz)).collect()),
+            extra: HashMap::new(),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,6 +122,16 @@ pub struct LegacyExport {
 pub fn export_legacy(document: &StationDocument) -> Result<LegacyExport> {
     let compiled = compile(document, &TargetProfile::default())?;
     let cp = &document.codeplug;
+    if cp.networks.iter().any(|network| network.duplex != cp.networks[0].duplex) {
+        return Err(invalid(
+            "legacy 0.7 cannot represent network-specific duplex differences; use native StationDocument export",
+        ));
+    }
+    if cp.startup.choice != StartupChoice::default() {
+        return Err(invalid(
+            "legacy 0.7 cannot represent home/last-valid startup choices; use native StationDocument export",
+        ));
+    }
     if cp.acquisition.len() != cp.frequency_lists.len() {
         return Err(invalid(
             "legacy export cannot represent inactive acquisition lists; use native StationDocument export",
@@ -316,58 +368,24 @@ pub fn compile(document: &StationDocument, target: &TargetProfile) -> Result<Com
     {
         return Err(invalid("legacy cell seed exceeds RF field bounds"));
     }
-    let soapy = document
-        .device
-        .soapysdr
-        .as_ref()
-        .map(|d| -> Result<_> {
-            if !d.ppm_error.is_finite() || d.sample_rate.is_some_and(|v| !v.is_finite() || v <= 0.0) {
-                return Err(invalid("device rate/calibration must be finite and rate positive"));
-            }
-            if !target.allowed_sample_rates.is_empty()
-                && !d
-                    .sample_rate
-                    .is_some_and(|rate| target.allowed_sample_rates.iter().any(|v| f64::from(*v) == rate))
-            {
-                return Err(invalid("sample rate is not explicitly allowed by deployment target"));
-            }
-            for (direction, gains) in [("rx", &d.rx_gains), ("tx", &d.tx_gains)] {
-                for (name, value) in gains {
-                    if name.is_empty() || !value.is_finite() {
-                        return Err(invalid("gain names must be nonempty and values finite"));
-                    }
-                    if let Some((min, max)) = target.gain_limits.get(&format!("{direction}:{name}"))
-                        && (!min.is_finite() || !max.is_finite() || min > max || value < min || value > max)
-                    {
-                        return Err(invalid("gain violates deployment restriction"));
-                    }
-                }
-            }
-            let derived = seed.initial_downlink_hz.is_none() && !candidates.is_empty();
-            Ok(old::CfgSoapySdr {
-                ul_freq: seed.initial_uplink_hz.unwrap_or(0.0),
-                dl_freq: seed
-                    .initial_downlink_hz
-                    .unwrap_or_else(|| candidates.first().copied().map(f64::from).unwrap_or(0.0)),
-                dl_freq_seeded: derived,
-                ppm_err: d.ppm_error,
-                device: d.selector.clone(),
-                fs: d.sample_rate,
-                rx_ch: d.rx_channel,
-                tx_ch: d.tx_channel,
-                rx_ant: d.rx_antenna.clone(),
-                tx_ant: d.tx_antenna.clone(),
-                rx_gains: d.rx_gains.clone().into_iter().collect(),
-                tx_gains: d.tx_gains.clone().into_iter().collect(),
-            })
+    let programmed_home = match &cp.startup.choice {
+        StartupChoice::Programmed { home } => home,
+        StartupChoice::LastValid { fallback } => fallback,
+    };
+    validate_home(programmed_home, document)?;
+    for network in &cp.networks {
+        old::duplex_dto_to_cfg(old::DuplexTableDto {
+            overrides: Some(network.duplex.iter().map(|(i, hz)| (*i, *hz)).collect()),
+            extra: HashMap::new(),
         })
-        .transpose()?;
-    if document.device.soapysdr.is_none() && (seed.initial_downlink_hz.is_some() || seed.initial_uplink_hz.is_some()) {
-        return Err(invalid("frequency seeds require a Soapy device record"));
+        .map_err(invalid)?;
     }
     let mut base = cp.startup.raw_attach_groups.clone();
     for id in &cp.startup.attach_talkgroups {
         base.push(resolve(id)?);
+    }
+    if let Some(id) = resolve_home(programmed_home, document)? {
+        base.push(resolve(&id)?);
     }
     let lists: Vec<_> = ordered(&cp.scanlists, |x| (x.order, &x.id))
         .into_iter()
@@ -376,7 +394,7 @@ pub fn compile(document: &StationDocument, target: &TargetProfile) -> Result<Com
             Ok(old::CfgScanlist {
                 name: x.id.clone(),
                 talkgroups: x.talkgroups.iter().map(|id| resolve(id)).collect::<Result<_>>()?,
-                active: cp.startup.enabled_scanlists.contains(&x.id),
+                active: cp.startup.enabled_scanlists.contains(&x.id) || programmed_home.scanlist.as_ref() == Some(&x.id),
                 order: x.order,
             })
         })
@@ -483,8 +501,8 @@ pub fn compile(document: &StationDocument, target: &TargetProfile) -> Result<Com
         telemetry: None,
         interface: Default::default(),
         phy_io: old::CfgPhyIo {
-            backend: document.device.backend,
-            soapysdr: soapy,
+            backend: PhyBackend::None,
+            soapysdr: None,
         },
         net: old::CfgNetInfo {
             mcc: home.mcc,
@@ -501,7 +519,7 @@ pub fn compile(document: &StationDocument, target: &TargetProfile) -> Result<Com
             colour_code: c.colour_code,
         },
         duplex_table: old::duplex_dto_to_cfg(old::DuplexTableDto {
-            overrides: Some(cp.duplex.iter().map(|(i, hz)| (*i, *hz)).collect()),
+            overrides: Some(home.duplex.iter().map(|(i, hz)| (*i, *hz)).collect()),
             extra: HashMap::new(),
         })
         .map_err(invalid)?,
@@ -524,9 +542,10 @@ pub fn compile(document: &StationDocument, target: &TargetProfile) -> Result<Com
     let scanlists: Vec<_> = cfg.codeplug.scanlists.iter().map(|s| (&s.name, &s.talkgroups, s.active)).collect();
     let semantics = serde_json::json!({
         "compiler":COMPILER_VERSION,"target":target,"subscriber":document.subscriber,
-        "device":document.device,"seeds":seed,"duplex":cp.duplex,
+        "seeds":seed,"duplex":network_duplex(document),
         "home":[home.mcc,home.mnc],"networks":networks,"candidates":candidates,
-        "groups":groups,"scanlists":scanlists,"base_groups":cfg.ms.as_ref().map(|m| &m.attach_groups)
+        "groups":groups,"scanlists":scanlists,"base_groups":cfg.ms.as_ref().map(|m| &m.attach_groups),
+        "startup_choice":cp.startup.choice
     });
     let engine_fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(&semantics)?));
     let mut warnings = Vec::new();
@@ -548,6 +567,233 @@ pub fn compile(document: &StationDocument, target: &TargetProfile) -> Result<Com
         scan_candidates_hz: candidates,
         initial_groups,
         warnings,
+    })
+}
+
+fn network_duplex(document: &StationDocument) -> Vec<NetworkDuplex> {
+    let mut networks: Vec<_> = document
+        .codeplug
+        .networks
+        .iter()
+        .map(|n| NetworkDuplex {
+            mcc: n.mcc,
+            mnc: n.mnc,
+            overrides: n.duplex.clone(),
+        })
+        .collect();
+    networks.sort_by_key(|n| (n.mcc, n.mnc));
+    networks
+}
+
+pub fn validate_device(device: &DeviceConfig, target: &TargetProfile) -> Result<()> {
+    match (device.backend, &device.soapysdr) {
+        (PhyBackend::None, None) => return Ok(()),
+        (PhyBackend::SoapySdr, Some(_)) => {}
+        _ => {
+            return Err(invalid(
+                "host device must be explicit None without SDR settings, or SoapySdr with settings",
+            ));
+        }
+    }
+    let d = device.soapysdr.as_ref().expect("validated backend");
+    if !d.ppm_error.is_finite() || d.sample_rate.is_some_and(|v| !v.is_finite() || v <= 0.0) {
+        return Err(invalid("device rate/calibration must be finite and rate positive"));
+    }
+    if !target.allowed_sample_rates.is_empty()
+        && !d
+            .sample_rate
+            .is_some_and(|rate| target.allowed_sample_rates.iter().any(|v| f64::from(*v) == rate))
+    {
+        return Err(invalid("sample rate is not explicitly allowed by deployment target"));
+    }
+    for (direction, gains) in [("rx", &d.rx_gains), ("tx", &d.tx_gains)] {
+        for (name, value) in gains {
+            if name.is_empty() || name != &name.to_lowercase() || !value.is_finite() {
+                return Err(invalid("gain names must be nonempty/lowercase and values finite"));
+            }
+            if let Some((min, max)) = target.gain_limits.get(&format!("{direction}:{name}"))
+                && (!min.is_finite() || !max.is_finite() || min > max || value < min || value > max)
+            {
+                return Err(invalid("gain violates deployment restriction"));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_home(home: &HomeSelection, document: &StationDocument) -> Result<()> {
+    resolve_home(home, document).map(|_| ())
+}
+
+fn resolve_home(home: &HomeSelection, document: &StationDocument) -> Result<Option<String>> {
+    let cp = &document.codeplug;
+    if home.folder.as_ref().is_some_and(|id| !cp.folders.iter().any(|f| &f.id == id))
+        || home.scanlist.as_ref().is_some_and(|id| !cp.scanlists.iter().any(|s| &s.id == id))
+    {
+        return Err(invalid("startup home folder/scanlist reference is missing"));
+    }
+    if let Some(id) = &home.talkgroup {
+        let group = cp
+            .talkgroups
+            .iter()
+            .find(|g| &g.id == id)
+            .ok_or_else(|| invalid("startup home talkgroup reference is missing"))?;
+        if home.folder.is_some() && group.folder != home.folder {
+            return Err(invalid("startup home talkgroup is not in the selected folder"));
+        }
+        if home
+            .scanlist
+            .as_ref()
+            .is_some_and(|id| !cp.scanlists.iter().any(|s| &s.id == id && s.talkgroups.contains(&group.id)))
+        {
+            return Err(invalid("startup home talkgroup is not in the selected scanlist"));
+        }
+        return Ok(Some(id.clone()));
+    }
+    let scanlist = home.scanlist.as_ref().and_then(|id| cp.scanlists.iter().find(|s| &s.id == id));
+    if let Some(folder) = &home.folder {
+        return ordered(&cp.talkgroups, |g| (g.order, &g.id))
+            .into_iter()
+            .find(|g| g.folder.as_ref() == Some(folder) && scanlist.is_none_or(|s| s.talkgroups.contains(&g.id)))
+            .map(|g| Some(g.id.clone()))
+            .ok_or_else(|| invalid("startup home folder/scanlist scope has no talkgroup"));
+    }
+    if let Some(scanlist) = scanlist {
+        let id = scanlist
+            .talkgroups
+            .first()
+            .ok_or_else(|| invalid("startup home scanlist has no members"))?;
+        if !cp.talkgroups.iter().any(|g| &g.id == id) {
+            return Err(invalid("startup home scanlist references missing talkgroup"));
+        }
+        return Ok(Some(id.clone()));
+    }
+    Ok(None)
+}
+
+/// Resolve explicit boot policy. Last-valid uses a complete valid remembered intent or the declared fallback.
+pub fn resolve_startup(
+    document: &StationDocument,
+    remembered: Option<&crate::shared::OperatorState>,
+) -> Result<(crate::shared::OperatorState, Vec<String>)> {
+    use crate::shared::{OperatorState, validate_operator};
+    let (home, warning) = match &document.codeplug.startup.choice {
+        StartupChoice::Programmed { home } => (home, None),
+        StartupChoice::LastValid { fallback } => {
+            validate_home(fallback, document)?;
+            if let Some(remembered) = remembered
+                && validate_operator(remembered, document).is_ok()
+                && validate_home(
+                    &HomeSelection {
+                        talkgroup: remembered.selected_talkgroup.clone(),
+                        folder: remembered.selected_folder.clone(),
+                        scanlist: None,
+                    },
+                    document,
+                )
+                .is_ok()
+            {
+                return Ok((remembered.clone(), Vec::new()));
+            }
+            (
+                fallback,
+                Some("last-valid startup setting is unavailable or invalid; explicit programmed fallback selected".into()),
+            )
+        }
+    };
+    validate_home(home, document)?;
+    let mut enabled = document.codeplug.startup.enabled_scanlists.clone();
+    if let Some(scanlist) = &home.scanlist
+        && !enabled.contains(scanlist)
+    {
+        enabled.push(scanlist.clone());
+    }
+    let selected_talkgroup = resolve_home(home, document)?;
+    let state = OperatorState {
+        manual_talkgroups: selected_talkgroup.iter().cloned().collect(),
+        selected_talkgroup,
+        selected_folder: home.folder.clone(),
+        enabled_scanlists: enabled,
+        ..OperatorState::default()
+    };
+    validate_operator(&state, document)?;
+    Ok((state, warning.into_iter().collect()))
+}
+
+/// Materialize real host hardware and resolved startup intent. Only this effective digest can fence Ready.
+pub fn materialize_engine(
+    document: &StationDocument,
+    target: &TargetProfile,
+    device: &DeviceConfig,
+    remembered: Option<&crate::shared::OperatorState>,
+) -> Result<EffectiveStation> {
+    let (startup_operator, mut warnings) = resolve_startup(document, remembered)?;
+    let mut effective = materialize_with_intent(document, target, device, &startup_operator)?;
+    warnings.extend(effective.warnings);
+    effective.warnings = warnings;
+    Ok(effective)
+}
+
+/// Same-host restart/Apply preserves explicitly supplied current intent, not cold-boot defaults.
+pub fn materialize_with_intent(
+    document: &StationDocument,
+    target: &TargetProfile,
+    device: &DeviceConfig,
+    current: &crate::shared::OperatorState,
+) -> Result<EffectiveStation> {
+    validate_device(device, target)?;
+    crate::shared::validate_operator(current, document)?;
+    validate_home(
+        &HomeSelection {
+            talkgroup: current.selected_talkgroup.clone(),
+            folder: current.selected_folder.clone(),
+            scanlist: None,
+        },
+        document,
+    )?;
+    let programming = compile(document, target)?;
+    let startup_operator = current.clone();
+    let mut resolved = document.clone();
+    resolved.codeplug.startup.choice = StartupChoice::default();
+    resolved.codeplug.startup.enabled_scanlists = startup_operator.enabled_scanlists.clone();
+    for group in &startup_operator.manual_talkgroups {
+        if !resolved.codeplug.startup.attach_talkgroups.contains(group) {
+            resolved.codeplug.startup.attach_talkgroups.push(group.clone());
+        }
+    }
+    let compiled = compile(&resolved, target)?;
+    let mut cfg = compiled.stack_config()?;
+    let seed = &document.legacy_seeds;
+    cfg.phy_io = old::CfgPhyIo {
+        backend: device.backend,
+        soapysdr: device.soapysdr.as_ref().map(|d| old::CfgSoapySdr {
+            ul_freq: seed.initial_uplink_hz.unwrap_or(0.0),
+            dl_freq: seed
+                .initial_downlink_hz
+                .unwrap_or_else(|| compiled.scan_candidates_hz.first().copied().map(f64::from).unwrap_or(0.0)),
+            dl_freq_seeded: seed.initial_downlink_hz.is_none() && !compiled.scan_candidates_hz.is_empty(),
+            ppm_err: d.ppm_error,
+            device: d.selector.clone(),
+            fs: d.sample_rate,
+            rx_ch: d.rx_channel,
+            tx_ch: d.tx_channel,
+            rx_ant: d.rx_antenna.clone(),
+            tx_ant: d.tx_antenna.clone(),
+            rx_gains: d.rx_gains.clone().into_iter().collect(),
+            tx_gains: d.tx_gains.clone().into_iter().collect(),
+        }),
+    };
+    cfg.validate().map_err(invalid)?;
+    let semantics = serde_json::json!({"compiler":COMPILER_VERSION,"programming":compiled.engine_fingerprint,"host_device":device});
+    let fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(&semantics)?));
+    Ok(EffectiveStation {
+        engine_toml: old::to_toml_string(&cfg).map_err(invalid)?,
+        engine_fingerprint: fingerprint,
+        programming_fingerprint: programming.engine_fingerprint,
+        network_duplex: network_duplex(document),
+        startup_operator,
+        initial_groups: compiled.initial_groups,
+        warnings: compiled.warnings,
     })
 }
 
@@ -586,6 +832,13 @@ pub fn import_legacy(text: &str) -> Result<ImportResult> {
     let ms = cfg.ms.as_ref().ok_or_else(|| invalid("legacy subscriber is required"))?;
     let c = &cfg.codeplug;
     let group_id = |gssi: u32| format!("tg-{gssi:06x}");
+    let legacy_duplex: BTreeMap<_, _> = cfg
+        .duplex_table
+        .entries()
+        .iter()
+        .enumerate()
+        .filter_map(|(i, hz)| hz.map(|hz| (i as u8, hz)))
+        .collect();
     let mut networks: Vec<_> = c
         .networks
         .iter()
@@ -597,6 +850,7 @@ pub fn import_legacy(text: &str) -> Result<ImportResult> {
             mcc: n.mcc,
             mnc: n.mnc,
             priority_hint: n.priority,
+            duplex: legacy_duplex.clone(),
         })
         .collect();
     let home_network = format!("net-{}-{}", cfg.net.mcc, cfg.net.mnc);
@@ -608,6 +862,7 @@ pub fn import_legacy(text: &str) -> Result<ImportResult> {
             mcc: cfg.net.mcc,
             mnc: cfg.net.mnc,
             priority_hint: 0,
+            duplex: legacy_duplex.clone(),
         });
     }
     let frequency_lists: Vec<_> = c
@@ -656,26 +911,26 @@ pub fn import_legacy(text: &str) -> Result<ImportResult> {
         .collect();
     let s = cfg.phy_io.soapysdr.as_ref();
     let seed = &cfg.cell;
+    let host_device = DeviceConfig {
+        backend: cfg.phy_io.backend,
+        soapysdr: s.map(|s| SoapyDevice {
+            selector: s.device.clone(),
+            sample_rate: s.fs,
+            ppm_error: s.ppm_err,
+            rx_channel: s.rx_ch,
+            tx_channel: s.tx_ch,
+            rx_antenna: s.rx_ant.clone(),
+            tx_antenna: s.tx_ant.clone(),
+            rx_gains: s.rx_gains.clone().into_iter().collect(),
+            tx_gains: s.tx_gains.clone().into_iter().collect(),
+        }),
+    };
     let document = StationDocument {
         schema_version: DOCUMENT_VERSION,
         subscriber: Subscriber {
             issi: ms.issi,
             subscriber_class: ms.subscriber_class,
             registration: ms.registration.clone(),
-        },
-        device: Device {
-            backend: cfg.phy_io.backend,
-            soapysdr: s.map(|s| SoapyDevice {
-                selector: s.device.clone(),
-                sample_rate: s.fs,
-                ppm_error: s.ppm_err,
-                rx_channel: s.rx_ch,
-                tx_channel: s.tx_ch,
-                rx_antenna: s.rx_ant.clone(),
-                tx_antenna: s.tx_ant.clone(),
-                rx_gains: s.rx_gains.clone().into_iter().collect(),
-                tx_gains: s.tx_gains.clone().into_iter().collect(),
-            }),
         },
         legacy_seeds: LegacySeeds {
             initial_downlink_hz: s.and_then(|s| (s.dl_freq > 0.0 && !s.dl_freq_seeded).then_some(s.dl_freq)),
@@ -728,6 +983,7 @@ pub fn import_legacy(text: &str) -> Result<ImportResult> {
                 attach_talkgroups: Vec::new(),
                 raw_attach_groups: ms.attach_groups.clone(),
                 enabled_scanlists,
+                choice: StartupChoice::default(),
             },
             gateways: c
                 .gateways
@@ -759,13 +1015,6 @@ pub fn import_legacy(text: &str) -> Result<ImportResult> {
                     },
                 })
                 .collect(),
-            duplex: cfg
-                .duplex_table
-                .entries()
-                .iter()
-                .enumerate()
-                .filter_map(|(i, hz)| hz.map(|hz| (i as u8, hz)))
-                .collect(),
             features: Features {
                 home_display: c.home_display.map(|h| HomeDisplay {
                     enabled: h.enabled,
@@ -795,8 +1044,78 @@ pub fn import_legacy(text: &str) -> Result<ImportResult> {
     };
     let compiled = compile(&document, &TargetProfile::default())?;
     let mut warnings = compiled.warnings;
+    warnings.push(
+        "legacy SDR hardware was extracted as host_device; explicitly provision host TOML, never import it through programming edits"
+            .into(),
+    );
+    if !legacy_duplex.is_empty() {
+        warnings.push("legacy global duplex overrides were copied explicitly into every programmed network".into());
+    }
     if cfg.control.is_some() || cfg.telemetry.is_some() || raw.get("interface").is_some() || cfg.debug_log.is_some() {
         warnings.push("host listener/logging/legacy transport and credentials are excluded; provision host TOML and protected credential references separately".into());
     }
-    Ok(ImportResult { document, warnings })
+    Ok(ImportResult {
+        document,
+        host_device: Some(host_device),
+        warnings,
+    })
+}
+
+/// Authoritative host-device fragment for an explicit offline converter, never an HTTP programming write.
+pub fn host_device_toml(device: &DeviceConfig) -> Result<String> {
+    validate_device(device, &TargetProfile::default())?;
+    #[derive(Serialize)]
+    struct Fragment<'a> {
+        device: &'a DeviceConfig,
+    }
+    Ok(toml::to_string(&Fragment { device })?)
+}
+
+/// Explicit migration preserves old hardware as a separate receipt, never as v2 programming.
+pub fn migrate_document_v1(text: &str) -> Result<ImportResult> {
+    if text.len() > MAX_DOCUMENT_BYTES {
+        return Err(crate::Error::Quota("v1 document bytes"));
+    }
+    let mut value: serde_json::Value = serde_json::from_str(text)?;
+    let root = value
+        .as_object_mut()
+        .ok_or_else(|| invalid("v1 station document must be an object"))?;
+    if root.get("schema_version").and_then(serde_json::Value::as_u64) != Some(1) {
+        return Err(invalid("expected explicit station document version 1"));
+    }
+    let device = root.remove("device").ok_or_else(|| invalid("v1 station device is missing"))?;
+    let host_device: DeviceConfig = serde_json::from_value(device)?;
+    validate_device(&host_device, &TargetProfile::default())?;
+    root.insert("schema_version".into(), DOCUMENT_VERSION.into());
+    let cp = root
+        .get_mut("codeplug")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or_else(|| invalid("v1 codeplug missing"))?;
+    let duplex = cp.remove("duplex").unwrap_or_else(|| serde_json::json!({}));
+    let networks = cp
+        .get_mut("networks")
+        .and_then(serde_json::Value::as_array_mut)
+        .ok_or_else(|| invalid("v1 network list missing"))?;
+    if networks.is_empty() {
+        return Err(invalid(
+            "v1 migration needs an explicit home network before global duplex can be scoped; original document is unchanged",
+        ));
+    }
+    for network in networks {
+        let fields = network.as_object_mut().ok_or_else(|| invalid("v1 network must be an object"))?;
+        if fields.contains_key("duplex") {
+            return Err(invalid("v1 network unexpectedly contains a duplex policy"));
+        }
+        fields.insert("duplex".into(), duplex.clone());
+    }
+    let document: StationDocument = serde_json::from_value(value)?;
+    compile(&document, &TargetProfile::default())?;
+    Ok(ImportResult {
+        document,
+        host_device: Some(host_device),
+        warnings: vec![
+            "v1 hardware extracted as host_device; host TOML must explicitly adopt it".into(),
+            "v1 global duplex copied explicitly into every network; stable IDs and empty startup choices preserved".into(),
+        ],
+    })
 }

@@ -9,7 +9,7 @@ CREATE TABLE revisions (
     id TEXT PRIMARY KEY,
     ordinal INTEGER NOT NULL UNIQUE,
     parent TEXT REFERENCES revisions(id) ON DELETE SET NULL,
-    model_version INTEGER NOT NULL CHECK(model_version=1),
+    model_version INTEGER NOT NULL CHECK(model_version=2),
     codeplug_id TEXT NOT NULL,
     home_network TEXT NOT NULL,
     engine_fingerprint TEXT NOT NULL,
@@ -28,12 +28,14 @@ CREATE TABLE subscriber (
     subscriber_class INTEGER NOT NULL CHECK(subscriber_class BETWEEN 1 AND 16),
     registration TEXT NOT NULL CHECK(json_valid(registration))
 ) STRICT;
-CREATE TABLE device (
+CREATE TABLE revision_settings (
     revision_id TEXT PRIMARY KEY REFERENCES revisions(id) ON DELETE CASCADE,
-    backend TEXT NOT NULL CHECK(backend IN ('None','SoapySdr')),
-    programming TEXT CHECK(programming IS NULL OR json_valid(programming)),
     seeds TEXT NOT NULL CHECK(json_valid(seeds)),
     features TEXT NOT NULL CHECK(json_valid(features))
+) STRICT;
+CREATE TABLE legacy_host_devices (
+    revision_id TEXT PRIMARY KEY REFERENCES revisions(id) ON DELETE CASCADE,
+    programming TEXT NOT NULL CHECK(json_valid(programming))
 ) STRICT;
 CREATE TABLE networks (
     revision_id TEXT NOT NULL REFERENCES revisions(id) ON DELETE CASCADE,
@@ -115,10 +117,19 @@ CREATE TABLE contacts (
           (issi IS NULL AND gateway_id IS NOT NULL AND number IS NOT NULL)),
     FOREIGN KEY(revision_id,gateway_id) REFERENCES gateways(revision_id,id)
 ) STRICT;
-CREATE TABLE duplex (
-    revision_id TEXT NOT NULL REFERENCES revisions(id) ON DELETE CASCADE,
+CREATE TABLE network_duplex (
+    revision_id TEXT NOT NULL, network_id TEXT NOT NULL,
     idx INTEGER NOT NULL CHECK(idx BETWEEN 0 AND 7), hz INTEGER NOT NULL CHECK(hz>=0),
-    PRIMARY KEY(revision_id,idx)
+    PRIMARY KEY(revision_id,network_id,idx),
+    FOREIGN KEY(revision_id,network_id) REFERENCES networks(revision_id,id) ON DELETE CASCADE
+) STRICT;
+CREATE TABLE startup_home (
+    revision_id TEXT PRIMARY KEY REFERENCES revisions(id) ON DELETE CASCADE,
+    mode TEXT NOT NULL CHECK(mode IN ('programmed','last_valid')),
+    talkgroup_id TEXT, folder_id TEXT, scanlist_id TEXT,
+    FOREIGN KEY(revision_id,talkgroup_id) REFERENCES talkgroups(revision_id,id),
+    FOREIGN KEY(revision_id,folder_id) REFERENCES folders(revision_id,id),
+    FOREIGN KEY(revision_id,scanlist_id) REFERENCES scanlists(revision_id,id)
 ) STRICT;
 CREATE TABLE carrier_hints (
     revision_id TEXT NOT NULL REFERENCES revisions(id) ON DELETE CASCADE,
@@ -168,4 +179,4 @@ CREATE TABLE recording_gaps (
 CREATE INDEX journal_entity_id ON journal(entity,id);
 CREATE INDEX message_page ON messages(sequence,id);
 CREATE INDEX call_page ON calls(sequence,id);
-PRAGMA user_version=1;
+PRAGMA user_version=2;
