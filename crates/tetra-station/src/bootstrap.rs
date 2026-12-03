@@ -6,7 +6,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::model::DeviceConfig;
-use crate::{Result, invalid};
+use crate::{Result, TargetProfile, invalid};
 
 /// Authoritative host settings. Credential files contain secrets; this document only references them.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -17,6 +17,9 @@ pub struct HostConfig {
     /// Required for engine startup; absent legacy host files must be migrated explicitly.
     #[serde(default)]
     pub device: Option<DeviceConfig>,
+    /// Trusted deployment limits. The host checks these before SDR saves or startup.
+    #[serde(default)]
+    pub radio_limits: Option<TargetProfile>,
     pub management: ManagementConfig,
     #[serde(default)]
     pub logging: LoggingConfig,

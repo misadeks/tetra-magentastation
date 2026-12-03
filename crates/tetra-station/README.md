@@ -90,6 +90,10 @@ choices and the initial identity filter before starting radio processing.
 not the process's working directory. Hardware comes only from its `device`
 section. If hardware is missing, management can stay available, but the radio
 must not start with guessed settings from the database.
+The optional `[radio_limits]` section uses `TargetProfile` for deployment limits.
+Loading the file does not decide whether those limits are safe. The host checks
+them before real SDR saves or startup and keeps management available to report
+missing or invalid limits. Explicit offline hardware can use software-only limits.
 
 The host file also sets management addresses, allowed origins and server names,
 credential file references, logging and recovery behavior. `status()` leaves out

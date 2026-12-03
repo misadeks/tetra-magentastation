@@ -44,6 +44,7 @@ directory="logs"
     )
     .unwrap();
     let cfg = HostConfig::load(&path).unwrap();
+    assert!(cfg.radio_limits.is_none());
     let root = path.canonicalize().unwrap().parent().unwrap().to_path_buf();
     assert_eq!(cfg.storage.database, root.join("data").join("station.db"));
     assert_eq!(
@@ -60,6 +61,40 @@ directory="logs"
     public.management.bind = "127.0.0.1".parse().unwrap();
     public.management.served_authorities = vec!["*".into()];
     assert!(public.validate().is_err());
+}
+
+#[test]
+fn host_radio_limits_load_without_hiding_semantic_errors_from_management() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("host.toml");
+    std::fs::write(
+        &path,
+        r#"
+schema_version=1
+[storage]
+database="station.db"
+binding="binding.json"
+[management]
+bind="127.0.0.1"
+port=9100
+editor_enabled=true
+served_authorities=["localhost:9100"]
+[radio_limits]
+target_id=""
+max_scan_candidates=0
+max_initial_groups=0
+min_frequency_hz=0
+max_frequency_hz=0
+allowed_sample_rates=[]
+gain_limits={"tx:dac"=[5.0,-5.0]}
+"#,
+    )
+    .unwrap();
+    let config = HostConfig::load(&path).unwrap();
+    let limits = config.radio_limits.as_ref().unwrap();
+    assert_eq!(limits.gain_limits.get("tx:dac"), Some(&(5.0, -5.0)));
+    assert!(tetra_station::compile(&document(), limits).is_err());
+    assert!(config.status().editor_enabled);
 }
 
 #[test]
