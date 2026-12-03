@@ -29,33 +29,42 @@ cd tetra-magentastation
 cargo build --locked --release -p magentastation
 ```
 
-For offline management without an SDR:
+For the persistent host and browser editor, provision a private credential and
+host TOML using the [setup guide](docs/MS_GETTING_STARTED.md). Start from
+[`host.toml`](example_config/host.toml):
 
 ```sh
-./target/release/magentastation example_config/config-offline.toml
-```
-
-The MS listens on **`ws://127.0.0.1:9100/ms`**, using one versioned,
-full-duplex WebSocket for commands, responses, events and speech. Start the MS,
-then connect the [read-only reference client](examples/ms-interface/README.md).
-The separate Slint MMI needs migration to this session contract; its old
-two-listener mode works only with explicit `[interface] mode = "Legacy"`.
-
-For RF operation, install the SoapySDR driver for your device, copy
-[`config-ms.toml`](example_config/config-ms.toml) to `config.toml`, and set the
-SDR, network identity, ISSI, downlink frequencies and gains for your setup:
-
-```sh
-cp example_config/config-ms.toml config.toml
 ./target/release/magentastation config.toml
 ```
 
-The [setup guide](docs/MS_GETTING_STARTED.md) covers the radio and MMI builds,
-codec tables, audio/PTT, configuration, services and troubleshooting.
+The same listener serves the browser and the versioned **`magentastation-host-v1`**
+WebSocket at `/ms`. The host remains available while its radio child restarts.
+Host listener/security/database settings live in TOML; typed codeplug/radio
+revisions, messages, call history and portable operator state live in SQLite.
+Management editors do not seize the single RF controller lease.
+
+An explicit offline converter migrates existing radio TOML without opening a
+radio or store:
+
+```sh
+./target/release/magentastation --convert-legacy example_config/config-offline.toml --output station.json
+```
+
+Initialize the store explicitly from validated programming. The offline backend
+uses no SDR or simulated TDMA clock. For RF, install the matching driver and
+program the actual identity, acquisition and device settings; do not substitute
+example values for a deployed radio. RF operation requires authorization.
+
+The native MMI is a separate consumer. This repository provides its
+[integration contract](bins/magentastation/HOST_API.md) and a
+[read-only reference client](examples/ms-interface/README.md), not native-app
+changes. Old radio TOML/interfaces remain an explicit
+[compatibility runtime](examples/ms-interface/LEGACY_PROTOCOL.md), not the
+SQLite-backed product host.
 
 ## Capabilities
 
-The stack implements cell acquisition, random/reserved access, registration
+The radio stack implements cell acquisition, random/reserved access, registration
 and detach, group affiliation, group/individual/duplex call control, floor
 control, TCH/S speech transport, DTMF, SDS/status and SDS-TL reports.
 
@@ -65,6 +74,13 @@ supplementary services are not implemented. There is no BS or monitor runtime.
 The offline backend handles management only, not calls or simulated RF.
 See [architecture and limitations](docs/MS_MODE.md) for details.
 
+Configuration Save, boot selection and live activation are distinct. Metadata-only
+Apply avoids unnecessary radio restarts; effective engine changes use a controlled
+restart with actual call-state admission. Shared history uses durable cursors,
+outbox custody and explicit unknown outcomes, not a promise of exactly-once RF
+delivery. The current backend cannot provide correlated lower-layer SDS transfer
+success or safe cross-epoch remote-report matching.
+
 ## Libraries and documentation
 
 The radio uses allocator-free `no_std` protocol and type libraries, pure
@@ -72,11 +88,15 @@ channel-coding algorithms, and `std`-based application support and platform
 adapters for SDR, network and filesystem I/O. These also run in headless and
 embedded-Linux applications; they do not require a graphical desktop.
 An optional C ABI exposes seven independently owned protocol components.
+[`tetra-station`](crates/tetra-station/README.md) provides the host-only typed
+programming/compiler and SQLite authority; it is not a dependency of the
+portable cores.
 
 - [Setup: radio, MMI and audio](docs/MS_GETTING_STARTED.md)
 - [Radio configuration reference](docs/MS_CONFIG.md)
 - [MS architecture and limitations](docs/MS_MODE.md)
 - [Control, telemetry, provisioning and speech interface](examples/ms-interface/README.md)
+- [Persistent host API and native-client contract](bins/magentastation/HOST_API.md)
 - [ETSI user-SAP catalog and implementation coverage](docs/MS_USER_SAP.md)
 - [Portable Rust/C integration and memory budgets](docs/PORTABLE_MS.md)
 - [Portable MLE component](docs/PORTABLE_MLE.md)

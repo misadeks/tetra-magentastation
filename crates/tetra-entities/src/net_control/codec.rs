@@ -73,7 +73,7 @@ mod tests {
     #[test]
     fn documented_json_requests_and_responses_match_control_schema() {
         let codec = ControlCodecJson;
-        let document = include_str!("../../../../examples/ms-interface/README.md");
+        let document = include_str!("../../../../examples/ms-interface/LEGACY_PROTOCOL.md");
         for section in document.split("```json\n").skip(1) {
             let snippet = section.split("```").next().unwrap();
             assert!(

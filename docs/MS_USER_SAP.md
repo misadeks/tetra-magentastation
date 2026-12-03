@@ -335,6 +335,7 @@ The following are deliberately local extensions, not new ETSI primitives:
 | Provisioning and state | `Management` commands and responses | Non-standard Plane B; [`management` definitions](../crates/tetra-entities/src/management/mod.rs) |
 | Speech transport | `MsUplinkSpeech`, `MsSpeechFrame` | Application transport of encoded speech bits, not a new TNCC signaling primitive |
 | Cell survey | `MsScanResult`, `MsScanComplete`, management scan/camp commands | Local operator workflow over radio capabilities |
+| Operator results | Generation/handle-correlated `OperatorOutcome` and survey/camp observations | Host `radio.operation` events; execution failures/cancellation are distinct from admission |
 | SDS-TL convenience operations | Message/report helpers and tracking cancellation | Explicit adapters over SDS-TL, not additional ETSI SAP names |
 | Legacy events/placeholders | `MsRegistration`, `MsDeregistration`, `MsGroupAttach`, `MsGroupDetach`, `CommandA`, `TestCmdB`, `SendSds` | Historical schema entries, not standards-conformance evidence |
 

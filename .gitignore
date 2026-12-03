@@ -4,3 +4,13 @@
 /config.toml
 *.elf
 __pycache__/
+
+# Local station authority, private exports and credentials.
+/station-data/
+/station.json
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+*.binding.json
+*.token

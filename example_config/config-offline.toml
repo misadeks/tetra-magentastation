@@ -1,5 +1,6 @@
 # Offline management only: no SDR is opened and no TDMA clock is fabricated.
-# Start this MS, then connect the reference interface client.
+# Legacy compatibility input or explicit --convert-legacy import source.
+# For the persistent host/browser use host.toml and initialize the SQLite store.
 config_version = "0.7"
 stack_mode = "Ms"
 

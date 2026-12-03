@@ -1,0 +1,32 @@
+# Persistent host. Copy to config.toml; paths resolve relative to that file.
+# Provision station-data/management.token before starting.
+schema_version = 1
+
+[storage]
+database = "station-data/station.sqlite"
+binding = "station-data/station.binding.json"
+
+[management]
+bind = "127.0.0.1"
+port = 9100
+editor_enabled = true
+served_authorities = ["127.0.0.1:9100", "localhost:9100"]
+allowed_origins = ["http://127.0.0.1:9100", "http://localhost:9100"]
+token_file = "station-data/management.token"
+
+# Non-loopback access requires actual TLS and an explicitly trusted authority.
+# [management.tls]
+# certificate_file = "station-data/server.crt"
+# private_key_file = "station-data/server.key"
+
+[logging]
+filter = "info"
+
+[recovery]
+allow_last_good_fallback = false
+backup_directory = "station-data/backups"
+
+[supervisor]
+max_fault_restarts = 3
+restart_delay_ms = 1000
+init_timeout_ms = 30000

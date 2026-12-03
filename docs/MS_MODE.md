@@ -8,9 +8,11 @@ ETSI TS 100 392-2 V3.10.1 (2023-03).
 ## Components
 
 ```text
-Slint MMI or another application (UI, microphone/speaker, ACELP)
-    | outbound client -> MS-owned WebSocket: versioned JSON text sessions
-Application/platform adapters (tetra-entities, tetra-config)
+Browser CPS / native client (native audio and ACELP)
+    | authenticated HTTP / versioned WebSocket
+Persistent host: configuration, SQLite history/outbox, health, RF lease
+    | bounded generation-fenced control / separate lossy speech IPC
+Supervised radio engine: application/platform adapters
     | events and actions
 tetra-ms-core (LLC, MAC/RA/reassembly, MM, MLE, CMCE, SDS)
     |
@@ -20,6 +22,12 @@ Host PHY/LMAC -> tetra-phy-core (logical-channel coding)
     |
 SoapySDR: receive downlink, transmit granted uplink bursts
 ```
+
+Host bootstrap TOML and station SQLite have distinct authorities. Saved,
+boot-selected, applying and live active revisions are separate. Normal Apply
+does not exit the host; it restarts the supervised radio engine only when its
+compiled effective settings differ. Management/history/health remain available
+when the engine is stopped or fails. Database work stays off RF processing.
 
 The protocol state machines live in the allocator-free core. Application adapters
 translate SAPs/buffers, track receipts, queue speech, log events, and handle
@@ -107,7 +115,8 @@ This API and its offline tests do not qualify RF timing or interoperability.
 | CMCE | Group, individual and duplex calls, floor control, restoration paths, DTMF and concurrent-call arbitration | Full supplementary services |
 | SDS | Data/status, SDS-TL transfer/report/ACK tracking, delivery/read reports and cancellation | Concatenated messages |
 | Speech | Decoded downlink bits/BFI and grant-gated uplink bits | No in-stack ACELP codec or audio device |
-| Interfaces | TNMM/TNCC/TNSDS, state, codeplug/config persistence and supervised restart | Management is application-defined, not standardized PEI |
+| Host | Typed codeplug revisions/CAS, shared history/outbox/operator state, health, secured management roles and supervised radio Apply | No exactly-once RF, automatic speech recording or native MMI implementation |
+| Interfaces | Standard SAP subsets over the versioned host API; browser management and one RF lease | Management/storage/health/speech framing are application-defined, not standardized PEI |
 
 There is no BS or monitor runtime, DMO, air-interface encryption or SNDCP
 packet-data service. Carrier override hints (including `rx_only`) are stored
@@ -116,16 +125,29 @@ Schema entries for dormant procedures do not imply those procedures work.
 The [user-SAP catalog](MS_USER_SAP.md) distinguishes standardized primitives,
 implemented subsets, schema-only types and custom extensions.
 
-The default std application gateway listens on loopback port 9100, `/ms`, and
-shares one full-duplex connection for commands/responses/events/speech.
-Authentication and schema negotiation precede controller ownership; a shared
-router snapshot orders registration and call/floor state against later events.
+The default std host gateway listens on loopback port 9100, serves the embedded
+browser and upgrades `/ms` with `magentastation-host-v1`. Authentication and
+server-granted roles precede access. Multiple management editors can coexist
+with one RF controller. A shared router snapshot orders registration and
+call/floor state against later events.
 Session revocation fences queued/deferred commands and controller audio/TX,
 without deregistering the radio or clearing receive-only calls. Slow critical
 consumers disconnect/resnapshot; speech expires. This is implementation-defined
 platform policy, not portable core behavior or standardized PEI.
-See the [wire contract](../examples/ms-interface/README.md) for all bounds and
-explicit legacy compatibility. The old Slint MMI requires migration or Legacy mode.
+Semantic recording is independent of connected subscribers. Speech is lossy;
+PTT/release and critical control are not. Engine/host/controller generations
+fence stale commands. Recording overflow and uncertain crash tails remain
+visible gaps, not fabricated recovered messages.
+
+The durable outbox distinguishes custody, admission, local transfer evidence
+and remote reports. This backend currently lacks handle-correlated local SDS
+transfer results and reliable cross-epoch remote-report matching. Unmatched
+TLSDS reports remain evidence, not proof that a particular outgoing message
+was delivered. Restore quarantines uncertain pending sends.
+
+See the [wire contract](../examples/ms-interface/README.md) for bounds and
+explicit legacy compatibility. The native MMI requires integration with that
+contract; this repository does not modify it.
 
 Software regression and cross-compilation do not establish live RF
 interoperability. Driver/sample timing, RF performance and embedded stack

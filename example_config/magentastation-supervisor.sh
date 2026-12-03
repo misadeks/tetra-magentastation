@@ -1,4 +1,6 @@
 #!/bin/sh
+# LEGACY RADIO-TOML ONLY. The persistent host supervises its own radio child;
+# use the current systemd example for that product.
 # Minimal supervisor wrapper for the TETRA MagentaStation MS stack, as an
 # alternative to systemd (NON-STANDARD, Plane B management interface).
 #
