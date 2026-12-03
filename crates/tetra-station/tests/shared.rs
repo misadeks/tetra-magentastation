@@ -218,6 +218,67 @@ fn retention_expires_cursors_without_discarding_unread_or_uncertain_payloads() {
 }
 
 #[test]
+fn recording_gap_rotation_remains_bounded_and_reports_deleted_evidence_across_reopen() {
+    let (dir, mut store) = setup();
+    let unread = store.append_incoming(&body()).unwrap();
+    let queued = store.submit_outgoing(&submission(&store), &body()).unwrap();
+    let gap = RecordingGap {
+        started: time(),
+        ended: None,
+        known_dropped: None,
+        unknown_tail: true,
+        reason: "previous process tail was not durably observed".into(),
+    };
+    let first = store.record_gap(&gap).unwrap();
+    for _ in 1..1024 {
+        store.record_gap(&gap).unwrap();
+    }
+    let before_rotation = store.sync_status().unwrap().head;
+    let newest = store.record_gap(&gap).unwrap();
+    let changes = store.changes(&before_rotation, 10).unwrap();
+    assert_eq!(changes.entries.len(), 2);
+    assert!(
+        changes
+            .entries
+            .iter()
+            .any(|entry| entry.entity == Entity::Gap && entry.id == newest && !entry.deleted && entry.version == 1)
+    );
+    assert!(
+        changes
+            .entries
+            .iter()
+            .any(|entry| entry.entity == Entity::Gap && entry.id == first && entry.deleted && entry.version == 2)
+    );
+    assert_eq!(store.recording_gaps(1).unwrap()[0].0, newest);
+    drop(store);
+
+    let db = dir.path().join("station.db");
+    let connection = rusqlite::Connection::open(&db).unwrap();
+    let count: i64 = connection
+        .query_row("SELECT count(*) FROM recording_gaps", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 1024);
+    let first_exists: bool = connection
+        .query_row("SELECT EXISTS(SELECT 1 FROM recording_gaps WHERE id=?)", [&first], |row| row.get(0))
+        .unwrap();
+    assert!(!first_exists);
+    drop(connection);
+    let mut store = Store::open(&db, &dir.path().join("binding")).unwrap();
+    let recovered_gap = store.record_gap(&gap).unwrap();
+    assert_eq!(store.recording_gaps(1).unwrap()[0].0, recovered_gap);
+    store
+        .retain(&RetentionPolicy {
+            keep_read_messages: 100,
+            keep_ended_calls: 100,
+            journal_entries: 1,
+        })
+        .unwrap();
+    assert!(matches!(store.changes(&before_rotation, 10), Err(Error::ResyncRequired)));
+    assert!(store.message(&unread.id).unwrap().body.is_some());
+    assert_eq!(store.message(&queued.id).unwrap().outbox.unwrap().state, OutboxState::Queued);
+}
+
+#[test]
 fn operator_state_is_shared_cas_validated_and_not_startup_programming() {
     let (_dir, mut store) = setup();
     let heads = store.heads().unwrap();

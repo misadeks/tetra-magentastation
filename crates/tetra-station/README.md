@@ -164,6 +164,13 @@ specific document. Selections/remembered list intent are not startup programming
 actual affiliations or permission to resume after cold boot. There are no
 persisted PTT/grant/call-control fields. `record_gap` distinguishes known drops
 from unknown crash tails; it does not fabricate loss counts.
+Gap evidence retains the latest 1,024 immutable records by creation sequence.
+Each new gap atomically rotates any oldest excess bodies and appends their
+version-2 `gap` deletion tombstones alongside the new version-1 journal entry.
+Valid cursors observe those deletions; once their bounded journal horizon expires,
+clients must resnapshot rather than assume missing evidence never existed.
+This explicit diagnostic retention never purges unread messages or outbox data,
+and filling the gap history cannot permanently prevent recording recovery gaps.
 
 `interrupt_open_calls` closes unfinalized observations as interrupted/unknown
 after engine loss; it does not synthesize clean release or successful audio.

@@ -14,6 +14,7 @@ const MAX_MESSAGE_BYTES: i64 = 64 * 1024 * 1024;
 const MAX_CALLS: i64 = 10_000;
 const MAX_JOURNAL: i64 = 20_000;
 const MAX_ATTEMPTS: i64 = 16;
+const MAX_RECORDING_GAPS: i64 = 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1034,6 +1035,7 @@ impl Store {
         })
     }
 
+    /// Retains the latest 1024 immutable gaps; rotation emits version-2 journal tombstones.
     pub fn record_gap(&mut self, gap: &RecordingGap) -> Result<String> {
         validate_time(&gap.started)?;
         if let Some(end) = &gap.ended {
@@ -1045,13 +1047,17 @@ impl Store {
             ));
         }
         let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let count: i64 = tx.query_row("SELECT count(*) FROM recording_gaps", [], |r| r.get(0))?;
-        if count >= 1024 {
-            return Err(Error::Quota("recording gaps; explicit maintenance required"));
-        }
         let id = Uuid::new_v4().to_string();
         tx.execute("INSERT INTO recording_gaps(id,body) VALUES(?,?)", params![id, encode(gap)?])?;
         journal(&tx, "gap", &id, 1, false)?;
+        let expired = tx
+            .prepare("SELECT id FROM recording_gaps ORDER BY sequence DESC LIMIT -1 OFFSET ?")?
+            .query_map([MAX_RECORDING_GAPS], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for expired_id in expired {
+            tx.execute("DELETE FROM recording_gaps WHERE id=?", [&expired_id])?;
+            journal(&tx, "gap", &expired_id, 2, true)?;
+        }
         tx.commit()?;
         Ok(id)
     }
