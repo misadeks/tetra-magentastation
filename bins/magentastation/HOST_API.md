@@ -62,6 +62,52 @@ and enqueue are ordered together; a private event for one client creates no
 gap for another. Pre-snapshot events are superseded, not replayed backward.
 This ephemeral session sequence is not a durable history cursor.
 
+### Wire types and authorization
+
+The external client envelope is defined in
+[`host/server.rs`](src/host/server.rs); command/response payloads are
+[`ControlCommand` / `ControlResponse`](../../crates/tetra-entities/src/net_control/commands.rs).
+JSON enum payloads retain Rust's externally tagged spelling, for example
+`{"Management":{"GetState":{"handle":1}}}`. These payload types do not change
+the outer host protocol into the legacy protocol. The host/engine IPC in
+`host/ipc.rs` is private and is not another native-client endpoint.
+
+| Access | Operations |
+| --- | --- |
+| Any authenticated granted role | `host.status`, `host.health` |
+| Controller authorization | `radio.acquire` |
+| Current owning session and fresh engine/lease | `radio.command`, `radio.release`, uplink speech |
+| Management authorization | Configuration, engine lifecycle, operator state, history, messages, maintenance and store recovery |
+
+`welcome` has `type:"welcome"`, `version:1`, `session` and `host_lifetime`
+strings, granted `roles` (unordered), `controller`, `capabilities`,
+`max_message_bytes`, `heartbeat_seconds`, and `timeout_seconds`.
+`controller` is either `null` or
+`{lease:u64,engine_generation:u64}`. Requesting the controller role attempts
+initial acquisition, but authorization alone is not ownership: a stopped
+engine or occupied slot leaves `controller:null`. Call `radio.acquire` to
+obtain an explicit success/error after readiness or availability changes.
+Repeated acquisition by the current owner returns its existing identity.
+
+The initial `snapshot` contains `type`, `sequence:0`, `status`, and `health`.
+`status` contains `host_lifetime`, `storage`, `engine`, `controller:{held}`,
+and `capabilities`. The exact engine DTO is
+[`EngineState`](src/host/supervisor.rs); it includes generation, lifecycle
+state/reason, actual runtime/calls, active/applying/last-active evidence and
+operator state. `health` adds independent host uptime, measurement
+value/reason/age, recording delay/loss, queue resources and TETRA observations.
+Unavailable measurements use `null` plus a reason, not an invented zero.
+See [`Service::status` / `health`](src/host/service.rs) for their JSON fields.
+
+`health` events carry that health object. `configuration`, `engine`,
+`engine.fallback` and `history` events are change/lifecycle hints: their
+payloads may be partial, so refetch authoritative status, programming or
+durable history rather than treating every hint as a complete snapshot.
+`controller.revoked` carries `{lease,reason}` and immediately invalidates
+local transmit intent. The radio-specific event payloads are defined below.
+RPC responses and asynchronous events can interleave; correlate responses by
+request ID and do not infer command success from their arrival order.
+
 ## Programming and lifecycle
 
 | Operation | Arguments | Result |
@@ -106,12 +152,24 @@ may request management and controller roles together. `radio.command` takes
 `command_id`, not radio success. `radio.response` and `radio.operation` events
 provide local admission and correlated scan/camp outcomes. Reconnect status
 includes the radio operator/survey state plus bounded pending/recent operation
-identities. Responses carry the engine generation and controller lease;
-discard outcomes from an obsolete engine/lease. Camp's legacy `register` flag means
+identities. Discard outcomes from an obsolete engine/lease. Camp's legacy `register` flag means
 force registration versus normal policy; `false` is not receive-only.
 The host allocates per-engine SAP handles; correlate by the outer `command_id`,
 not the supplied legacy payload handle. Raw `GetConfig` is an engine-loaded
 diagnostic export, not the saved or metadata-published programming head.
+
+The queued result is
+`{command_id,state:"queued",engine_generation,lease}`.
+A `radio.response` event's payload is either
+`{command_id,engine_generation,lease,payload:ControlResponse}` or
+`{command_id,engine_generation,error:{code,message}}`.
+The rejection variant has no lease field: correlate it with the original
+pending command and its captured lease; never reattach an old command to a
+new lease. `radio.operation` carries
+`{engine_generation,operation_id,outcome:OperatorOutcome}`.
+`radio.event` carries `{engine_generation,payload:ServerFrame}`.
+The nested [`ServerFrame`](../../crates/tetra-entities/src/ms_interface/mod.rs)
+is an engine observation, not a second outer handshake/session.
 
 Unversioned `SetConfig`/`ApplyConfig` cannot write this store. Use the typed CAS
 operations. SDS submissions use the durable messages API rather than a
@@ -123,6 +181,22 @@ Downlink speech frames carry the fresh generation and lease. Local IPC speech
 is bounded to two frames and 120 ms age, using process-independent OS
 monotonic uptime, never a serialized Rust `Instant`. Reliable PTT/release
 commands are not put in a lossy speech queue.
+
+Uplink `payload` is the externally tagged `ControlCommand` variant:
+`{"MsUplinkSpeech":{"call_identifier":7,"frame_bits":274,"data":bits}}`,
+where `bits` denotes an array of exactly 274 integer entries, each `0` or `1`
+(two 137-bit ACELP frames). This notation is structural, not a literal JSON
+message: supply the actual vocoder bits. They are **one bit per byte entry**,
+not packed bytes or PCM. Uplink has no sequence, BFI or request-handle field.
+It is fire-and-forget and still requires fresh transmit intent and an actual
+floor grant.
+
+Downlink is `{type:"speech",engine_generation,lease,payload:ServerFrame}`.
+Its nested `ServerFrame::Speech.payload` is
+[`TelemetryEvent::MsSpeechFrame`](../../crates/tetra-entities/src/net_telemetry/events.rs):
+`call_identifier`, `timeslot`, `sequence`, optional `transmitting_party_ssi`,
+`frame_bits`, `bad_frame`, and `data`. Honor its sequence/BFI and bit layout.
+Do not use the nested engine session string as the outer host session ID.
 
 ## History, custody and maintenance
 
