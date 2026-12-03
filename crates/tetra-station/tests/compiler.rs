@@ -146,6 +146,67 @@ fn exact_target_limits_deduplicate_candidates_and_count_the_initial_group_union(
 }
 
 #[test]
+fn inactive_lists_obey_frequency_limits_without_using_active_scan_capacity() {
+    let mut doc = offline();
+    let mut target = TargetProfile {
+        min_frequency_hz: 400_000_000,
+        max_frequency_hz: 400_375_000,
+        ..TargetProfile::handset()
+    };
+    for source in [
+        FrequencySource::List {
+            frequencies_hz: vec![399_999_999],
+        },
+        FrequencySource::List {
+            frequencies_hz: vec![400_375_001],
+        },
+        FrequencySource::Range {
+            band: 4,
+            start_carrier: 0,
+            stop_carrier: 1,
+            step: 1,
+            offsets_hz: vec![-6250],
+        },
+        FrequencySource::Range {
+            band: 4,
+            start_carrier: 14,
+            stop_carrier: 15,
+            step: 1,
+            offsets_hz: vec![6250],
+        },
+    ] {
+        doc.codeplug.frequency_lists = vec![FrequencyList {
+            id: "unused".into(),
+            name: "Unused".into(),
+            order: 0,
+            dwell_ms_hint: 1000,
+            source,
+        }];
+        assert!(doc.codeplug.acquisition.is_empty());
+        assert!(
+            compile(&doc, &target).is_err(),
+            "an inactive list bypassed deployment frequency limits"
+        );
+    }
+    target.max_frequency_hz = 400_800_000;
+    doc.codeplug.frequency_lists = (0..2)
+        .map(|index| FrequencyList {
+            id: format!("list-{index}"),
+            name: format!("List {index}"),
+            order: index,
+            dwell_ms_hint: 1000,
+            source: FrequencySource::List {
+                frequencies_hz: (0..16).map(|offset| 400_000_000 + (index * 16 + offset) * 25_000).collect(),
+            },
+        })
+        .collect();
+    doc.codeplug.acquisition = vec!["list-0".into()];
+    assert_eq!(compile(&doc, &target).unwrap().scan_candidates_hz.len(), 16);
+    doc.codeplug.acquisition.push("list-1".into());
+    assert!(compile(&doc, &target).is_err());
+}
+
+#[test]
 fn unsupported_registration_mixed_frequency_sources_and_invalid_seeds_fail_honestly() {
     let mut doc = offline();
     doc.subscriber.registration.class_of_ms = 0x100_0000;

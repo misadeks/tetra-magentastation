@@ -345,15 +345,19 @@ pub fn compile(document: &StationDocument, target: &TargetProfile) -> Result<Com
 
     let mut expanded = HashMap::new();
     for list in &cp.frequency_lists {
-        expanded.insert(list.id.as_str(), frequencies(&list.source, target.max_scan_candidates)?);
+        let frequencies = frequencies(&list.source, target.max_scan_candidates)?;
+        if frequencies
+            .iter()
+            .any(|hz| *hz < target.min_frequency_hz || *hz > target.max_frequency_hz)
+        {
+            return Err(invalid("configured frequency outside deployment target"));
+        }
+        expanded.insert(list.id.as_str(), frequencies);
     }
     let mut candidates = Vec::new();
     let mut candidate_set = HashSet::new();
     for id in &cp.acquisition {
         for &hz in &expanded[id.as_str()] {
-            if hz < target.min_frequency_hz || hz > target.max_frequency_hz {
-                return Err(invalid("acquisition frequency outside deployment target"));
-            }
             if candidate_set.insert(hz) {
                 if candidates.len() == target.max_scan_candidates {
                     return Err(invalid("deduplicated scan candidates exceed target capacity"));

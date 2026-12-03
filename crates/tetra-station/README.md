@@ -28,7 +28,9 @@ Before saving, the library checks values, references and size limits. It rejects
 missing IDs, invalid radio values and frequency ranges that exceed the target's
 capacity. The initial group limit is 63. The usual scan limit is 256 frequencies,
 or 16 for the smaller target. A target can also limit frequencies, sample rates
-and gains. Passing these checks does not prove that the hardware supports them.
+and gains. Frequency limits apply to unused lists too. Only selected acquisition
+lists count toward the combined active scan limit.
+Passing these checks does not prove that the hardware supports them.
 
 ## Loading settings into the radio
 
