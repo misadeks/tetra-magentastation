@@ -1,3 +1,4 @@
+mod convert;
 mod host;
 mod legacy;
 
@@ -11,11 +12,19 @@ struct Args {
     config: Option<PathBuf>,
     #[arg(long, hide = true)]
     engine: bool,
+    /// Convert legacy radio TOML to typed station JSON without starting the host or radio.
+    #[arg(long, value_name = "RADIO_TOML", conflicts_with_all = ["config", "engine"])]
+    convert_legacy: Option<PathBuf>,
+    /// Write converted UTF-8 JSON to a new file rather than stdout; never overwrite a file.
+    #[arg(long, value_name = "STATION_JSON", requires = "convert_legacy")]
+    output: Option<PathBuf>,
 }
 
 fn main() {
     let args = Args::parse();
-    let result = if args.engine {
+    let result = if let Some(input) = args.convert_legacy {
+        convert::legacy(&input, args.output.as_deref())
+    } else if args.engine {
         host::engine::run()
     } else if let Some(path) = args.config {
         match std::fs::read_to_string(&path) {
