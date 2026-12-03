@@ -7,6 +7,10 @@ use tetra_saps::SapMsg;
 /// Trait for TETRA entities
 /// Used by MessageRouter for passing messages between entities
 pub trait TetraEntityTrait: Send + AsAny {
+    fn has_active_calls(&self) -> bool {
+        false
+    }
+
     fn controller_lost(&mut self, _queue: &mut MessageQueue) {}
 
     fn interface_state(&self) -> Option<crate::management::MsRuntimeState> {

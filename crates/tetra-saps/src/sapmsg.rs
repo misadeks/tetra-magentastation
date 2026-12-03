@@ -172,11 +172,14 @@ pub enum SapMsgInner {
     TnccTxRequest(TnccTxRequest),
     TnccTxIndication(TnccTxIndication),
     TnccTxConfirm(TnccTxConfirm),
+    /// Application operator result, not an ETSI-defined LMM primitive.
+    LmmMleOperatorResultInd(tetra_core::control::OperatorOutcome),
 }
 
 impl Display for SapMsgInner {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            SapMsgInner::LmmMleOperatorResultInd(_) => write!(f, "LmmMleOperatorResultInd"),
             // TP-SAP
             // SapMsgInner::TpUnitdataInd(_) => write!(f, "TpUnitdataInd"),
 

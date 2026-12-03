@@ -252,6 +252,7 @@ pub struct LmmMleUpdateReq {
 /// survey ([`LmmMleScanReq`]) and an explicit camp ([`LmmMleCampReq`]).
 #[derive(Debug, Clone)]
 pub struct LmmMleSelectionModeReq {
+    pub context: Option<tetra_core::control::OperatorContext>,
     pub manual: bool,
 }
 
@@ -262,6 +263,7 @@ pub struct LmmMleSelectionModeReq {
 /// progress. The survey transmits nothing and does not camp.
 #[derive(Debug, Clone)]
 pub struct LmmMleScanReq {
+    pub context: Option<tetra_core::control::OperatorContext>,
     pub start: bool,
 }
 
@@ -273,6 +275,7 @@ pub struct LmmMleScanReq {
 /// registration decision itself remains in MM (cl. 16.4).
 #[derive(Debug, Clone)]
 pub struct LmmMleCampReq {
+    pub context: Option<tetra_core::control::OperatorContext>,
     pub carrier_hz: u32,
     pub register: bool,
 }

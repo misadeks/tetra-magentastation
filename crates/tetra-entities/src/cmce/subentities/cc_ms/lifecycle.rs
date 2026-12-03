@@ -46,6 +46,10 @@ impl CcMsSubentity {
         self.dispatch(queue, CmceEvent::Reopen);
     }
 
+    pub fn has_active_calls(&self) -> bool {
+        !self.core.calls.is_empty() || !self.core.pending_originations.is_empty()
+    }
+
     pub fn controller_lost(&mut self, queue: &mut MessageQueue) {
         self.require_tx_intent = true;
         self.tx_intent.clear();

@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tetra_config::magentastation::SharedConfig;
+use tetra_core::control::{OperatorAction, OperatorContext, OperatorOutcome, OperatorStatus, SurveyPhase, SurveyProgress};
 use tetra_core::tetra_entities::TetraEntity;
 use tetra_core::{BitBuffer, Layer2Service, Sap, TdmaTime, TetraAddress, TxReporter, TxState};
 use tetra_saps::lmm::{LmmMleActivateConf, LmmMleCampReq, LmmMleIdentitiesReq, LmmMleScanReq, LmmMleSelectionModeReq, LmmMleUnitdataReq};
@@ -262,7 +263,12 @@ impl MmMs {
                 }
                 MmAction::DetachComplete => {
                     if std::mem::take(&mut self.pending_scan_after_detach) {
-                        self.send_lmm_to_mle(queue, SapMsgInner::LmmMleScanReq(LmmMleScanReq { start: true }));
+                        let context = {
+                            let mut state = self.config.state_write();
+                            state.survey.phase = SurveyPhase::Starting;
+                            state.survey.context
+                        };
+                        self.send_lmm_to_mle(queue, SapMsgInner::LmmMleScanReq(LmmMleScanReq { context, start: true }));
                     }
                 }
             }
@@ -587,11 +593,12 @@ impl MmMs {
         use crate::management::ManagementResponse;
         use crate::net_control::ControlResponse;
 
+        let restart_required = self.restart_required;
         let ack = |accepted: bool, message: String| {
             ControlResponse::Management(ManagementResponse::Ack {
                 handle,
                 accepted,
-                restart_required: false,
+                restart_required,
                 message,
             })
         };
@@ -686,14 +693,27 @@ impl MmMs {
     /// #4). These operations retune the SDR / change the serving cell, which
     /// would disrupt an active call, so they must be blocked while a call is up.
     ///
-    /// MM does not yet hold CMCE call state (there is no CMCE->MM call-active
-    /// signalling primitive in the stack). Rather than invent one or guess, the
-    /// guard is intentionally conservative-but-honest: it is a single chokepoint
-    /// so that, once a CMCE->MM "call active" indication is wired, only this
-    /// method changes. Today it returns `Ok(())` (no known active call visible to
-    /// MM). Documented as a follow-up; the survey itself is receive-only.
+    /// The router refreshes application call activity from CMCE before control
+    /// execution. This is local coordination, not an invented ETSI SAP primitive.
     fn manual_selection_allowed(&self) -> Result<(), String> {
-        Ok(())
+        if self.config.state_read().call_active {
+            Err("a call is active or being established".to_string())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn operator_context(&self, handle: u32) -> OperatorContext {
+        OperatorContext {
+            handle,
+            controller_generation: self.control.as_ref().map_or(0, ControlEndpoint::selected_session),
+        }
+    }
+
+    fn record_operator_outcome(&self, outcome: OperatorOutcome) {
+        if !self.config.record_operator_outcome(outcome) {
+            tracing::error!("Operator outcome queue overflow; host must report an operation gap");
+        }
     }
 
     /// Send an LMM-SAP request primitive to the MLE (**NON-STANDARD**, Plane B
@@ -712,17 +732,23 @@ impl MmMs {
     fn handle_set_cell_selection_mode(&mut self, handle: u32, manual: bool, queue: &mut MessageQueue) {
         use crate::management::ManagementResponse;
         use crate::net_control::ControlResponse;
+        let restart_required = self.restart_required;
         let ack = |accepted: bool, message: String| {
             ControlResponse::Management(ManagementResponse::Ack {
                 handle,
                 accepted,
-                restart_required: false,
+                restart_required,
                 message,
             })
         };
 
         if let Err(reason) = self.manual_selection_allowed() {
             self.respond(ack(false, format!("cell-selection mode change rejected: {reason}")));
+            return;
+        }
+
+        if self.config.state_read().survey.is_active() {
+            self.respond(ack(false, "stop the current survey before changing selection mode".to_string()));
             return;
         }
 
@@ -740,7 +766,13 @@ impl MmMs {
         }
 
         self.selection_mode_manual = manual;
-        self.send_lmm_to_mle(queue, SapMsgInner::LmmMleSelectionModeReq(LmmMleSelectionModeReq { manual }));
+        self.send_lmm_to_mle(
+            queue,
+            SapMsgInner::LmmMleSelectionModeReq(LmmMleSelectionModeReq {
+                context: Some(self.operator_context(handle)),
+                manual,
+            }),
+        );
         tracing::info!("MM(MS): cell-selection mode -> {}", if manual { "manual" } else { "automatic" });
         self.respond(ack(
             true,
@@ -752,11 +784,12 @@ impl MmMs {
     fn handle_cell_scan(&mut self, handle: u32, start: bool, queue: &mut MessageQueue) {
         use crate::management::ManagementResponse;
         use crate::net_control::ControlResponse;
+        let restart_required = self.restart_required;
         let ack = |accepted: bool, message: String| {
             ControlResponse::Management(ManagementResponse::Ack {
                 handle,
                 accepted,
-                restart_required: false,
+                restart_required,
                 message,
             })
         };
@@ -766,6 +799,19 @@ impl MmMs {
                 self.respond(ack(false, format!("cell scan rejected: {reason}")));
                 return;
             }
+            if self.config.state_read().survey.is_active() {
+                self.respond(ack(false, "a cell survey is already active".to_string()));
+                return;
+            }
+            if self.config.config().codeplug.scan_candidate_frequencies().len() > tetra_ms_core::mle::CANDIDATE_CAPACITY {
+                self.respond(ack(false, "programmed survey exceeds the MLE candidate capacity".to_string()));
+                return;
+            }
+            self.config.state_write().survey = SurveyProgress {
+                context: Some(self.operator_context(handle)),
+                phase: SurveyPhase::Starting,
+                ..Default::default()
+            };
             // A receive-only survey abandons the serving cell (it tunes across
             // candidate carriers), so a registration bound to that cell must be
             // torn down first. If the MS is registered, begin a clean
@@ -780,21 +826,52 @@ impl MmMs {
             }
             if self.deregistration_pending() {
                 self.pending_scan_after_detach = true;
+                self.config.state_write().survey.phase = SurveyPhase::WaitingForDetach;
                 tracing::info!("MM(MS): survey deferred until de-registration drain completes");
                 self.respond(ack(true, "cell survey will start after de-registration".to_string()));
                 return;
             }
-            self.send_lmm_to_mle(queue, SapMsgInner::LmmMleScanReq(LmmMleScanReq { start }));
+            self.send_lmm_to_mle(
+                queue,
+                SapMsgInner::LmmMleScanReq(LmmMleScanReq {
+                    context: Some(self.operator_context(handle)),
+                    start,
+                }),
+            );
             tracing::info!("MM(MS): start cell survey");
             self.respond(ack(true, "cell survey started".to_string()));
             return;
         }
 
         // Stop: cancel any survey and drop a not-yet-launched deferred survey.
-        self.pending_scan_after_detach = false;
-        self.send_lmm_to_mle(queue, SapMsgInner::LmmMleScanReq(LmmMleScanReq { start }));
+        if std::mem::take(&mut self.pending_scan_after_detach) {
+            let context = {
+                let mut state = self.config.state_write();
+                state.survey.phase = SurveyPhase::Cancelled;
+                state.survey.context
+            };
+            if let Some(context) = context {
+                self.record_operator_outcome(OperatorOutcome {
+                    context,
+                    action: OperatorAction::StartSurvey,
+                    status: OperatorStatus::Cancelled,
+                    detail: Some("survey cancelled before detach completed".to_string()),
+                    found: Some(0),
+                    scanned: Some(0),
+                });
+            }
+        } else if self.config.state_read().survey.is_active() {
+            self.config.state_write().survey.phase = SurveyPhase::Stopping;
+        }
+        self.send_lmm_to_mle(
+            queue,
+            SapMsgInner::LmmMleScanReq(LmmMleScanReq {
+                context: Some(self.operator_context(handle)),
+                start,
+            }),
+        );
         tracing::info!("MM(MS): stop cell survey");
-        self.respond(ack(true, "cell survey stopped".to_string()));
+        self.respond(ack(true, "cell survey stop requested".to_string()));
     }
 
     /// Camp on (and optionally register to) an operator-selected carrier
@@ -802,11 +879,12 @@ impl MmMs {
     fn handle_camp_on_cell(&mut self, handle: u32, carrier_hz: u32, register: bool, queue: &mut MessageQueue) {
         use crate::management::ManagementResponse;
         use crate::net_control::ControlResponse;
+        let restart_required = self.restart_required;
         let ack = |accepted: bool, message: String| {
             ControlResponse::Management(ManagementResponse::Ack {
                 handle,
                 accepted,
-                restart_required: false,
+                restart_required,
                 message,
             })
         };
@@ -816,10 +894,53 @@ impl MmMs {
             return;
         }
 
+        let candidates = self.config.config().codeplug.scan_candidate_frequencies();
+        if carrier_hz == 0 || (!candidates.is_empty() && !candidates.contains(&carrier_hz)) {
+            self.respond(ack(
+                false,
+                "carrier must be positive and belong to the programmed acquisition list".to_string(),
+            ));
+            return;
+        }
+        {
+            let state = self.config.state_read();
+            if state.survey.is_active() {
+                drop(state);
+                self.respond(ack(false, "another selection operation is still pending".to_string()));
+                return;
+            }
+        }
+
         // Remember the operator's force-register intent; it is consumed on the
         // resulting LMM-ACTIVATE confirmation (see rx_activate_conf).
         self.camp_force_register = register;
-        self.send_lmm_to_mle(queue, SapMsgInner::LmmMleCampReq(LmmMleCampReq { carrier_hz, register }));
+        let context = self.operator_context(handle);
+        let previous = self.config.state_write().pending_camp.replace(tetra_core::control::PendingCamp {
+            context,
+            carrier_hz,
+            force_register: register,
+        });
+        if let Some(previous) = previous {
+            self.record_operator_outcome(OperatorOutcome {
+                context: previous.context,
+                action: OperatorAction::Camp {
+                    carrier_hz: previous.carrier_hz,
+                    force_register: previous.force_register,
+                },
+                status: OperatorStatus::Cancelled,
+                detail: Some("superseded by another carrier request".to_string()),
+                found: None,
+                scanned: None,
+            });
+        }
+        self.send_lmm_to_mle(
+            queue,
+            SapMsgInner::LmmMleCampReq(LmmMleCampReq {
+                context: Some(context),
+                carrier_hz,
+                register,
+            }),
+        );
         tracing::info!("MM(MS): camp on {} Hz (register={})", carrier_hz, register);
         self.respond(ack(true, format!("camping on {carrier_hz} Hz")));
     }
@@ -1617,7 +1738,23 @@ impl TetraEntityTrait for MmMs {
 
     fn controller_lost(&mut self, _queue: &mut MessageQueue) {
         self.deferred_control.clear();
-        self.pending_scan_after_detach = false;
+        if std::mem::take(&mut self.pending_scan_after_detach) {
+            let context = {
+                let mut state = self.config.state_write();
+                state.survey.phase = SurveyPhase::Cancelled;
+                state.survey.context
+            };
+            if let Some(context) = context {
+                self.record_operator_outcome(OperatorOutcome {
+                    context,
+                    action: OperatorAction::StartSurvey,
+                    status: OperatorStatus::Cancelled,
+                    detail: Some("controller left before the deferred survey started".to_string()),
+                    found: Some(0),
+                    scanned: Some(0),
+                });
+            }
+        }
     }
     fn entity(&self) -> TetraEntity {
         TetraEntity::Mm
@@ -1695,6 +1832,10 @@ impl TetraEntityTrait for MmMs {
                 self.rx_mle_reopen();
             }
             SapMsgInner::LmmMleScanResultInd(ind) => {
+                {
+                    let mut state = self.config.state_write();
+                    state.survey.found = state.survey.found.saturating_add(1);
+                }
                 // Manual survey (Plane B): forward the found cell to the UI as a
                 // telemetry event. Parsed per spec at the MLE; MM only relays.
                 self.emit(crate::net_telemetry::TelemetryEvent::MsScanResult {
@@ -1709,10 +1850,58 @@ impl TetraEntityTrait for MmMs {
                 });
             }
             SapMsgInner::LmmMleScanCompleteInd(ind) => {
+                {
+                    let mut state = self.config.state_write();
+                    state.survey.found = ind.found;
+                    state.survey.scanned = ind.scanned;
+                }
                 self.emit(crate::net_telemetry::TelemetryEvent::MsScanComplete {
                     found: ind.found,
                     scanned: ind.scanned,
                 });
+            }
+            SapMsgInner::LmmMleOperatorResultInd(outcome) => {
+                let outcome = outcome.clone();
+                match outcome.action {
+                    OperatorAction::SelectionMode { manual } => {
+                        if outcome.status == OperatorStatus::Completed {
+                            self.selection_mode_manual = manual;
+                        } else if outcome.status == OperatorStatus::Failed {
+                            self.selection_mode_manual = self.config.state_read().selection_mode_manual;
+                        }
+                    }
+                    OperatorAction::StartSurvey => {
+                        let mut state = self.config.state_write();
+                        if state.survey.context == Some(outcome.context) {
+                            state.survey.phase = match outcome.status {
+                                OperatorStatus::Running => SurveyPhase::Running,
+                                OperatorStatus::Completed => SurveyPhase::Completed,
+                                OperatorStatus::Cancelled => SurveyPhase::Cancelled,
+                                OperatorStatus::Failed => SurveyPhase::Failed,
+                            };
+                            if let Some(found) = outcome.found {
+                                state.survey.found = found;
+                            }
+                            if let Some(scanned) = outcome.scanned {
+                                state.survey.scanned = scanned;
+                            }
+                            if outcome.status == OperatorStatus::Failed {
+                                self.pending_scan_after_detach = false;
+                            }
+                        }
+                    }
+                    OperatorAction::Camp { .. } if outcome.status != OperatorStatus::Running => {
+                        let mut state = self.config.state_write();
+                        if state.pending_camp.is_some_and(|pending| pending.context == outcome.context) {
+                            state.pending_camp = None;
+                        }
+                        if outcome.status == OperatorStatus::Failed {
+                            self.camp_force_register = false;
+                        }
+                    }
+                    _ => {}
+                }
+                self.record_operator_outcome(outcome);
             }
             _ => {
                 panic!();
@@ -4373,6 +4562,71 @@ order = 2\n"
             !q3.iter().any(|m| matches!(&m.msg, SapMsgInner::LmmMleScanReq(r) if r.start)),
             "no survey launched after a cancelled deferral"
         );
+    }
+
+    #[test]
+    fn manual_radio_changes_reject_active_calls_without_side_effects() {
+        use crate::management::ManagementCommand;
+        for command in [
+            ManagementCommand::SetCellSelectionMode { handle: 601, manual: true },
+            ManagementCommand::StartCellScan { handle: 602 },
+            ManagementCommand::CampOnCell {
+                handle: 603,
+                carrier_hz: 396_000_000,
+                register: true,
+            },
+        ] {
+            let (mut mm, _source, dispatcher) = ms_mm_wired();
+            mm.config.state_write().call_active = true;
+            let mut queue = MessageQueue::new();
+            dispatcher.send(ControlCommand::Management(command));
+            mm.tick_start(&mut queue, TdmaTime::default());
+            assert!(!last_mgmt_ack(&dispatcher).1);
+            assert!(queue.iter().next().is_none(), "rejected retune must not detach or reach MLE");
+            assert!(!mm.selection_mode_manual);
+            assert!(!mm.pending_scan_after_detach);
+            assert!(!mm.camp_force_register);
+        }
+    }
+
+    #[test]
+    fn invalid_camp_does_not_arm_registration_or_claim_admission() {
+        use crate::management::ManagementCommand;
+        use tetra_config::magentastation::CfgFrequencyList;
+        for carrier_hz in [0, 396_000_000] {
+            let (mut mm, _source, dispatcher) = ms_mm_wired();
+            let mut config = (*mm.config.config()).clone();
+            config.codeplug.frequency_lists.push(CfgFrequencyList {
+                name: "allowed".to_string(),
+                frequencies: vec![439_825_000],
+                ..Default::default()
+            });
+            mm.config.apply_config_live(config);
+            let mut queue = MessageQueue::new();
+            dispatcher.send(ControlCommand::Management(ManagementCommand::CampOnCell {
+                handle: 604,
+                carrier_hz,
+                register: true,
+            }));
+            mm.tick_start(&mut queue, TdmaTime::default());
+            assert!(!last_mgmt_ack(&dispatcher).1);
+            assert!(queue.iter().next().is_none());
+            assert!(!mm.camp_force_register);
+        }
+    }
+
+    #[test]
+    fn runtime_management_reply_preserves_pending_restart() {
+        use crate::management::ManagementCommand;
+        let (mut mm, _source, dispatcher) = ms_mm_wired();
+        mm.restart_required = true;
+        let mut queue = MessageQueue::new();
+        dispatcher.send(ControlCommand::Management(ManagementCommand::SetCellSelectionMode {
+            handle: 605,
+            manual: true,
+        }));
+        mm.tick_start(&mut queue, TdmaTime::default());
+        assert_eq!(last_mgmt_ack(&dispatcher), (605, true, true));
     }
 
     /// CampOnCell relays an LmmMleCampReq to the MLE with the chosen carrier +

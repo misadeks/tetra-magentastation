@@ -239,4 +239,15 @@ impl SharedConfig {
     pub fn state_write(&self) -> std::sync::RwLockWriteGuard<'_, StackState> {
         self.state.write().expect("StackState RwLock blocked")
     }
+
+    pub fn record_operator_outcome(&self, outcome: tetra_core::control::OperatorOutcome) -> bool {
+        self.state_write().record_operator_outcome(outcome)
+    }
+
+    /// Drain bounded application outcomes; the cumulative drop count makes gaps explicit.
+    pub fn take_operator_outcomes(&self) -> (Vec<tetra_core::control::OperatorOutcome>, u64) {
+        let mut state = self.state_write();
+        let outcomes = state.operator_outcomes.drain(..).collect();
+        (outcomes, state.operator_outcomes_dropped)
+    }
 }

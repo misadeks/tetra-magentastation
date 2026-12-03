@@ -568,7 +568,7 @@ fn scan_req(start: bool) -> SapMsg {
         sap: Sap::LmmSap,
         src: TetraEntity::Mm,
         dest: TetraEntity::Mle,
-        msg: SapMsgInner::LmmMleScanReq(LmmMleScanReq { start }),
+        msg: SapMsgInner::LmmMleScanReq(LmmMleScanReq { context: None, start }),
     }
 }
 
@@ -579,7 +579,7 @@ fn selection_mode_req(manual: bool) -> SapMsg {
         sap: Sap::LmmSap,
         src: TetraEntity::Mm,
         dest: TetraEntity::Mle,
-        msg: SapMsgInner::LmmMleSelectionModeReq(LmmMleSelectionModeReq { manual }),
+        msg: SapMsgInner::LmmMleSelectionModeReq(LmmMleSelectionModeReq { context: None, manual }),
     }
 }
 
@@ -590,8 +590,35 @@ fn camp_req(carrier_hz: u32, register: bool) -> SapMsg {
         sap: Sap::LmmSap,
         src: TetraEntity::Mm,
         dest: TetraEntity::Mle,
-        msg: SapMsgInner::LmmMleCampReq(LmmMleCampReq { carrier_hz, register }),
+        msg: SapMsgInner::LmmMleCampReq(LmmMleCampReq {
+            context: None,
+            carrier_hz,
+            register,
+        }),
     }
+}
+
+#[test]
+fn operator_camp_rechecks_call_activity_at_execution() {
+    let mut mle = ms_mle();
+    let mut queue = MessageQueue::new();
+    let context = OperatorContext {
+        handle: 81,
+        controller_generation: 19,
+    };
+    let mut request = camp_req(439_825_000, true);
+    if let SapMsgInner::LmmMleCampReq(request) = &mut request.msg {
+        request.context = Some(context);
+    }
+    mle.config.state_write().call_active = true;
+    mle.rx_lmm_prim(&mut queue, request);
+    assert_eq!(tuned_carrier(&queue), None);
+    assert!(!mle.core.state().camp_armed);
+    assert!(queue.iter().any(|message| matches!(
+        &message.msg,
+        SapMsgInner::LmmMleOperatorResultInd(outcome)
+            if outcome.context == context && outcome.status == OperatorStatus::Failed
+    )));
 }
 
 /// All scan-result indications emitted to MM since the queue was drained.

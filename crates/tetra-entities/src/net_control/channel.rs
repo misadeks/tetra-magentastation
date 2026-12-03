@@ -114,6 +114,10 @@ impl ControlEndpoint {
         self.session.set(session);
     }
 
+    pub(crate) fn selected_session(&self) -> u64 {
+        self.session.get()
+    }
+
     /// Non-blocking: receive a pending command, if any.
     pub fn try_recv(&self) -> Option<ControlCommand> {
         self.try_recv_owned().map(|queued| queued.command)

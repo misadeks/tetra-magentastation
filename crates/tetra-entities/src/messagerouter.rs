@@ -58,8 +58,6 @@ impl MessageQueue {
 }
 
 pub struct MessageRouter {
-    /// While currently unused by the MessageRouter, this may change in the future
-    /// As such, we provide the MessageRouter with a copy of the SharedConfig
     _config: SharedConfig,
     entities: HashMap<TetraEntity, Box<dyn TetraEntityTrait>>,
     msg_queue: MessageQueue,
@@ -146,6 +144,7 @@ impl MessageRouter {
     }
 
     pub fn deliver_message(&mut self) {
+        self.refresh_call_activity();
         let message = self.msg_queue.pop_front();
         if let Some(message) = message {
             tracing::debug!(
@@ -184,6 +183,7 @@ impl MessageRouter {
     }
 
     pub fn tick_start(&mut self) {
+        self.refresh_call_activity();
         // tracing::info!("--- tick dl {} ul {} txdl {} ----------------------------",
         //     self.ts, self.ts.add_timeslots(-2), self.ts.add_timeslots(MACSCHED_TX_AHEAD as i32));
         tracing::info!("--- tick dl {} ----------------------------", self.ts);
@@ -192,6 +192,7 @@ impl MessageRouter {
         for entity in self.entities.values_mut() {
             entity.tick_start(&mut self.msg_queue, self.ts);
         }
+        self.refresh_call_activity();
     }
 
     /// Service the offline-serviceable external-interface command subset on every
@@ -202,9 +203,18 @@ impl MessageRouter {
     /// real tick are buffered by the entity and replayed on the first tick. See
     /// [`TetraEntityTrait::drive_offline_control`].
     fn drive_offline_control(&mut self) {
+        self.refresh_call_activity();
         for entity in self.entities.values_mut() {
             entity.drive_offline_control(&mut self.msg_queue);
         }
+    }
+
+    fn refresh_call_activity(&self) {
+        let active = self
+            .entities
+            .get(&TetraEntity::Cmce)
+            .is_some_and(|entity| entity.has_active_calls());
+        self._config.state_write().call_active = active;
     }
 
     /// Executes all end-of-tick functions:

@@ -11,6 +11,7 @@ pub const STACK_VERSION: &str = const_format::formatcp!("{}-{}", env!("CARGO_PKG
 
 pub mod address;
 pub mod bitbuffer;
+pub mod control;
 pub mod debug;
 pub mod direction;
 pub mod freqs;

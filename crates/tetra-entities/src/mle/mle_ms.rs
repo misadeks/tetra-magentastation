@@ -3,6 +3,7 @@
 
 use crate::{MessageQueue, TetraEntityTrait};
 use tetra_config::magentastation::SharedConfig;
+use tetra_core::control::{OperatorAction, OperatorContext, OperatorOutcome, OperatorStatus};
 use tetra_core::{BitBuffer, Sap, TetraAddress, tetra_entities::TetraEntity};
 use tetra_ms_core::mle::{MleAction, MleConfig, MleCore, MleError, MleEvent, Network, Protocol, UplinkSource, UpperLayer};
 use tetra_ms_types::{BitView, PackedBits};
@@ -17,6 +18,9 @@ use tetra_saps::{SapMsg, SapMsgInner};
 pub struct MleMs {
     config: SharedConfig,
     core: MleCore,
+    survey_context: Option<OperatorContext>,
+    survey_stop_context: Option<OperatorContext>,
+    camp_context: Option<(OperatorContext, u32, bool)>,
 }
 
 fn remaining(source: &BitBuffer) -> Result<BitView<'_>, MleError> {
@@ -36,6 +40,9 @@ impl MleMs {
         Self {
             config,
             core: MleCore::new(),
+            survey_context: None,
+            survey_stop_context: None,
+            camp_context: None,
         }
     }
 
@@ -45,6 +52,16 @@ impl MleMs {
     const SURVEY_MONITOR_TICK_LIMIT: u16 = tetra_ms_core::mle::SURVEY_MONITOR_TICK_LIMIT;
 
     fn actions(&mut self, event: MleEvent<'_>) -> Vec<MleAction> {
+        match self.try_actions(event) {
+            Ok(actions) => actions,
+            Err(error) => {
+                tracing::warn!("MLE-MS: portable event rejected: {error:?}");
+                Vec::new()
+            }
+        }
+    }
+
+    fn try_actions(&mut self, event: MleEvent<'_>) -> Result<Vec<MleAction>, MleError> {
         let cfg = self.config.config();
         let networks: Vec<_> = cfg.codeplug.networks.iter().map(|n| Network { mcc: n.mcc, mnc: n.mnc }).collect();
         let policy = MleConfig {
@@ -55,14 +72,118 @@ impl MleMs {
             allowed_networks: &networks,
             subscriber_class: cfg.ms.as_ref().map(|ms| ms.subscriber_class),
         };
-        if let Err(error) = self.core.handle(policy, event) {
-            tracing::warn!("MLE-MS: portable event rejected: {error:?}");
-        }
-        std::iter::from_fn(|| self.core.pop_action()).collect()
+        self.core.handle(policy, event)?;
+        Ok(std::iter::from_fn(|| self.core.pop_action()).collect())
     }
 
     fn control(&mut self, queue: &mut MessageQueue, event: MleEvent<'_>) {
-        for action in self.actions(event) {
+        let actions = self.actions(event);
+        self.forward_control(queue, actions);
+    }
+
+    fn operator_result(
+        &self,
+        queue: &mut MessageQueue,
+        context: Option<OperatorContext>,
+        action: OperatorAction,
+        status: OperatorStatus,
+        detail: Option<String>,
+        counts: Option<(u32, u32)>,
+    ) {
+        if let Some(context) = context {
+            queue.push_back(SapMsg {
+                sap: Sap::LmmSap,
+                src: TetraEntity::Mle,
+                dest: TetraEntity::Mm,
+                msg: SapMsgInner::LmmMleOperatorResultInd(OperatorOutcome {
+                    context,
+                    action,
+                    status,
+                    detail,
+                    found: counts.map(|counts| counts.0),
+                    scanned: counts.map(|counts| counts.1),
+                }),
+            });
+        }
+    }
+
+    fn operator_control(
+        &mut self,
+        queue: &mut MessageQueue,
+        context: Option<OperatorContext>,
+        action: OperatorAction,
+        event: MleEvent<'_>,
+    ) {
+        let retunes = !matches!(action, OperatorAction::StopSurvey);
+        let reason = if retunes && self.config.state_read().call_active {
+            Some("a call became active before the operation executed".to_string())
+        } else if matches!(action, OperatorAction::StartSurvey) && self.core.state().survey {
+            Some("a survey is already running".to_string())
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            self.operator_result(queue, context, action, OperatorStatus::Failed, Some(reason), None);
+            return;
+        }
+        match self.try_actions(event) {
+            Ok(actions) => {
+                let status = match action {
+                    OperatorAction::StartSurvey => {
+                        self.survey_context = context;
+                        OperatorStatus::Running
+                    }
+                    OperatorAction::StopSurvey => {
+                        self.survey_stop_context = context;
+                        OperatorStatus::Running
+                    }
+                    OperatorAction::Camp {
+                        carrier_hz,
+                        force_register,
+                    } => {
+                        self.camp_context = context.map(|context| (context, carrier_hz, force_register));
+                        OperatorStatus::Running
+                    }
+                    OperatorAction::SelectionMode { manual } => {
+                        self.config.state_write().selection_mode_manual = manual;
+                        OperatorStatus::Completed
+                    }
+                };
+                let idle_stop = matches!(action, OperatorAction::StopSurvey)
+                    && !actions.iter().any(|action| matches!(action, MleAction::ScanComplete { .. }));
+                self.operator_result(
+                    queue,
+                    context,
+                    action,
+                    if idle_stop { OperatorStatus::Completed } else { status },
+                    None,
+                    None,
+                );
+                if idle_stop {
+                    self.survey_stop_context = None;
+                }
+                self.forward_control(queue, actions);
+            }
+            Err(error) => self.operator_result(
+                queue,
+                context,
+                action,
+                OperatorStatus::Failed,
+                Some(format!("radio selection rejected: {error:?}")),
+                None,
+            ),
+        }
+    }
+
+    fn forward_control(&mut self, queue: &mut MessageQueue, actions: Vec<MleAction>) {
+        for action in actions {
+            let completed_camp = matches!(action, MleAction::Activate { .. })
+                .then(|| self.camp_context.take())
+                .flatten();
+            let completed_survey = match &action {
+                MleAction::ScanComplete { found, scanned } => Some((*found, *scanned)),
+                _ => None,
+            };
             let (sap, dest, msg) = match action {
                 MleAction::Tune { carrier_hz } => {
                     tracing::info!("MLE: requesting downlink retune to {carrier_hz} Hz");
@@ -179,6 +300,45 @@ impl MleMs {
                 dest,
                 msg,
             });
+            if let Some((context, carrier_hz, force_register)) = completed_camp {
+                self.operator_result(
+                    queue,
+                    Some(context),
+                    OperatorAction::Camp {
+                        carrier_hz,
+                        force_register,
+                    },
+                    OperatorStatus::Completed,
+                    Some("cell selected; registration outcome is reported separately".to_string()),
+                    None,
+                );
+            }
+            if let Some(counts) = completed_survey {
+                let context = self.survey_context.take();
+                let stop = self.survey_stop_context.take();
+                self.operator_result(
+                    queue,
+                    context,
+                    OperatorAction::StartSurvey,
+                    if stop.is_some() {
+                        OperatorStatus::Cancelled
+                    } else {
+                        OperatorStatus::Completed
+                    },
+                    None,
+                    Some(counts),
+                );
+                if stop.is_some() {
+                    self.operator_result(
+                        queue,
+                        stop,
+                        OperatorAction::StopSurvey,
+                        OperatorStatus::Completed,
+                        None,
+                        Some(counts),
+                    );
+                }
+            }
         }
     }
 
@@ -326,15 +486,26 @@ impl MleMs {
                     attached_gssis: &prim.attached_gssis,
                 },
             ),
-            SapMsgInner::LmmMleSelectionModeReq(prim) => self.control(queue, MleEvent::SelectionMode { manual: prim.manual }),
+            SapMsgInner::LmmMleSelectionModeReq(prim) => self.operator_control(
+                queue,
+                prim.context,
+                OperatorAction::SelectionMode { manual: prim.manual },
+                MleEvent::SelectionMode { manual: prim.manual },
+            ),
             SapMsgInner::LmmMleScanReq(prim) => {
                 let candidates = if prim.start {
                     self.config.config().codeplug.scan_candidate_frequencies()
                 } else {
                     Vec::new()
                 };
-                self.control(
+                self.operator_control(
                     queue,
+                    prim.context,
+                    if prim.start {
+                        OperatorAction::StartSurvey
+                    } else {
+                        OperatorAction::StopSurvey
+                    },
                     MleEvent::Survey {
                         start: prim.start,
                         candidates: &candidates,
@@ -343,8 +514,25 @@ impl MleMs {
             }
             SapMsgInner::LmmMleCampReq(prim) => {
                 let candidates = self.config.config().codeplug.scan_candidate_frequencies();
-                self.control(
+                let action = OperatorAction::Camp {
+                    carrier_hz: prim.carrier_hz,
+                    force_register: prim.register,
+                };
+                if prim.carrier_hz == 0 || (!candidates.is_empty() && !candidates.contains(&prim.carrier_hz)) {
+                    self.operator_result(
+                        queue,
+                        prim.context,
+                        action,
+                        OperatorStatus::Failed,
+                        Some("carrier is not a valid programmed acquisition candidate".to_string()),
+                        None,
+                    );
+                    return;
+                }
+                self.operator_control(
                     queue,
+                    prim.context,
+                    action,
                     MleEvent::Camp {
                         carrier_hz: prim.carrier_hz,
                         register: prim.register,

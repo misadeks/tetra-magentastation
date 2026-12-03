@@ -317,6 +317,10 @@ impl CmceMs {
 }
 
 impl TetraEntityTrait for CmceMs {
+    fn has_active_calls(&self) -> bool {
+        self.cc.has_active_calls()
+    }
+
     fn controller_lost(&mut self, queue: &mut MessageQueue) {
         self.cc.controller_lost(queue);
     }
