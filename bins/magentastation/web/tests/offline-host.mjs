@@ -1,0 +1,62 @@
+import assert from "node:assert/strict";
+import { StationApi } from "../api.js";
+import { fixtureDocument } from "./station-fixture.js";
+import { sameRevision } from "../model.js";
+
+const address = process.env.MS_INTEGRATION_URL;
+const credential = process.env.MS_TEST_TOKEN;
+if (!address || !credential) throw new Error("Set MS_INTEGRATION_URL and MS_TEST_TOKEN for an isolated offline host.");
+const url = new URL(address);
+if (!["127.0.0.1", "localhost", "[::1]"].includes(url.hostname)) throw new Error("This test only permits a loopback disposable host.");
+const api = new StationApi({ location: { href: address }, requestTimeout: 20000 });
+async function ready(revision) {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const status = await api.request("host.status");
+    if (status.engine.state === "fault") throw new Error(`Offline engine failed: ${status.engine.reason}`);
+    if (status.engine.state === "ready" && status.engine.active && (!revision || sameRevision(status.engine.active.revision, revision))) return status;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  throw new Error("Offline engine did not acknowledge the selected revision.");
+}
+try {
+  await api.connect(credential);
+  let saved;
+  try { saved = await api.request("config.read"); }
+  catch (error) {
+    if (error.code !== "store_unavailable" || process.env.MS_ALLOW_DISPOSABLE_INIT !== "1") throw error;
+    const document = fixtureDocument();
+    assert.equal(document.device.backend, "None");
+    await api.request("store.initialize", { document });
+    saved = await api.request("config.read");
+  }
+  assert.equal(saved.document.device.backend, "None", "Refusing to operate a real radio backend");
+  let status = await api.request("host.status");
+  if (status.engine.backend && status.engine.backend !== "None") throw new Error("Refusing non-offline engine state.");
+  if (status.engine.state === "stopped") await api.request("engine.start");
+  status = await ready();
+  const generation = status.engine.generation;
+  const original = structuredClone(saved.document);
+  const candidate = structuredClone(original);
+  candidate.codeplug.networks[0].name = `${candidate.codeplug.networks[0].name || "Test"} (offline browser test)`;
+  const stage = await api.request("config.stage", { document: candidate, base_revision: saved.revision });
+  assert.equal(stage.validation.valid, true);
+  assert.equal(stage.restart_required, false, "A label-only change against a live matching engine should not restart");
+  const committed = await api.request("config.commit", { stage_id: stage.stage_id, expected_revision: saved.revision });
+  const pending = await api.request("config.read");
+  assert.ok(sameRevision(pending.revision, committed.revision));
+  assert.ok(sameRevision(pending.boot_selected, saved.boot_selected), "Save must not select boot");
+  assert.ok(sameRevision(pending.active.revision, saved.active?.revision || status.engine.active.revision), "Save must not activate");
+  await assert.rejects(api.request("config.stage", { document: original, base_revision: saved.revision }), (error) => error.code === "conflict");
+  await api.request("config.apply", { revision: committed.revision, allow_disruption: false });
+  const active = await ready(committed.revision);
+  assert.equal(active.engine.generation, generation);
+  assert.equal(api.connected, true, "Management session must survive Apply");
+  const restore = await api.request("config.stage", { document: original, base_revision: committed.revision });
+  const restored = await api.request("config.commit", { stage_id: restore.stage_id, expected_revision: committed.revision });
+  await api.request("config.apply", { revision: restored.revision, allow_disruption: false });
+  await ready(restored.revision);
+  assert.deepEqual((await api.request("config.read")).document, original);
+  console.log("Real offline host: typed read/stage/CAS save, saved-vs-boot-vs-active separation, stale-base rejection, metadata Apply, live session, original document restored.");
+} finally {
+  api.close();
+}

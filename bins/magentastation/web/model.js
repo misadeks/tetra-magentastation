@@ -34,7 +34,7 @@ export class Draft {
   staged(result, generation) {
     if (generation !== this.generation || !sameRevision(result.base_revision, this.base)) return false;
     this.validation = result.validation;
-    this.stage = result;
+    this.stage = result.validation?.valid ? result : null;
     return true;
   }
 }
@@ -123,11 +123,11 @@ export function singletonFields(domain, document) {
   if (domain === "device") return [
     { path: "device.backend", label: "Radio backend", type: "select", options: ["None", "SoapySdr"], help: "None is offline management, not simulated RF." },
     ...(document.device.soapysdr ? [
-      text("device.soapysdr.selector", "SoapySDR device selector", { required: true }),
-      number("device.soapysdr.sample_rate", "Sample rate (samples/s)", 1, 4294967295, { decimal: true }),
+      text("device.soapysdr.selector", "SoapySDR device selector", { nullable: true }),
+      number("device.soapysdr.sample_rate", "Sample rate (samples/s)", 1, 4294967295, { decimal: true, nullable: true }),
       number("device.soapysdr.ppm_error", "Frequency correction (ppm)", -1000000, 1000000, { decimal: true }),
-      number("device.soapysdr.rx_channel", "RX channel", 0, 65535),
-      number("device.soapysdr.tx_channel", "TX channel", 0, 65535),
+      number("device.soapysdr.rx_channel", "RX channel", 0, 65535, { nullable: true }),
+      number("device.soapysdr.tx_channel", "TX channel", 0, 65535, { nullable: true }),
       text("device.soapysdr.rx_antenna", "RX antenna", { nullable: true }),
       text("device.soapysdr.tx_antenna", "TX antenna", { nullable: true }),
       { path: "device.soapysdr.rx_gains", label: "RX gain elements", type: "map", decimal: true },
@@ -140,8 +140,8 @@ export function singletonFields(domain, document) {
       number("codeplug.features.home_display.pid", "Home-display PID", 0, 255),
     ] : []),
     { path: "codeplug.duplex", label: "Duplex overrides (index → spacing in Hz)", type: "map", min: 0, max: 4294967295, help: "Global index keys 0–7. No per-network precedence is implied." },
-    number("legacy_seeds.initial_downlink_hz", "Legacy initial downlink (Hz)", 1, 4294967295, { nullable: true }),
-    number("legacy_seeds.initial_uplink_hz", "Legacy initial uplink (Hz)", 1, 4294967295, { nullable: true }),
+    number("legacy_seeds.initial_downlink_hz", "Legacy initial downlink (Hz)", 1, 4294967295, { nullable: true, decimal: true }),
+    number("legacy_seeds.initial_uplink_hz", "Legacy initial uplink (Hz)", 1, 4294967295, { nullable: true, decimal: true }),
     number("legacy_seeds.cell.main_carrier", "Legacy main carrier", 0, 3999),
     number("legacy_seeds.cell.band", "Legacy frequency band", 0, 8),
     number("legacy_seeds.cell.offset_hz", "Legacy offset (Hz)", -6250, 12500),
@@ -175,7 +175,7 @@ export function newRecord(domain, document, variant = null) {
   }
 }
 
-export const ordered = (rows) => [...rows].sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+export const ordered = (rows) => [...rows].sort((a, b) => a.order - b.order || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 
 export function referencesTo(document, domain, id) {
   const cp = document.codeplug;

@@ -42,3 +42,18 @@ export function fixtureHealth() {
     tetra: { registration: null, reason: "Offline test fixture; no registration" },
   };
 }
+export function fixtureOperator() {
+  return { version: 1, state: { selected_talkgroup: null, selected_contact: null, selected_folder: null, enabled_scanlists: [], manual_talkgroups: [], selection_mode: "automatic", resume_on_cold_boot: false } };
+}
+export const fixtureTime = { boot_id: "fixture-boot", monotonic_ms: 120, utc_ms: null, clock_quality: "unknown" };
+export function fixtureMessages() {
+  return [
+    { id: "fixture-incoming", sequence: 1, version: 1, direction: "incoming", body: { peer: 100002, destination: null, group: false, mcc: null, mnc: null, pid: 0, payload: [65, 66, 67], bit_length: 24, observed: fixtureTime }, is_read: false, deleted: false, outbox: null },
+    { id: "fixture-outgoing", sequence: 2, version: 1, direction: "outgoing", body: { peer: null, destination: 100002, group: false, mcc: null, mnc: null, pid: 0, payload: [0, 255], bit_length: 13, observed: fixtureTime }, is_read: true, deleted: false, outbox: { state: "unknown", updated: fixtureTime } },
+  ];
+}
+export function fixtureCalls() {
+  return [
+    { id: "fixture-call", sequence: 3, version: 1, body: { direction: "incoming", kind: "group", peer: null, group: 101, started: fixtureTime, connected: null, ended: null, end_reason: null, interrupted: true, live_call_id: 1, engine_generation: "fixture-1" }, deleted: false },
+  ];
+}

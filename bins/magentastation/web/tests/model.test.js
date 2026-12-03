@@ -21,6 +21,15 @@ test("a draft preserves pending saved programming and invalidates staged plans o
   assert.equal(draft.staged({ stage_id: "wrong-base", base_revision: token(1) }, draft.generation), false);
 });
 
+test("an invalid server validation result cannot enable Save", () => {
+  const draft = new Draft();
+  draft.load({ revision: token(1), document: fixtureDocument() });
+  const result = { stage_id: "invalid-stage", base_revision: token(1), validation: { valid: false, errors: [{ path: "subscriber.issi", message: "Invalid" }] } };
+  assert.equal(draft.staged(result, draft.generation), true);
+  assert.equal(draft.stage, null);
+  assert.equal(draft.validation.valid, false);
+});
+
 test("revision identity includes store and recovery epoch, not just revision counter", () => {
   assert.equal(sameRevision(token(1), clone(token(1))), true);
   assert.equal(sameRevision(token(1), { ...token(1), store_id: "other" }), false);

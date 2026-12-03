@@ -13,7 +13,7 @@
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
   <header class="topbar">
-    <a class="brand" href="#overview" aria-label="MagentaStation overview">
+    <a class="brand" href="#programming" aria-label="MagentaStation programming">
       <img src="/magentastation.svg" width="38" height="38" alt="">
       <span>MagentaStation<small>Programming &amp; status</small></span>
     </a>
@@ -22,14 +22,15 @@
       <button id="disconnect" class="quiet" type="button" hidden>Lock</button>
     </div>
   </header>
-  <div class="workspace">
-    <aside class="navigation" aria-label="Station navigation">
-      <nav id="main-nav" aria-label="Product areas">
-        <a href="#overview" aria-current="page"><span class="nav-mark" aria-hidden="true">▦</span>Overview</a>
-        <a href="#programming"><span class="nav-mark" aria-hidden="true">≡</span>Programming</a>
-        <a href="#history"><span class="nav-mark" aria-hidden="true">↔</span>Messages &amp; calls</a>
-        <a href="#maintenance"><span class="nav-mark" aria-hidden="true">⌘</span>Maintenance</a>
-      </nav>
+  <nav id="main-nav" class="area-nav" aria-label="Product areas">
+    <a href="#programming" aria-current="page">Programming</a>
+    <a href="#overview">Status &amp; health</a>
+    <a href="#history">Messages &amp; calls</a>
+    <a href="#maintenance">Maintenance</a>
+  </nav>
+  <div class="workspace" data-area="locked">
+    <aside class="navigation" aria-label="Codeplug navigation">
+      <div id="program-tree"></div>
       <div class="navigation-note">
         <strong>Device management</strong>
         <p>Saving programming does not change the running radio. Apply a saved revision explicitly.</p>
