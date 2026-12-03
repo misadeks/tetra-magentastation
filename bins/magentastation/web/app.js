@@ -21,6 +21,7 @@ const state = {
   folderId: undefined, folderSearch: "", groupSearch: "", groupSelection: new Set(), groupLimit: 100,
   editingGroup: null, undo: [], writeUncertain: false, refreshQueued: false, lastPlan: null,
   acknowledgedWrite: null, folderInitialized: false,
+  registrationOpen: false,
 };
 let fieldId = 0;
 let refreshTimer = null;
@@ -216,6 +217,35 @@ function updateActions() {
   }
   const review = $("#stage-review");
   if (review && !draft.stage) review.remove();
+  const issues = $("#client-issues");
+  if (issues) {
+    const signature = JSON.stringify([...state.fieldErrors]);
+    if (issues.dataset.signature !== signature) {
+      issues.dataset.signature = signature;
+      issues.replaceChildren();
+      if (state.fieldErrors.size) {
+        const list = el("ul", {});
+        for (const [key, message] of state.fieldErrors) {
+          let path = key;
+          let label = key;
+          for (const domain of domains.filter((item) => item.singular)) {
+            const records = draft.document.codeplug[domain.id];
+            const index = records.findIndex((record) => key.startsWith(`${domain.id}:${record.id}.`));
+            if (index >= 0) {
+              const record = records[index];
+              const field = key.slice(`${domain.id}:${record.id}.`.length);
+              path = `codeplug.${domain.id}[${index}].${field}`;
+              label = `${domain.title} / ${record.name || record.id} / ${labelize(field)}`;
+              break;
+            }
+          }
+          list.append(el("li", {}, button(`${label}: ${message}`, () => jumpToField(path), { className: "text-button" })));
+        }
+        issues.append(el("div", { className: "notice error" },
+          el("p", {}, `${state.fieldErrors.size} ${state.fieldErrors.size === 1 ? "field needs" : "fields need"} attention before Write.`), list));
+      }
+    }
+  }
 }
 function changed() {
   draft.changed();
@@ -465,6 +495,7 @@ function fieldControl(field, object, prefix = "", stablePrefix = null) {
       const mapKey = `${statePath}.${key}`;
       const mapError = el("p", { id: `${mapId}-error`, className: "field-error", hidden: !state.fieldErrors.has(mapKey) }, state.fieldErrors.get(mapKey));
       const numberInput = el("input", { id: mapId, type: "number", step: field.decimal ? "any" : "1",
+        "data-path": `${fullPath}.${key}`,
         value: state.rawValues.has(mapKey) ? state.rawValues.get(mapKey) : number,
         "aria-describedby": `${mapId}-error`, "aria-invalid": state.fieldErrors.has(mapKey) ? "true" : null, onFocus: remember,
         onInput: (event) => {
@@ -626,7 +657,7 @@ function folderPicker(title, action) {
       ...matches.map((folder, index) => button(folder.name, () => { $("#editor-dialog").close(); action(folder.id); }, {
         title: folder.name, onKeydown: (event) => pickerKeys(event, list, index + 1),
       })));
-    if (!matches.length) list.append(el("p", { className: "help" }, "No matching folders."));
+    if (!matches.length) list.append(el("p", { className: "help" }, query ? "No matching folders." : "No folders yet. Use + to create one."));
   };
   search.addEventListener("input", populate);
   search.addEventListener("keydown", (event) => {
@@ -746,7 +777,7 @@ function renderFolderNavigator() {
     matches.forEach((folder, index) => list.children[index].append(
       el("span", { className: "folder-glyph", "aria-hidden": true }, "▱"),
       el("span", { className: "folder-name" }, folder.name), el("span", { className: "member-count" }, counts.get(folder.id) || 0)));
-    if (!matches.length) list.append(el("p", { className: "help" }, "No matching folders."));
+    if (!matches.length) list.append(el("p", { className: "help" }, query ? "No matching folders." : "No folders yet. Use + to create one."));
     hiddenSelection.hidden = !query || selectedVisible || typeof state.folderId !== "string";
     hiddenSelection.replaceChildren(el("span", {}, `Open folder: ${folderTitle()}`),
       button("Clear filter", () => { state.folderSearch = ""; search.value = ""; populate(); }, { className: "text-button" }));
@@ -794,7 +825,7 @@ function renderTalkgroups() {
     el("div", { className: "menu-items" },
       button("Read saved from station", reloadDraft, { "data-online": true }),
       button("Open codeplug file", () => file.click(), { "data-online": true }),
-      button("Export local draft", () => downloadJson(draft.document, "magentastation-local-draft.json")),
+      button("Export local draft", exportLocalDraft),
       button("Save revision only (no Apply)", () => writeDraft(false), { "data-save-only": true })));
   const folderActions = typeof state.folderId === "string" ? el("details", { className: "small-menu" },
     el("summary", { "aria-label": "Folder actions" }, "•••"), el("div", { className: "menu-items" },
@@ -849,12 +880,15 @@ function renderTalkgroups() {
         button("Properties", () => { state.editingGroup = group.id; render(); }, { className: "edit-button", "aria-label": `Properties of ${group.name || group.id}` }));
     }));
     if (!matches.length) list.append(empty(query ? "No matching talkgroups" : "This folder is empty",
-      query ? "Try another name or GSSI." : "Add existing talkgroups or create one here."));
+      query ? "Try another name or GSSI." : cp.talkgroups.length ? "Add existing talkgroups or create one here." : "Create a talkgroup here, or open a codeplug from File."));
     more.hidden = matches.length <= state.groupLimit; updateActions();
   };
   search.addEventListener("input", (event) => { state.groupSearch = event.target.value; state.groupLimit = 100; populateRows(); });
   content.append(el("div", { className: "member-toolbar" }, search,
-    button("Add talkgroups", addExistingTalkgroups, { disabled: state.folderId === undefined, title: state.folderId === undefined ? "Open a folder or Unfiled first" : "Move existing talkgroups into this folder" }),
+    button("Add talkgroups", addExistingTalkgroups, {
+      disabled: state.folderId === undefined || !cp.talkgroups.some((group) => group.folder !== state.folderId),
+      title: state.folderId === undefined ? "Open a folder or Unfiled first" : "Move existing talkgroups into this folder",
+    }),
     button("New", () => createTalkgroup(), { className: "text-button", "aria-label": "New talkgroup in this folder" })),
     bulk, count, el("div", { className: "column-headings", "aria-hidden": true }, el("span", {}, "Name"), el("span", {}, "GSSI")), list,
     el("div", { className: "member-more" }, more),
@@ -1014,7 +1048,16 @@ function renderSingleton(domain) {
     }));
   }
   if (domain.id === "startup") body.append(notice("Startup defaults, remembered operator intent, and current affiliations are different. Saving these defaults does not attach groups now."));
-  body.append(el("div", { className: "form-grid" }, singletonFields(domain.id, draft.document).map((field) => fieldControl(field, draft.document))));
+  const fields = singletonFields(domain.id, draft.document);
+  if (domain.id === "subscriber") {
+    body.append(el("div", { className: "form-grid" }, fields.slice(0, 2).map((field) => fieldControl(field, draft.document))),
+      el("details", { className: "parameter-details",
+        open: state.registrationOpen || state.serverErrors.some((error) => error.path.startsWith("subscriber.registration")) ||
+          [...state.fieldErrors.keys()].some((path) => path.startsWith("subscriber.registration")),
+        onToggle: (event) => { state.registrationOpen = event.target.open; } },
+      el("summary", {}, "Registration policy"),
+      el("div", { className: "form-grid" }, fields.slice(2).map((field) => fieldControl(field, draft.document)))));
+  } else body.append(el("div", { className: "form-grid" }, fields.map((field) => fieldControl(field, draft.document))));
   if (domain.id === "advanced") {
     const hints = draft.document.codeplug.legacy?.carrier_hints || [];
     const details = el("details", { className: "subsection" }, el("summary", {}, `Preserved legacy carrier hints (${hints.length})`),
@@ -1022,7 +1065,7 @@ function renderSingleton(domain) {
       el("pre", { className: "json-view" }, JSON.stringify(hints, null, 2)));
     body.append(details);
   }
-  return surface(domain.title, domain.description, body);
+  return el("section", { className: "surface parameter-surface", "aria-label": domain.title }, body);
 }
 function renderValidation() {
   const validation = draft.validation;
@@ -1048,7 +1091,10 @@ function jumpToField(path) {
         state.editingGroup = path.endsWith(".name") || path.endsWith(".gssi") ? null : record.id;
       }
     }
-  } else state.domain = path.startsWith("subscriber.") ? "subscriber" : path.startsWith("device.") ? "device" : "advanced";
+  } else {
+    state.domain = path.startsWith("subscriber.") ? "subscriber" : path.startsWith("device.") ? "device" : "advanced";
+    if (path.startsWith("subscriber.registration")) state.registrationOpen = true;
+  }
   state.area = "programming"; render();
   [...document.querySelectorAll("[data-path]")].find((control) => control.dataset.path === path)?.focus();
 }
@@ -1103,7 +1149,7 @@ function renderProgramming() {
     return result;
   }
   if (draft.conflict) result.append(notice(`Conflict: another editor saved a new revision. Draft base: ${revisionLabel(draft.base)}. Your local draft is preserved and cannot overwrite it. Export your draft, then reload saved and reapply your changes deliberately.`, "error", [
-    button("Export local draft", () => downloadJson(draft.document, "magentastation-local-draft.json")), button("Discard and reload saved", reloadDraft, { "data-online": true }),
+    button("Export local draft", exportLocalDraft), button("Discard and reload saved", reloadDraft, { "data-online": true }),
   ]));
   if (!state.connected) result.append(notice("Offline editing. Your draft stays in memory; validation, saving, and Apply require an authenticated connection.", "warning"));
   if (state.writeUncertain) result.append(notice("The previous write outcome is uncertain. Refresh authoritative station state before writing again.", "warning", [
@@ -1116,6 +1162,7 @@ function renderProgramming() {
       render();
     }), { "data-online": true }),
   ]));
+  result.append(el("div", { id: "client-issues", "aria-live": "polite" }));
   const editor = el("div", { className: "domain-editor" }, domain.id === "talkgroups" ? renderTalkgroups()
     : domain.singular ? renderRecords(domain) : renderSingleton(domain));
   const validation = renderValidation();
@@ -1155,15 +1202,17 @@ async function importJsonFile(selected) {
     ? "Replace the local codeplug draft, preserving subscriber identity, hardware, legacy seeds, and shared history? Save and Apply remain separate."
     : "Replace all local draft radio settings, including subscriber identity and hardware? Shared history is not included. Save and Apply remain separate.", "Open into draft", true)) return;
   await operation(async () => {
-    const validation = await api.request("config.validate", { document });
-    if (!validation.valid) {
-      draft.validation = validation; state.serverErrors = validation.errors || [];
+    const imported = await api.request("maintenance.import", { format: "station_json", document, base_revision: clone(draft.base) });
+    const validation = imported.validation;
+    if (!validation?.valid) {
+      draft.validation = validation; state.serverErrors = validation?.errors || [];
       setNotice("File rejected by station validation. Your existing draft is preserved.", "error"); render(); return;
     }
-    remember(); draft.document = clone(document); changed(); state.rawValues.clear(); state.fieldErrors.clear();
+    if (imported.document?.schema_version !== 1) throw new StationError("protocol", "The station did not return a normalized document for this import.");
+    remember(); draft.document = clone(imported.document); changed(); state.rawValues.clear(); state.fieldErrors.clear();
     location.hash = "talkgroups"; render();
     setNotice("File opened into the local draft only. Write to station when ready.", "warning");
-  });
+  }, { draftWrite: true });
 }
 
 function download(content, name, mime) {
@@ -1173,6 +1222,14 @@ function download(content, name, mime) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 function downloadJson(value, name) { download(JSON.stringify(value, null, 2) + "\n", name, "application/json"); }
+function exportLocalDraft() {
+  if (!draft.document) { setNotice("No local draft is loaded.", "error"); return; }
+  if (state.fieldErrors.size) {
+    setNotice("Correct invalid fields before exporting a typed configuration. Invalid raw inputs remain in this page; exporting their previous valid values would lose your intent.", "error");
+    return;
+  }
+  downloadJson(draft.document, "magentastation-local-draft.json");
+}
 
 function renderHistory() {
   const result = el("div", {}, heading("Messages & calls", "Shared station-owned records, independent of which frontend is connected."));
@@ -1343,7 +1400,7 @@ function renderMaintenance() {
         download(exported.document, "magentastation-legacy-export.toml", "application/toml");
         setNotice("Legacy TOML exported. This is not a database backup and does not include shared history. Check legacy format limitations before importing elsewhere.", "warning");
       }), { "data-online": true }),
-      button("Export local draft", () => downloadJson(draft.document, "magentastation-local-draft.json"), { disabled: !draft.document })));
+      button("Export local draft", exportLocalDraft, { disabled: !draft.document })));
   const file = el("input", { type: "file", accept: ".json,application/json", className: "file-input", id: "aggregate-import" });
   exportBody.append(el("div", { className: "subsection" }, el("label", { for: "aggregate-import" }, "Load portable codeplug or full station JSON into the local draft"),
     file, el("p", { className: "help" }, "Portable codeplug files preserve this station's subscriber, hardware, and legacy seeds. Full station files replace those draft domains too. Neither replaces shared history or takes effect without Save and Apply."),
@@ -1553,6 +1610,9 @@ $("#disconnect").addEventListener("click", () => {
   $("#connection").textContent = "Locked"; $("#connection").dataset.state = "offline";
   render();
   $("#credential").focus();
+});
+$(".skip-link").addEventListener("click", (event) => {
+  event.preventDefault(); $("#main").focus(); $("#main").scrollIntoView({ block: "start" });
 });
 window.addEventListener("hashchange", route);
 window.addEventListener("keydown", (event) => {

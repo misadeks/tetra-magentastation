@@ -83,6 +83,12 @@ try {
     if (fixture) await firstName().waitFor();
     assert.equal(await page.locator("#credential").inputValue(), "");
     assert.deepEqual(await page.evaluate(() => [Object.keys(localStorage), Object.keys(sessionStorage)]), [[], []]);
+    await capture("talkgroups-initial");
+    if (screenshots) {
+      await page.locator("#module-name").click();
+      await capture("sections");
+      await page.locator("#module-name").click();
+    }
 
     if (fixture) {
       assert.equal(await page.locator(".folder-result").count(), 200);
@@ -111,7 +117,11 @@ try {
       assert.equal(fixture.requests.length, requestsBeforeEdit, "inline typing must not autosave or stage");
       await gssi().fill("16777216");
       assert.equal(await write().isEnabled(), false);
+      await page.locator(".small-menu summary").filter({ hasText: "File" }).click();
+      await page.getByRole("button", { name: "Export local draft", exact: true }).click();
+      await page.getByText("Correct invalid fields before exporting", { exact: false }).waitFor();
       await domain("Networks & home");
+      await page.getByText("1 field needs attention before Write.", { exact: true }).waitFor();
       await domain("Talkgroups");
       assert.equal(await gssi().inputValue(), "16777216", "invalid draft input must follow stable ID across navigation");
       await gssi().fill("101");
@@ -151,6 +161,7 @@ try {
       await page.getByLabel("Folder actions", { exact: true }).click();
       await page.getByRole("button", { name: "Delete folder…", exact: true }).click();
       await page.getByRole("button", { name: "Delete folder, keep talkgroups", exact: true }).click();
+      await page.getByRole("heading", { name: "Unfiled", exact: true }).waitFor();
       assert.equal(await page.locator(".talkgroup-row").getAttribute("data-group-id"), createdId);
       assert.equal(await page.locator("#folder-title").textContent(), "Unfiled");
       await page.getByRole("button", { name: "Undo", exact: true }).click();
@@ -181,6 +192,17 @@ try {
       assert.deepEqual(fixture.saved.codeplug.startup.attach_talkgroups, []);
       assert.deepEqual(fixture.saved.codeplug.contacts[0].target, { kind: "external", gateway: "gateway", number: "1234" });
       assert.equal(fixture.saved.codeplug.contacts[0].id, "contact");
+      const importedDocument = structuredClone(fixture.saved);
+      importedDocument.codeplug.contacts[0].name = "Imported contact";
+      const beforeImport = fixture.requests.filter((r) => r.op === "config.commit").length;
+      await page.getByLabel("Open codeplug file", { exact: true }).setInputFiles({
+        name: "test-station.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(importedDocument)),
+      });
+      await page.getByRole("button", { name: "Open into draft", exact: true }).click();
+      await page.getByText("File opened into the local draft only.", { exact: false }).waitFor();
+      assert.equal(fixture.requests.filter((r) => r.op === "config.commit").length, beforeImport);
+      assert.equal(fixture.requests.find((r) => r.op === "maintenance.import").args.format, "station_json");
+      await page.getByRole("button", { name: "Undo", exact: true }).click();
 
       const readsBeforeEvent = fixture.requests.filter((r) => r.op === "config.read").length;
       fixture.notify();
@@ -279,6 +301,7 @@ try {
       await domain(section);
       await page.getByRole("heading", { name: section, exact: true }).first().waitFor();
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, `${name}/${section} page-wide overflow`);
+      if (section === "Subscriber") await capture("subscriber");
     }
     await page.getByRole("link", { name: "Status & health", exact: true }).click();
     await capture("status");
@@ -309,6 +332,10 @@ try {
     }
     await page.getByRole("link", { name: "Maintenance", exact: true }).click();
     await page.getByRole("heading", { name: "Maintenance", exact: true }).waitFor();
+    const maintenanceHash = new URL(page.url()).hash;
+    await page.locator(".skip-link").focus();
+    await page.keyboard.press("Enter");
+    assert.equal(new URL(page.url()).hash, maintenanceHash, "Skip to content must not change the active workspace");
     if (fixture) {
       await page.getByRole("button", { name: "Create device backup", exact: true }).click();
       await page.getByRole("button", { name: "Restore this backup", exact: true }).waitFor();

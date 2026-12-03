@@ -142,6 +142,10 @@ export async function installStationFixture(page, name) {
           row.deleted = true; row.body = null; row.version++; result = row; break;
         }
         case "maintenance.export": result = { format: request.args.format, document: fixture.saved, revision: fixture.revision }; break;
+        case "maintenance.import":
+          if (!same(request.args.base_revision, fixture.revision)) { error("conflict", "Saved head changed."); return; }
+          result = { stage_id: "fixture-import", base_revision: request.args.base_revision, document: request.args.document,
+            validation: { valid: true, errors: [], warnings: [] }, diff: { changed_paths: ["codeplug.contacts"] }, restart_required: false, import_warnings: [] }; break;
         case "maintenance.backup":
           fixture.backups.push({ id: "test-backup", bytes: 102400 }); result = fixture.backups[0]; break;
         case "maintenance.list_backups": result = { backups: fixture.backups }; break;
