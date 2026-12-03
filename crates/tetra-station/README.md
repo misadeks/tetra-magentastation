@@ -1,209 +1,256 @@
 # Station programming and shared data
 
-`tetra-station` is a std-only host library. Run its synchronous SQLite, filesystem
-and compilation calls in a bounded host worker, never on a radio-processing thread.
-It does not operate hardware or change portable components or the C ABI.
+`tetra-station` saves radio programming, messages, call history and operator
+choices. The host application uses this library; radio-processing code must not
+call SQLite or wait for file access.
 
-## Programming
+The library needs Rust's standard library. It does not open radio hardware or
+change the portable radio components or C ABI.
 
-`StationDocument` version 2 contains subscriber identity, codeplug programming
-and explicitly retained legacy radio seeds. Stable IDs identify networks,
-folders, talkgroups, frequency lists, scanlists, gateways and contacts.
-References and explicit ordering are validated in Rust before a revision is saved.
-Contacts and other presentation edits do not change radio settings.
+## What goes where
 
-Each revision stores **one complete validated document as JSON**, plus its target
-profile. There are no per-object programming tables or saved compiled/TOML
-caches. Reads return that document directly; `compiled_revision` compiles it on
-demand. Compilation checks the reference graph, protocol values, bounded range
-expansion, 63-group affiliation limit and target carrier capacity (256 hosted,
-16 handset). A target can further constrain frequency, sample rate and gains.
-These constraints are not physical hardware qualification.
+| Place | Contents |
+| --- | --- |
+| Host TOML | Hardware settings, database location, management access, logging and restart settings |
+| SQLite revisions | Subscriber identity, codeplug programming and old radio startup values kept during import |
+| SQLite shared data | Messages, send attempts, call history, read/delete state and saved operator choices |
+| Host memory | The running radio's state, calls, PTT and current status |
 
-`compile` produces an offline adapter and normalized `engine_settings` value.
-`materialize_engine` combines programming with explicit host hardware and
-cold-start choices. `materialize_with_intent` preserves validated current intent
-for an Apply/fault restart in the same host lifetime instead.
-Both materializers return the actual engine adapter, network duplex tables,
-initial groups and operator selection.
+`StationDocument` version 2 is the complete programming document. Networks,
+folders, talkgroups, frequency lists, scanlists, gateways and contacts have IDs
+that stay the same when their names change. Lists have an explicit order.
 
-The host compares the returned `engine_settings` with its loaded settings in RAM
-using ordinary equality. There are **no configuration hashes or extra identity
-layers**. Hardware, network, acquisition, group membership and base affiliation
-policy affect that comparison. Labels, HOME/LAST choices and resolved current
-operator selections do not by themselves require restarting a running engine.
-Changed live intent still needs its own admitted operation; comparing settings
-does not apply it.
+Each revision stores one checked JSON document and its target limits. There are
+no separate programming tables for each object and no saved compiled copies.
+`compiled_revision` builds engine settings from the document when requested.
 
-### Network duplex and startup
+Before saving, the library checks values, references and size limits. It rejects
+missing IDs, invalid radio values and frequency ranges that exceed the target's
+capacity. The initial group limit is 63. The usual scan limit is 256 frequencies,
+or 16 for the smaller target. A target can also limit frequencies, sample rates
+and gains. Passing these checks does not prove that the hardware supports them.
 
-Every network has its own `duplex` map of index (`0..=7`) to spacing Hz.
-Unlisted indices use standardized band defaults. The engine adapter must choose
-the received serving network's exact MCC/MNC table from `network_duplex`, not
-flatten all networks to the home network. Unknown network lookup fails explicitly.
+## Loading settings into the radio
 
-`startup.choice` selects programmed HOME or LAST with an explicit HOME fallback.
-HOME can name a talkgroup, folder or scanlist. Folder selection picks the first
-talkgroup by `(order,id)`, not every folder member; scanlist selection picks its
-first member and enables the whole list. Folder plus scanlist uses their
-intersection. Explicit talkgroup selection must match the specified scope.
-The selected HOME group seeds TX selection and desired manual affiliation.
-The complete base/home/list union must fit the target group limit. None of this
-proves network acceptance or initiates a call/PTT.
-Materialized TOML retains only programmed base affiliations in `ms.attach_groups`;
-HOME/current manual contributions stay in `startup_operator` and `initial_groups`
-so the host can install and later remove them through the normal intent path.
-Install that intent and the initial identity filter before starting radio timing.
+`compile` checks programming without using hardware. `materialize_engine`
+combines it with the host's hardware settings and startup choices.
+For a radio restart within the same host process, `materialize_with_intent`
+keeps the operator's current choices instead of choosing startup defaults again.
+Both return engine TOML, network duplex settings, initial groups and operator
+choices for the host to load.
 
-LAST uses complete valid remembered operator intent, otherwise the declared
-fallback with a warning. A remembered preferred TX target does not invent an
-affiliation. Same-host carryover rejects invalid/deleted references rather than
-substituting another group. Empty HOME preserves empty legacy startup.
+The host compares `engine_settings` with the settings of the running engine.
+A normal value comparison decides whether the radio needs a restart. There are
+no configuration hashes. Hardware settings, networks, scan frequencies, group
+membership and fixed startup group rules matter. Names and current menu
+selections alone do not require a restart.
 
-### Host hardware and imports
+Changing the next HOME/LAST startup choice does not change the operator's
+current selection. Likewise, comparing settings does not apply a live group
+change. The host must send that request and handle its result separately.
 
-`HostConfig::load` reads authoritative host TOML and resolves relative paths
-against that file's directory. It owns database/binding paths, hardware `device`,
-management listener/editor/origins/served authorities, protected token/TLS file
-references, logging, recovery and supervisor policy. Missing hardware keeps
-management configuration valid but inhibits engine startup; no DB value or
-guessed target replaces it. `status()` omits credentials and credential locations.
-Non-loopback listeners require explicit token/TLS references; the host must still
-implement authority/origin validation, permissions, TLS and browser trust.
+### Duplex settings belong to each network
 
-`import_legacy` migrates validated 0.6/0.7 input, preserving authored seeds,
-registration, raw startup groups, deterministic IDs and frequency direction
-(`tx_freq` means downlink). `ImportResult.host_device` is separate migration
-output, never programming authority. An explicit offline converter can use
-`host_device_toml` to emit a separate host fragment.
+Each network has a `duplex` map. Its keys are indices `0..=7`; values are spacing
+in Hz. An omitted index uses the standard default for the frequency band.
 
-`migrate_document_v1` explicitly migrates old full native JSON. Portable
-`migrate_codeplug_v1` needs no fabricated subscriber/device: replace only the
-codeplug in the actual station document, then validate/save normally. Both copy
-old global duplex into each network with a warning. A missing home/network graph
-requires explicit resolution; no MNI or old override is silently invented/lost.
-`portable_codeplug()` excludes subscriber, hardware, host settings and history.
-Legacy export rejects settings it cannot represent without loss.
-Priority/dwell/carrier/class hints remain explicitly stored-only; `rx_only` does
-not inhibit transmission.
+The engine must use the table for the network it has actually received,
+identified by MCC/MNC. It gets these tables from `network_duplex`.
+It must not use the home network's table for every network. An unknown network
+returns an error.
 
-## Saving and applying
+### HOME and LAST startup choices
 
-`commit(expected_saved, document, target, submission_key)` validates before
-writing, then atomically saves the complete document, CAS head and retry receipt.
-Identical retries resolve a lost response; stale bases/conflicting keys fail.
-Save never selects boot configuration or changes current radio state.
+`startup.choice` selects HOME or LAST:
 
-`select_apply(exact_revision, operation_id)` pins an admitted target and selects
-it for boot. Later saves cannot retarget it. `ApplySelection` contains only that
-operation ID and revision. The host checks a fresh matching engine generation,
-operation and revision before `record_initialized` records historical last-good.
-Live readiness stays in RAM. Metadata publication must not pretend a new engine
-was initialized; retain its actual engine-loaded revision/evidence.
-Historical ACK updates last-good independently of a different future boot head.
-Restart reads boot-selected, not latest saved.
+| Choice | What happens at startup |
+| --- | --- |
+| HOME talkgroup | Select that group and ask the network to join it |
+| HOME folder | Select and join its first talkgroup, sorted by `(order,id)`, not every group in the folder |
+| HOME scanlist | Select its first group and enable the whole scanlist |
+| LAST | Restore valid saved operator choices, or use the chosen HOME fallback and report a warning |
 
-Revision retention keeps bounded rollback history and selected/active targets.
-The host pins the actual engine-loaded revision with `pin_engine_revision`;
-this retention-only RAM pin proves no readiness.
+A folder and scanlist used together must have a group in common.
+An explicit talkgroup must belong to any folder or scanlist named with it.
+Deleted IDs, empty choices and too many initial groups cause an error.
+An empty HOME keeps the old empty startup behavior.
 
-## Initialization, migration and recovery
+A saved preferred TX group is not, by itself, a request to join that group.
+LAST keeps that distinction. None of these choices starts a call, presses PTT
+or proves that the network accepted a group request.
 
-Normal `Store::open` never creates or repairs a missing/corrupt/mismatched store.
-Explicit initialization first writes a pending protected external identity
-binding, commits the DB, then publishes the ready binding. Pending provisioning
-requires explicit resume/finalization, never automatic identity replacement.
-Adoption rotates the recovery/submission epochs and quarantines pending sends
-because an unbound file could be an old backup.
+The engine TOML field `ms.attach_groups` contains only the fixed programmed
+groups. HOME and current manual groups stay separate in `startup_operator` and
+`initial_groups`, so the operator can later remove them. The host must load those
+choices and the initial identity filter before starting radio processing.
 
-Schema 2 uses document snapshots. Explicit offline `Store::migrate_v1` also
-accepts early relational schema-2 stores: it first creates a protected SQLite
-backup, validates/reconstructs their documents, then transactionally replaces
-only programming tables/caches. Revision IDs, parents, heads, receipts and
-shared records survive. Legacy hardware is extracted into the migration receipt
-and remains in the protected original backup, not in the runtime DB. A lost
-receipt requires explicit backup inspection; there is no duplicate archive API.
-The old relational reader exists only for this offline compatibility operation.
-Startup HOME/LAST is the sole cold-boot policy. Migration maps the old schema-1
-operator `resume_on_cold_boot=true` to LAST with the legacy programmed defaults
-as fallback, preserving its old host behavior; false retains programmed startup.
-For schema 2 an authored `startup.choice` is never overridden. The obsolete
-operator flag is removed, with its prior value retained in the backup and
-reported in migration warnings. Earlier snapshot stores containing that flag
-or the redundant hardware archive need the same explicit cleanup.
+## Host settings and imports
 
-The store has one exclusive writer, verified foreign keys, rollback journal
-`DELETE` and `synchronous=EXTRA`. `backup` uses SQLite's online backup API.
-Quiesce/close every connection before restore; interrupted binding publication
-requires explicit resume. Restore rotates recovery identity, invalidates old
-tokens/cursors and quarantines even restored queued sends. New IDs use UUIDs,
-not rolled-back counters. Explicit corrupt-destination restore preserves the
-damaged file and known recovery sidecars as a unique protected recovery bundle.
+`HostConfig::load` reads host TOML. Relative paths start at that file's directory,
+not the process's working directory. Hardware comes only from its `device`
+section. If hardware is missing, management can stay available, but the radio
+must not start with guessed settings from the database.
 
-Protect database, binding, journals, backups and exports with service-account
-filesystem controls. SQLite is not encryption or authorization. New Unix files
-are owner-only; Windows deployments need protected directory ACLs. Directory
-durability depends on platform/filesystem/VFS. Tests do not qualify physical
-power-cut survival, flash latency, RF timing or hardware release/reopen.
+The host file also sets management addresses, allowed origins and server names,
+credential file references, logging and recovery behavior. `status()` leaves out
+credentials and their file locations. A non-loopback listener needs token and
+TLS references. The host still has to check access, names and origins, serve TLS
+and support browser trust. File references alone do not provide that protection.
 
-## Shared messages, calls and operator state
+| API | Purpose |
+| --- | --- |
+| `import_legacy` | Read checked 0.6/0.7 TOML and return programming plus separate `ImportResult.host_device` settings |
+| `host_device_toml` | Write those hardware settings as a separate host-file section during offline conversion |
+| `migrate_document_v1` | Convert an old full JSON document without mixing its hardware into the new programming |
+| `migrate_codeplug_v1` | Convert only a codeplug; the host then checks it with the station's real subscriber and target |
+| `portable_codeplug()` | Export codeplug programming without subscriber identity, hardware, host settings or history |
 
-Shared data remains indexed relational data independent of programming rollback.
-Messages retain exact bytes/bit length, addressing and clock-quality evidence.
-Typed message kinds distinguish user data/status/SDS-TL from unmatched received
-reports without claiming delivered/read. Creation sequences order history;
-protocol call IDs and eight-bit SDS references are correlation evidence only.
+Legacy import keeps startup values, registration settings, raw startup groups,
+IDs and ordering. The old `tx_freq` field means downlink; import preserves that
+meaning. Old global duplex settings are copied to each network with a warning.
+If the home network is missing, import requires the operator to resolve it.
+It does not invent network values or silently lose old overrides.
 
-`submit_outgoing` commits a message, outbox receipt and journal delta before
-queued acceptance. Submission epoch/key plus identical semantics/payload returns
-the original record; conflicting reuse fails. `begin_dispatch` persists custody
-before radio handoff. Cancellation succeeds only while queued. Admission,
-local-transfer completion and peer reports are distinct evidence; rejection is
-not a fabricated bearer failure. `quarantine_inflight` runs on engine loss.
-Unknown sends never automatically requeue; explicit retry acknowledges duplicate
-delivery risk and checks its attempt budget transactionally. `reject_queued`
-settles invalid host-owned work without inventing an RF attempt/handle; its caller
-reports the bounded reason. Exactly-once local acceptance is not exactly-once RF
-delivery. Late reports cannot take custody from a newer retry.
+Legacy export rejects settings it cannot represent without losing information.
+Priority, dwell, carrier and class hints are still stored-only where the engine
+does not support them. In particular, `rx_only` does **not** prevent transmission.
 
-History read/delete state and portable `OperatorState` are shared and versioned.
-Pages use bounded keysets plus a store/epoch/dataset boundary; catch up from its
-journal high-water mark, comparing versions and applying tombstones idempotently.
-Expired/restored cursors explicitly require resnapshot.
+## Save does not mean Apply
 
-Hard quotas are 10,000 messages, 64 MiB message bodies, 10,000 calls, 16 attempts
-per message and 20,000 journal entries. Explicit retention protects unread and
-uncertain/queued outgoing data. Receipts outlive payload deletion; closing a
-submission epoch rejects old keys before obsolete receipts can be pruned.
-Recording gaps retain the latest 1,024 bodies with transactional deletion
-tombstones, distinguishing known drops from unknown crash tails. Interrupted
-calls close as unknown/interrupted, never fabricated clean release.
+`commit(expected_saved, document, target, submission_key)` checks the document,
+then saves it, updates the saved revision and records the result in one
+transaction. It returns success only after commit succeeds. If another editor
+saved first, the old revision is rejected. Retrying the same key and contents
+returns the original result; different contents with that key cause a conflict.
 
-The host owns bounded nonblocking semantic capture, fair writer scheduling,
-finite queue/batching budgets, real completion evidence, generation fencing and
-permission checks. No persisted state restores PTT, grants or active calls.
+Save changes neither the running radio nor the configuration used at boot.
+`select_apply(exact_revision, operation_id)` chooses a specific revision for boot
+and Apply. Later saves do not change that request.
 
-## Embedded deployment checks
+`ApplySelection` contains only the operation ID and revision. Before calling
+`record_initialized`, the host must match the engine's reply to the current
+engine instance, operation and revision. This records last-good history; it does
+not prove the engine is still running. A name-only Apply must not pretend that a
+new engine started. Keep the revision the engine really loaded.
 
-The locked `rusqlite` dependency uses bundled SQLite: build it with the image's
-target C toolchain, not runtime package installation. ARMv7 hard-float Lyra and
-ARM64 Raspberry Pi images still require their own cross-build and media checks.
-The planned read-only-root layout should configure writable persistent local
-storage (for example `/data/magentastation/`) through host TOML. Image recipes
-must create/protect that directory; the library neither mounts storage nor falls
-back to `/tmp`. SQLite journal/WAL/SHM names are siblings of the configured DB.
+Saved, boot-selected and last-good revisions are separate. A historical startup
+reply can update last-good without changing a different future boot selection.
+A restart uses boot-selected, not the latest saved edit.
+`pin_engine_revision` keeps the engine's loaded revision from being removed by
+history cleanup. That in-memory pin is not a running-status flag.
 
-Unit tests exercise real store calls in subprocesses exiting without destructors
-immediately before and after Save/migration COMMIT. Save recovers exactly the old
-or committed document/receipt while leaving boot selection alone. Migration
-recovers the old schema or complete new schema and retains its pre-migration
-SQLite backup. Software rollback must pair an old binary with a compatible
-backup; current software refuses older/newer unsupported schemas, not downgrade
-them in place. Shared records and external binding survive these checks.
+## Opening, migrating and recovering a database
 
-Focused tests also force SQLite page-quota exhaustion (`SQLITE_FULL`), read-only
-database errors, a deferred-constraint COMMIT failure, same-base editor conflicts and bounded competing
-writer waits. These are software transaction/lock tests, **not** physical power
-cuts, a full target filesystem, a Linux read-only mount, injected controller/VFS
-I/O faults, measured flash latency or A/B bootloader qualification. Storage
-hardware, filesystem barriers and image-level recovery remain target tests.
+`Store::open` never replaces a missing, damaged or wrong database with defaults.
+Explicit initialization writes an external station-ID file in a pending state,
+commits the database, then marks that file ready. An interrupted setup needs an
+explicit resume or finish operation.
+
+Adopting a database also needs an explicit operation. It changes the recovery
+and submission IDs and marks pending sends uncertain: the file could be an old
+backup whose queued messages were already sent.
+
+Schema 2 stores document snapshots. Offline `Store::migrate_v1` handles old
+schema-1 and early relational schema-2 databases. It first makes a protected
+SQLite backup, checks their documents, then replaces the old programming
+tables in one transaction. Revision IDs, parent links, selected revisions,
+save results and shared records survive.
+
+Old hardware is returned in the migration result and remains in the original
+backup. It is not kept in the runtime database. If the result is lost, inspect
+the backup explicitly.
+
+HOME/LAST is the only startup policy. For schema 1, the old operator flag
+`resume_on_cold_boot=true` becomes LAST with the old programmed defaults as
+fallback. False keeps programmed startup. Schema 2 keeps its chosen
+`startup.choice` unchanged. The obsolete flag is removed; its old value is
+reported in migration warnings and remains in the backup.
+
+The store has one writer and a two-second lock wait. It enables foreign keys
+and checks `journal_mode=DELETE` and `synchronous=EXTRA`.
+`backup` uses SQLite's backup API. Close all connections before restoring.
+A restore changes the recovery ID, makes old client sync positions invalid and
+marks pending sends uncertain, including restored queued sends. Old counters
+cannot create the same IDs again.
+
+Interrupted restore setup needs an explicit resume. When explicitly restoring
+over a damaged file, the library keeps that file and its known SQLite side files
+as a separate recovery copy.
+
+Protect the database, station-ID file, journals, backups and exports with
+filesystem permissions. SQLite does not encrypt data or control user access.
+Deployment must provide suitable directory permissions for the service.
+
+## Messages, calls and operator choices
+
+Changing or rolling back programming does not roll back shared data.
+Messages keep their exact bytes, bit length, addresses and known clock quality.
+Received reports that cannot be matched to a send stay marked unmatched; they
+are not shown as proof of delivery. History order uses stored creation order,
+not wall-clock time or reused radio call/message references.
+
+`submit_outgoing` saves the message, retry key and change record before returning
+queued success. The same key and contents return the same message. A conflicting
+retry fails.
+
+`begin_dispatch` saves that sending is about to start, before handing work to
+the radio. Cancellation is guaranteed only while the message is still queued.
+Queue acceptance, local transfer completion and remote delivery/read reports
+are different results. A rejected queue request must not be reported as a radio
+transfer failure.
+
+On engine loss, `quarantine_inflight` marks unfinished sends uncertain. They are
+not sent again automatically. Explicit retry warns that the recipient could get
+a duplicate and checks the attempt limit first. `reject_queued` lets the host
+reject invalid queued work without creating a fake radio attempt. The caller
+must report its reason. A late report cannot replace the state of a newer retry.
+Saving a send once does not guarantee delivery exactly once.
+
+Read/unread state, deletions and `OperatorState` are shared across clients.
+Read pages by stored sequence and ID. Then fetch changes since the page's
+journal position. Compare record versions and honor deletion records. An expired
+position or a restored database requires a fresh download, not silent success
+with missing changes.
+
+| Data | Limit |
+| --- | --- |
+| Messages | 10,000 records and 64 MiB of message bodies |
+| Calls | 10,000 records |
+| Send attempts | 16 per message |
+| Change journal | 20,000 entries |
+| Recording gaps | Latest 1,024 records |
+
+Cleanup protects unread messages and queued or uncertain sends. Retry records
+can outlive deleted message bodies. Old submission keys are rejected before
+their retry records are removed. Removing a recording gap also writes a deletion
+record for clients. Known dropped records stay distinct from an unknown crash
+tail. Interrupted calls are marked interrupted, not cleanly released.
+
+The host must keep queues bounded, share writer time fairly and report delays,
+drops and write failures. Saved operator choices never restore PTT, grants,
+active calls or stale registration state.
+
+## Deployment and software tests
+
+The locked `rusqlite` dependency includes SQLite source. Build it with the target
+toolchain; the running device does not need to install SQLite packages.
+Use configured persistent local storage for the database and its directory.
+The deployment setup must create and protect that directory. The library does
+not mount storage or choose a temporary directory if it is unavailable.
+SQLite journal, WAL and SHM files stay beside the configured database.
+
+Tests stop subprocesses without running cleanup just before and after Save or
+migration COMMIT. Save recovers the old document or the committed document and
+result. Boot selection stays unchanged. Migration recovers the old schema or
+the complete new schema and keeps its pre-migration backup.
+
+Rolling software back requires a matching database backup. Current software
+refuses unsupported older or newer schemas; it does not downgrade them in place.
+Tests check that shared records and the external station-ID file survive.
+
+Other tests cover SQLite page-limit exhaustion (`SQLITE_FULL`), read-only
+databases, a COMMIT error, competing editors and bounded writer waits.
+These are software tests. They do **not** test physical power loss, a full target
+filesystem, read-only mounts, injected storage I/O faults, media latency or the
+boot/update system. Filesystem and storage-hardware recovery still need tests
+on the deployed system.
