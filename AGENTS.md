@@ -27,7 +27,11 @@
 ## Keep the data and interfaces clear
 
 - The MS owns its database and API. Browser and native MMI clients read and change data through that API, not by opening the SQLite file.
-- Save the codeplug as one validated document per saved version. Do not also store a compiled copy or split it into many tables that are always rebuilt together.
+- Store codeplug settings and shared records in typed SQLite columns and related rows. Do not use JSON documents or generic property tables as the normal database layout.
+- Use foreign keys, checks and indexes for relationships, valid values and common queries. Keep binary payloads as bytes.
+- Keep the full schema documented, including columns, relationships, constraints, indexes and supported migrations. Update that documentation with every schema change.
+- Keep JSON for public API messages and import/export. Do not store a second authoritative JSON or compiled copy of relational settings.
+- Keep save and activation bookkeeping as small as possible while preserving conflict checks, safe retries and recovery.
 - Keep frequently changed contacts in the shared address book, separate from codeplug versions and radio restart.
 - Keep device setup and safety limits separate from the portable codeplug.
 - Keep saved settings, running settings and a pending restart distinct.
