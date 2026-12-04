@@ -17,11 +17,13 @@ use crate::{
     model::*,
 };
 
+#[path = "migration.rs"]
+mod migration;
 #[cfg(test)]
 #[path = "store_tests.rs"]
 mod tests;
 
-const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 const MAX_REVISIONS: i64 = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,21 +157,7 @@ fn configure(connection: &Connection) -> Result<()> {
 }
 
 fn verify(connection: &Connection, binding: &StoreBinding) -> Result<()> {
-    verify_version(connection, binding, SCHEMA_VERSION)?;
-    if !snapshot_schema(connection)? {
-        return Err(invalid(
-            "legacy relational revisions require explicit offline migration before opening",
-        ));
-    }
-    if table_exists(connection, "legacy_host_devices")? || legacy_resume_flag(connection)?.is_some() {
-        return Err(invalid(
-            "legacy hardware archive/operator resume flag requires explicit offline migration",
-        ));
-    }
-    if !table_exists(connection, "address_book")? || embedded_contacts(connection)? {
-        return Err(invalid("contacts need explicit offline migration into the shared address book"));
-    }
-    Ok(())
+    verify_version(connection, binding, SCHEMA_VERSION)
 }
 
 fn snapshot_schema(c: &Connection) -> Result<bool> {
@@ -184,14 +172,6 @@ fn table_exists(c: &Connection, name: &str) -> Result<bool> {
     Ok(c.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)",
         [name],
-        |r| r.get(0),
-    )?)
-}
-
-fn embedded_contacts(c: &Connection) -> Result<bool> {
-    Ok(c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM revisions WHERE json_type(document,'$.codeplug.contacts') IS NOT NULL)",
-        [],
         |r| r.get(0),
     )?)
 }
@@ -229,15 +209,12 @@ fn verify_version(connection: &Connection, binding: &StoreBinding, expected: i64
     Ok(())
 }
 
-fn json<T: Serialize>(value: &T) -> Result<String> {
-    Ok(serde_json::to_string(value)?)
-}
 fn parse<T: serde::de::DeserializeOwned>(value: String) -> Result<T> {
     Ok(serde_json::from_str(&value)?)
 }
 
 impl Store {
-    /// Explicit offline migration of relational v1/early-v2 stores to document snapshots.
+    /// Explicit offline migration of supported schema 1/2 stores to typed relational rows.
     /// A protected SQLite backup precedes the transaction; shared data and revision IDs survive.
     pub fn migrate_v1(database: &Path, binding_path: &Path, target: &TargetProfile) -> Result<StoreMigration> {
         let binding = read_binding(binding_path)?;
@@ -253,11 +230,6 @@ impl Store {
         let snapshot = snapshot_schema(&c)?;
         let legacy_resume = legacy_resume_flag(&c)?;
         let archive = table_exists(&c, "legacy_host_devices")?;
-        let address_book = table_exists(&c, "address_book")?;
-        let old_contacts = snapshot && embedded_contacts(&c)?;
-        if snapshot && !archive && legacy_resume.is_none() && address_book && !old_contacts {
-            return Err(invalid("store already uses current document snapshots"));
-        }
         configure(&c)?;
         let mut backup_name = database.as_os_str().to_os_string();
         backup_name.push(format!(".schema{version}-{}.backup", Uuid::new_v4()));
@@ -272,19 +244,47 @@ impl Store {
         drop(destination);
         OpenOptions::new().read(true).write(true).open(&backup)?.sync_all()?;
         sync_parent(&backup)?;
-        let saved_id: String = c.query_row("SELECT saved FROM station_head WHERE singleton=1", [], |row| row.get(0))?;
-        let ids = if snapshot && !old_contacts {
-            Vec::new()
+        let old_tables = migration::tables(&c)?;
+        let shared = migration::SharedData::read(&c)?;
+        let (store_id, recovery_epoch, journal_floor, submission_epoch): (String, String, i64, String) = c.query_row(
+            "SELECT store_id,recovery_epoch,journal_floor,submission_epoch FROM identity WHERE singleton=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        let (saved_head, boot_head, good_head): (String, String, Option<String>) = c.query_row(
+            "SELECT saved,boot_selected,last_good FROM station_head WHERE singleton=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let operations: Vec<(String, String, bool)> = if table_exists(&c, "applies")? {
+            c.prepare("SELECT operation_id,revision_id,initialized FROM applies")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()?
         } else {
-            c.prepare("SELECT id FROM revisions ORDER BY ordinal")?
-                .query_map([], |r| r.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
+            Vec::new()
         };
+        if operations.len() > 1 {
+            return Err(invalid("old store has multiple activation operations; no operation was discarded"));
+        }
+        let receipts: Vec<(String, String, String, String)> = if table_exists(&c, "commits")? {
+            c.prepare("SELECT revision_id,submission_key,payload_digest,base_id FROM commits")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        } else {
+            Vec::new()
+        };
+        let saved_id: String = c.query_row("SELECT saved FROM station_head WHERE singleton=1", [], |row| row.get(0))?;
+        let ids = c
+            .prepare("SELECT id,ordinal,parent FROM revisions ORDER BY ordinal")?
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<String>>(2)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut snapshots = Vec::new();
         let mut legacy_devices = Vec::new();
         let mut saved_contacts = Vec::new();
         let mut saved_document = None;
-        for id in ids {
+        for (id, ordinal, parent) in ids {
             let (mut document, contacts, revision_target) = if snapshot {
                 let (text, metadata): (String, String) = c.query_row("SELECT document,target FROM revisions WHERE id=?", [&id], |row| {
                     Ok((row.get(0)?, row.get(1)?))
@@ -301,7 +301,9 @@ impl Store {
                     fallback: HomeSelection::default(),
                 };
             }
-            compile(&document, &revision_target)?;
+            // Migration does not discard historical programming to match today's hardware.
+            // The host revalidates the selected version against current limits before Apply.
+            compile(&document, &TargetProfile::default())?;
             if version == 1 {
                 let (backend, programming): (String, Option<String>) =
                     c.query_row("SELECT backend,programming FROM device WHERE revision_id=?", [&id], |r| {
@@ -315,7 +317,7 @@ impl Store {
                     },
                     soapysdr: programming.map(parse).transpose()?,
                 };
-                crate::compiler::validate_device(&device, target)?;
+                crate::compiler::validate_device(&device, &TargetProfile::default())?;
                 legacy_devices.push(LegacyDeviceRevision {
                     revision: RevisionToken {
                         store_id: binding.store_id.clone(),
@@ -329,7 +331,7 @@ impl Store {
                 saved_document = Some(document.clone());
                 saved_contacts = contacts;
             }
-            snapshots.push((id, document, revision_target));
+            snapshots.push((id, ordinal, parent, document, revision_target));
         }
         if archive {
             legacy_devices = c
@@ -352,66 +354,49 @@ impl Store {
         // SQLite's documented table rebuild requires FKs off outside the transaction; verify before re-enabling.
         c.pragma_update(None, "foreign_keys", false)?;
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !snapshot {
-            tx.execute_batch(include_str!("migration_v2.sql"))?;
-            for (id, document, revision_target) in &snapshots {
-                tx.execute(
-                    "INSERT INTO revision_snapshots SELECT id,ordinal,parent,2,?,? FROM revisions WHERE id=?",
-                    params![json(document)?, json(revision_target)?, id],
-                )?;
-            }
-            for table in [
-                "subscriber",
-                "revision_settings",
-                "device",
-                "networks",
-                "folders",
-                "talkgroups",
-                "frequency_lists",
-                "acquisition",
-                "scanlists",
-                "scan_members",
-                "startup_groups",
-                "startup_raw",
-                "startup_scanlists",
-                "startup_home",
-                "gateways",
-                "contacts",
-                "duplex",
-                "network_duplex",
-                "carrier_hints",
-            ] {
-                tx.execute_batch(&format!("DROP TABLE IF EXISTS {table};"))?;
-            }
-            tx.execute_batch("DROP TABLE revisions; ALTER TABLE revision_snapshots RENAME TO revisions; PRAGMA user_version=2;")?;
-        } else {
-            for (id, document, _) in &snapshots {
-                tx.execute("UPDATE revisions SET document=? WHERE id=?", params![json(document)?, id])?;
+        migration::rename_tables(&tx, &old_tables)?;
+        tx.execute_batch(include_str!("schema.sql"))?;
+        tx.execute(
+            "INSERT INTO identity VALUES(1,?,?,?,?)",
+            params![store_id, recovery_epoch, journal_floor, submission_epoch],
+        )?;
+        for (id, ordinal, parent, document, revision_target) in &snapshots {
+            tx.execute(
+                "INSERT INTO revisions(id,ordinal,parent,model_version) VALUES(?,?,?,2)",
+                params![id, ordinal, parent],
+            )?;
+            crate::programming::write(&tx, id, document, revision_target)?;
+        }
+        for (id, key, digest, base) in receipts {
+            if tx.execute(
+                "UPDATE revisions SET submission_key=?,payload_digest=?,base_id=? WHERE id=? AND submission_key IS NULL",
+                params![key, digest, base, id],
+            )? != 1
+            {
+                return Err(invalid(
+                    "old save receipt cannot be attached to exactly one version; original data preserved",
+                ));
             }
         }
-        tx.execute_batch("DROP TABLE IF EXISTS legacy_host_devices;")?;
-        if legacy_resume.is_some() {
+        tx.execute(
+            "INSERT INTO station_head(singleton,saved,boot_selected,last_good) VALUES(1,?,?,?)",
+            params![saved_head, boot_head, good_head],
+        )?;
+        if let Some((operation, revision, initialized)) = operations.first() {
             tx.execute(
-                "UPDATE operator_state SET body=json_remove(body,'$.resume_on_cold_boot') WHERE singleton=1",
-                [],
+                "UPDATE station_head SET operation_id=?,operation_revision=?,operation_initialized=?",
+                params![operation, revision, initialized],
             )?;
         }
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS address_book (
-            id TEXT PRIMARY KEY, version INTEGER NOT NULL CHECK(version>0),
-            body TEXT CHECK(body IS NULL OR json_valid(body)),
-            deleted INTEGER NOT NULL DEFAULT 0 CHECK(deleted IN (0,1)),
-            CHECK((deleted=0 AND body IS NOT NULL) OR (deleted=1 AND body IS NULL))
-        ) STRICT;",
-        )?;
-        let saved_document = match saved_document {
-            Some(document) => document,
-            None => read_document(&tx, &saved_id)?,
-        };
+        shared.write(&tx)?;
+        let saved_document = saved_document.ok_or_else(|| invalid("saved programming version is missing"))?;
         let seeded = crate::address_book::seed_contacts(&tx, &saved_contacts, &saved_document)?;
+        for table in old_tables {
+            tx.execute_batch(&format!("DROP TABLE \"migration_old_{table}\";"))?;
+        }
         let violations: i64 = tx.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0))?;
         if violations != 0 {
-            return Err(invalid("v2 migration foreign-key validation failed"));
+            return Err(invalid("schema 3 migration foreign-key validation failed"));
         }
         #[cfg(test)]
         tests::crash_at("migration-before-commit");
@@ -421,7 +406,8 @@ impl Store {
         c.pragma_update(None, "foreign_keys", true)?;
         verify(&c, &binding)?;
         let mut warnings = vec![
-            "legacy programming replaced by validated document snapshots; revision identities, heads and shared data preserved".into(),
+            "stored JSON was replaced by typed SQL rows; version IDs, selected versions, retry results and shared data were preserved"
+                .into(),
             "legacy hardware retained only in protected backup and migration receipt; explicitly configure host TOML".into(),
             format!(
                 "moved {seeded} contacts from the saved revision into the shared address book; older contact versions remain only in the backup"
@@ -510,7 +496,10 @@ impl Store {
         )?;
         let id = Uuid::new_v4().to_string();
         insert_revision(&tx, &id, None, document, target)?;
-        tx.execute("INSERT INTO station_head VALUES(1,?,?,NULL)", params![id, id])?;
+        tx.execute(
+            "INSERT INTO station_head(singleton,saved,boot_selected) VALUES(1,?,?)",
+            params![id, id],
+        )?;
         tx.commit()?;
         verify(&c, &binding)?;
         binding.state = BindingState::Ready;
@@ -662,12 +651,10 @@ impl Store {
     }
     pub fn compiled_revision(&self, token: &RevisionToken) -> Result<CompiledStation> {
         self.check_token(token)?;
-        let target: String = self
-            .connection
-            .query_row("SELECT target FROM revisions WHERE id=?", [&token.revision_id], |r| r.get(0))
-            .optional()?
-            .ok_or(Error::NotFound)?;
-        compile(&self.read_revision(token)?, &parse::<TargetProfile>(target)?)
+        compile(
+            &self.read_revision(token)?,
+            &crate::programming::target(&self.connection, &token.revision_id)?,
+        )
     }
 
     /// Durable CAS save. Never changes boot-selected/last-good or any live projection.
@@ -685,7 +672,7 @@ impl Store {
         let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some((digest, id)) = tx
             .query_row(
-                "SELECT payload_digest,revision_id FROM commits WHERE submission_key=?",
+                "SELECT payload_digest,id FROM revisions WHERE submission_key=?",
                 [submission_key],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
             )
@@ -716,7 +703,7 @@ impl Store {
             return Err(Error::Conflict);
         }
         tx.execute(
-            "INSERT INTO commits VALUES(?,?,?,?)",
+            "UPDATE revisions SET submission_key=?,payload_digest=?,base_id=? WHERE id=?",
             params![submission_key, payload_digest, expected.revision_id, id],
         )?;
         #[cfg(test)]
@@ -734,9 +721,11 @@ impl Store {
         self.compiled_revision(target)?;
         let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(id) = tx
-            .query_row("SELECT revision_id FROM applies WHERE operation_id=?", [operation_id], |r| {
-                r.get::<_, String>(0)
-            })
+            .query_row(
+                "SELECT operation_revision FROM station_head WHERE operation_id=?",
+                [operation_id],
+                |r| r.get::<_, String>(0),
+            )
             .optional()?
         {
             if id != target.revision_id {
@@ -747,16 +736,18 @@ impl Store {
                 revision: target.clone(),
             });
         }
-        let unresolved: i64 = tx.query_row("SELECT count(*) FROM applies WHERE initialized=0", [], |r| r.get(0))?;
+        let unresolved: i64 = tx.query_row(
+            "SELECT count(*) FROM station_head WHERE operation_id IS NOT NULL AND operation_initialized=0",
+            [],
+            |r| r.get(0),
+        )?;
         if unresolved != 0 {
             return Err(Error::Conflict);
         }
-        tx.execute("DELETE FROM applies WHERE initialized=1", [])?;
         tx.execute(
-            "INSERT INTO applies(operation_id,revision_id) VALUES(?,?)",
-            params![operation_id, target.revision_id],
+            "UPDATE station_head SET boot_selected=?,operation_id=?,operation_revision=?,operation_initialized=0 WHERE singleton=1",
+            params![target.revision_id, operation_id, target.revision_id],
         )?;
-        tx.execute("UPDATE station_head SET boot_selected=? WHERE singleton=1", [&target.revision_id])?;
         tx.commit()?;
         Ok(ApplySelection {
             operation_id: operation_id.into(),
@@ -767,9 +758,11 @@ impl Store {
     pub fn applying(&self) -> Result<Option<ApplySelection>> {
         let row: Option<(String, String)> = self
             .connection
-            .query_row("SELECT operation_id,revision_id FROM applies WHERE initialized=0", [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
+            .query_row(
+                "SELECT operation_id,operation_revision FROM station_head WHERE operation_id IS NOT NULL AND operation_initialized=0",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .optional()?;
         Ok(row.map(|(operation_id, id)| ApplySelection {
             operation_id,
@@ -782,7 +775,11 @@ impl Store {
         self.check_token(target)?;
         self.compiled_revision(target)?;
         let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let unresolved: i64 = tx.query_row("SELECT count(*) FROM applies WHERE initialized=0", [], |r| r.get(0))?;
+        let unresolved: i64 = tx.query_row(
+            "SELECT count(*) FROM station_head WHERE operation_id IS NOT NULL AND operation_initialized=0",
+            [],
+            |r| r.get(0),
+        )?;
         if unresolved != 0 {
             return Err(Error::Conflict);
         }
@@ -797,7 +794,7 @@ impl Store {
         self.check_token(&selection.revision)?;
         let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = tx.execute(
-            "UPDATE applies SET initialized=1 WHERE operation_id=? AND revision_id=?",
+            "UPDATE station_head SET operation_initialized=1 WHERE operation_id=? AND operation_revision=?",
             params![selection.operation_id, selection.revision.revision_id],
         )?;
         if changed != 1 {
@@ -817,7 +814,8 @@ impl Store {
     pub fn fail_apply(&mut self, selection: &ApplySelection) -> Result<()> {
         self.check_token(&selection.revision)?;
         if self.connection.execute(
-            "DELETE FROM applies WHERE operation_id=? AND revision_id=? AND initialized=0",
+            "UPDATE station_head SET operation_id=NULL,operation_revision=NULL,operation_initialized=0
+                WHERE operation_id=? AND operation_revision=? AND operation_initialized=0",
             params![selection.operation_id, selection.revision.revision_id],
         )? != 1
         {
@@ -942,21 +940,27 @@ fn recover_dataset(connection: &mut Connection, binding: &StoreBinding) -> Resul
         "UPDATE identity SET recovery_epoch=?,submission_epoch=? WHERE singleton=1",
         params![binding.recovery_epoch, Uuid::new_v4().to_string()],
     )?;
-    tx.execute("UPDATE messages SET version=version+1 WHERE id IN (SELECT message_id FROM outbox
+    tx.execute(
+        "UPDATE messages SET version=version+1 WHERE id IN (SELECT message_id FROM outbox
         WHERE state IN ('queued','dispatching','admitted') OR (state='local_result' AND
-            (SELECT json_extract(evidence,'$.local_result') FROM attempts WHERE message_id=outbox.message_id ORDER BY rowid DESC LIMIT 1) IN ('delayed','unknown')))",[])?;
+            (SELECT local_result FROM attempts WHERE message_id=outbox.message_id ORDER BY rowid DESC LIMIT 1) IN ('delayed','unknown')))",
+        [],
+    )?;
     tx.execute(
         "UPDATE outbox SET state='unknown' WHERE state IN ('queued','dispatching','admitted')
-        OR (state='local_result' AND (SELECT json_extract(evidence,'$.local_result')
+        OR (state='local_result' AND (SELECT local_result
             FROM attempts WHERE message_id=outbox.message_id ORDER BY rowid DESC LIMIT 1) IN ('delayed','unknown'))",
         [],
     )?;
     tx.execute(
         "UPDATE attempts SET state='unknown' WHERE state IN ('dispatching','admitted')
-        OR (state='local_result' AND json_extract(evidence,'$.local_result') IN ('delayed','unknown'))",
+        OR (state='local_result' AND local_result IN ('delayed','unknown'))",
         [],
     )?;
-    tx.execute("DELETE FROM applies", [])?;
+    tx.execute(
+        "UPDATE station_head SET operation_id=NULL,operation_revision=NULL,operation_initialized=0",
+        [],
+    )?;
     tx.commit()?;
     Ok(())
 }
@@ -973,7 +977,8 @@ fn prune_revisions(tx: &Transaction<'_>, live_pin: Option<&str>) -> Result<()> {
     tx.execute(
         "DELETE FROM revisions WHERE id NOT IN (SELECT id FROM revisions ORDER BY ordinal DESC LIMIT 16)
         AND id NOT IN (SELECT saved FROM station_head UNION SELECT boot_selected FROM station_head
-                      UNION SELECT last_good FROM station_head WHERE last_good IS NOT NULL UNION SELECT revision_id FROM applies)
+                      UNION SELECT last_good FROM station_head WHERE last_good IS NOT NULL
+                      UNION SELECT operation_revision FROM station_head WHERE operation_revision IS NOT NULL)
         AND (? IS NULL OR id<>?)",
         params![live_pin, live_pin],
     )?;
@@ -982,18 +987,15 @@ fn prune_revisions(tx: &Transaction<'_>, live_pin: Option<&str>) -> Result<()> {
 
 fn insert_revision(tx: &Transaction<'_>, id: &str, parent: Option<&str>, document: &StationDocument, target: &TargetProfile) -> Result<()> {
     tx.execute(
-        "INSERT INTO revisions VALUES(?,(SELECT COALESCE(MAX(ordinal),0)+1 FROM revisions),?,2,?,?)",
-        params![id, parent, json(document)?, json(target)?],
+        "INSERT INTO revisions(id,ordinal,parent,model_version) VALUES(?,(SELECT COALESCE(MAX(ordinal),0)+1 FROM revisions),?,2)",
+        params![id, parent],
     )?;
+    crate::programming::write(tx, id, document, target)?;
     Ok(())
 }
 
 fn read_document(c: &Connection, id: &str) -> Result<StationDocument> {
-    let text = c
-        .query_row("SELECT document FROM revisions WHERE id=?", [id], |r| r.get(0))
-        .optional()?
-        .ok_or(Error::NotFound)?;
-    parse(text)
+    crate::programming::read(c, id)
 }
 
 fn rows<T>(c: &Connection, sql: &str, id: &str, map: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>) -> Result<Vec<T>> {

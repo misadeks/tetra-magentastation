@@ -292,7 +292,7 @@ fn programming_rollback_and_old_imports_do_not_overwrite_the_shared_book() {
 }
 
 #[test]
-fn older_deletion_rows_are_reclaimed_and_recreated_ids_do_not_accept_old_updates() {
+fn deleted_rows_are_removed_and_recreated_ids_do_not_accept_old_updates() {
     let (directory, mut store) = setup();
     let scope = store.address_book_scope();
     let first = store.save_contact(&scope, 0, &contact("legacy"), &document()).unwrap();
@@ -300,12 +300,12 @@ fn older_deletion_rows_are_reclaimed_and_recreated_ids_do_not_accept_old_updates
     drop(store);
     let database = directory.path().join("station.db");
     let connection = rusqlite::Connection::open(&database).unwrap();
-    connection
-        .execute(
-            "INSERT INTO address_book(id,version,body,deleted) VALUES(?,?,NULL,1)",
-            rusqlite::params!["legacy", i64::try_from(deleted).unwrap()],
-        )
-        .unwrap();
+    assert_eq!(
+        connection
+            .query_row("SELECT count(*) FROM address_book", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
     drop(connection);
     let mut store = Store::open(&database, &directory.path().join("binding")).unwrap();
     let recreated = store.save_contact(&scope, 0, &contact("legacy"), &document()).unwrap();
@@ -316,12 +316,6 @@ fn older_deletion_rows_are_reclaimed_and_recreated_ids_do_not_accept_old_updates
     ));
     drop(store);
     let connection = rusqlite::Connection::open(&database).unwrap();
-    assert_eq!(
-        connection
-            .query_row("SELECT count(*) FROM address_book WHERE deleted=1", [], |row| row.get::<_, i64>(0))
-            .unwrap(),
-        0
-    );
     assert_eq!(
         connection
             .query_row("SELECT count(*) FROM address_book", [], |row| row.get::<_, i64>(0))

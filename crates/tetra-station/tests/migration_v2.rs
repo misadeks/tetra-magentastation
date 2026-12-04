@@ -1,483 +1,428 @@
-use tetra_station::{Error, Store, TargetProfile, import_legacy, model::*, shared::*};
+use rusqlite::{Connection, params};
+use tetra_station::{
+    Error, Store, TargetProfile, import_legacy,
+    model::*,
+    shared::*,
+    store::{BindingState, SCHEMA_VERSION, StoreBinding},
+};
 
-fn relational_store(database: &std::path::Path, hardware: &DeviceConfig, version: i64) {
-    let c = rusqlite::Connection::open(database).unwrap();
-    c.pragma_update(None, "foreign_keys", false).unwrap();
-    let tx = c.unchecked_transaction().unwrap();
-    tx.execute_batch(include_str!("fixtures/relational_v1.sql")).unwrap();
-    let backend = match hardware.backend {
-        PhyBackend::None => "None",
-        PhyBackend::SoapySdr => "SoapySdr",
-        _ => panic!(),
-    };
-    tx.execute(
-        "UPDATE device SET backend=?,programming=?",
-        rusqlite::params![backend, hardware.soapysdr.as_ref().map(|d| serde_json::to_string(d).unwrap())],
-    )
-    .unwrap();
-    if version == 2 {
-        tx.execute_batch("
-            CREATE TABLE revision_settings AS SELECT revision_id,seeds,features FROM device;
-            CREATE TABLE legacy_host_devices AS SELECT revision_id,json_object('backend',backend,'soapysdr',json(programming)) programming FROM device;
-            CREATE TABLE network_duplex AS SELECT r.id revision_id,n.value->>'$.id' network_id,
-                CAST(d.key AS INTEGER) idx,d.value hz FROM old_documents r,json_each(r.document,'$.codeplug.networks') n,json_each(n.value,'$.duplex') d;
-            CREATE TABLE startup_home AS SELECT id revision_id,document->>'$.codeplug.startup.choice.mode' mode,
-                COALESCE(document->>'$.codeplug.startup.choice.home.talkgroup',document->>'$.codeplug.startup.choice.fallback.talkgroup') talkgroup_id,
-                COALESCE(document->>'$.codeplug.startup.choice.home.folder',document->>'$.codeplug.startup.choice.fallback.folder') folder_id,
-                COALESCE(document->>'$.codeplug.startup.choice.home.scanlist',document->>'$.codeplug.startup.choice.fallback.scanlist') scanlist_id
-                FROM old_documents;
-            DROP TABLE device;
-            DROP TABLE duplex;
-            PRAGMA user_version=2;
-        ").unwrap();
-    }
-    tx.commit().unwrap();
-}
+const ID: &str = "migration-store";
+const EPOCH: &str = "migration-epoch";
 
 fn time() -> EventTime {
     EventTime {
-        boot_id: "migration-test".into(),
-        monotonic_ms: 0,
+        boot_id: "original-boot".into(),
+        monotonic_ms: u64::MAX,
         utc_ms: None,
         clock_quality: ClockQuality::Unknown,
     }
 }
 
-#[test]
-fn offline_schema_migration_keeps_revision_identity_heads_shared_data_and_hardware_evidence() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("station.db");
-    let binding = dir.path().join("binding");
-    let import = import_legacy(include_str!("../../../example_config/config-ms.toml")).unwrap();
-    let mut doc = import.document;
-    doc.codeplug.networks.push(Network {
-        id: "other-network".into(),
-        name: None,
-        order: 1,
-        mcc: 902,
-        mnc: 100,
-        priority_hint: 0,
-        duplex: doc.codeplug.networks[0].duplex.clone(),
-    });
-    let hardware = import.host_device.unwrap();
-    let imported_contacts = import.contacts;
-    let mut store = Store::initialize(&db, &binding, &doc, &TargetProfile::default()).unwrap();
-    let original = store.heads().unwrap();
-    let activation = store.select_apply(&original.saved, "apply-before-migration").unwrap();
-    store.record_initialized(&activation).unwrap();
-    doc.subscriber.issi += 1;
-    let saved = store
-        .commit(&original.saved, &doc, &TargetProfile::default(), "pending-save")
+fn fixture(directory: &std::path::Path, version: i64) -> (StationDocument, MessageBody, CallBody, AttemptEvidence) {
+    let imported = import_legacy(include_str!("../../../example_config/config-ms.toml")).unwrap();
+    let doc = imported.document;
+    let c = Connection::open(directory.join("station.db")).unwrap();
+    c.execute_batch(include_str!("fixtures/published_v2.sql")).unwrap();
+    c.execute("INSERT INTO identity VALUES(1,?,?,0,'submission-epoch')", params![ID, EPOCH])
         .unwrap();
-    let key = SubmissionKey {
-        epoch: store.sync_status().unwrap().submission_epoch,
-        key: "pending-outbox".into(),
-    };
-    let message = store
-        .submit_outgoing(
-            &key,
-            &MessageBody {
-                kind: MessageKind::Unitdata,
-                peer: None,
-                destination: Some(42),
-                group: false,
-                mcc: None,
-                mnc: None,
-                pid: None,
-                sds_reference: None,
-                report_status: None,
-                payload: vec![0x80],
-                bit_length: 1,
-                observed: time(),
-            },
+    let document = serde_json::to_string(&doc).unwrap();
+    let target = serde_json::to_string(&TargetProfile::default()).unwrap();
+    c.execute("INSERT INTO revisions VALUES('boot',1,NULL,2,?,?)", params![document, target])
+        .unwrap();
+    c.execute("INSERT INTO revisions VALUES('saved',2,'boot',2,?,?)", params![document, target])
+        .unwrap();
+    c.execute("INSERT INTO station_head VALUES(1,'saved','boot','boot')", []).unwrap();
+    c.execute("INSERT INTO applies VALUES('exact-apply','saved',0)", []).unwrap();
+    let receipt = format!("{:x}", {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(
+            serde_json::to_vec(&(
+                tetra_station::RevisionToken {
+                    store_id: ID.into(),
+                    recovery_epoch: EPOCH.into(),
+                    revision_id: "boot".into(),
+                },
+                &doc,
+                TargetProfile::default(),
+            ))
+            .unwrap(),
         )
+    });
+    c.execute("INSERT INTO commits VALUES('save-key',?,'boot','saved')", [receipt])
         .unwrap();
-    let operator = store.update_operator(0, &OperatorState::default(), &doc).unwrap();
-    let cursor = store.sync_status().unwrap();
-    let binding_before = std::fs::read(&binding).unwrap();
-    drop(store);
-    let c = rusqlite::Connection::open(&db).unwrap();
+    let message = MessageBody {
+        kind: MessageKind::SdsTl,
+        peer: Some(42),
+        destination: Some(43),
+        group: false,
+        mcc: Some(901),
+        mnc: Some(9999),
+        pid: Some(130),
+        sds_reference: Some(7),
+        report_status: None,
+        payload: vec![0x80],
+        bit_length: 1,
+        observed: time(),
+    };
     c.execute(
-        "UPDATE revisions SET document=json_set(document,'$.codeplug.contacts',json(?)) WHERE id=?",
-        rusqlite::params![serde_json::to_string(&imported_contacts).unwrap(), saved.revision_id],
+        "INSERT INTO messages VALUES(10,'message',4,'outgoing',?,1,0)",
+        [serde_json::to_string(&message).unwrap()],
     )
     .unwrap();
-    drop(c);
-    relational_store(&db, &hardware, 1);
-    assert!(matches!(Store::open(&db, &binding), Err(Error::Schema(1))));
-    let migration = Store::migrate_v1(&db, &binding, &TargetProfile::default()).unwrap();
-    assert!(migration.backup.is_file());
-    assert_eq!(migration.legacy_devices.len(), 2);
-    assert!(migration.legacy_devices.iter().all(|d| d.device == hardware));
-    assert_eq!(std::fs::read(&binding).unwrap(), binding_before);
-    let backup = rusqlite::Connection::open(&migration.backup).unwrap();
-    assert_eq!(backup.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
-    assert_eq!(
-        backup.query_row("SELECT count(*) FROM device", [], |r| r.get::<_, i64>(0)).unwrap(),
-        2
-    );
-    drop(backup);
-    let mut reopened = Store::open(&db, &binding).unwrap();
-    let heads = reopened.heads().unwrap();
-    assert_eq!(heads.saved, saved);
-    assert_eq!(heads.boot_selected, original.boot_selected);
-    assert_eq!(heads.last_good, Some(original.saved.clone()));
-    assert_eq!(reopened.read_revision(&saved).unwrap(), doc);
-    assert_eq!(
-        reopened.compiled_revision(&saved).unwrap().stack_config().unwrap().ms.unwrap().issi,
-        doc.subscriber.issi
-    );
-    assert_eq!(reopened.message(&message.id).unwrap().body, message.body);
-    assert_eq!(reopened.message(&message.id).unwrap().outbox.unwrap().state, OutboxState::Queued);
-    assert_eq!(reopened.operator_state().unwrap().version, operator.version);
-    let contact_changes = reopened.changes(&cursor.head, 200).unwrap();
-    assert_eq!(contact_changes.entries.len(), imported_contacts.len());
-    assert!(contact_changes.entries.iter().all(|entry| entry.entity == Entity::Contact));
-    for imported in &imported_contacts {
-        assert_eq!(reopened.contact(&imported.id).unwrap().contact, *imported);
-    }
-    assert_eq!(reopened.sync_status().unwrap().submission_epoch, cursor.submission_epoch);
-    assert_eq!(
-        reopened
-            .commit(&original.saved, &doc, &TargetProfile::default(), "pending-save")
-            .unwrap(),
-        saved
-    );
-}
-
-#[test]
-fn invalid_v1_network_graph_is_not_silently_reset_or_stripped_of_global_duplex() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("station.db");
-    let binding = dir.path().join("binding");
-    let import = import_legacy(include_str!("../../../example_config/config-offline.toml")).unwrap();
-    let store = Store::initialize(&db, &binding, &import.document, &TargetProfile::default()).unwrap();
-    drop(store);
-    relational_store(&db, import.host_device.as_ref().unwrap(), 1);
-    let c = rusqlite::Connection::open(&db).unwrap();
-    c.pragma_update(None, "foreign_keys", false).unwrap();
-    c.execute("DELETE FROM networks", []).unwrap();
-    c.execute("INSERT INTO duplex SELECT id,7,9400000 FROM revisions", []).unwrap();
-    drop(c);
-    assert!(Store::migrate_v1(&db, &binding, &TargetProfile::default()).is_err());
-    let c = rusqlite::Connection::open(&db).unwrap();
-    assert_eq!(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
-    assert_eq!(c.query_row("SELECT count(*) FROM duplex", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
-    assert_eq!(c.query_row("SELECT count(*) FROM device", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
-}
-
-#[test]
-fn early_relational_v2_migration_preserves_network_startup_and_user_records_without_old_caches() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("station.db");
-    let binding = dir.path().join("binding");
-    let imported = import_legacy(include_str!("../../../example_config/config-ms.toml")).unwrap();
-    let mut doc = imported.document;
-    let first = doc.codeplug.talkgroups[0].clone();
-    doc.codeplug.startup.choice = StartupChoice::LastValid {
-        fallback: HomeSelection {
-            talkgroup: Some(first.id),
-            folder: first.folder,
-            scanlist: None,
+    c.execute("INSERT INTO messages VALUES(11,'deleted-message',9,'incoming','null',0,1)", [])
+        .unwrap();
+    c.execute(
+        "INSERT INTO outbox VALUES('message','submission-epoch','send-key','original-payload-digest','admitted',?)",
+        [serde_json::to_string(&time()).unwrap()],
+    )
+    .unwrap();
+    let evidence = AttemptEvidence {
+        observed: time(),
+        engine_generation: "engine".into(),
+        local_handle: Some(u64::MAX),
+        local_admission: Some(true),
+        admission_reason: None,
+        uncertainty_reason: Some("waiting after handoff".into()),
+        remote_reference: Some(7),
+        local_result: Some(LocalTransferResult::Delayed),
+        remote_report: None,
+    };
+    c.execute(
+        "INSERT INTO attempts VALUES('attempt','message','admitted',?)",
+        [serde_json::to_string(&evidence).unwrap()],
+    )
+    .unwrap();
+    let call = CallBody {
+        direction: Direction::Incoming,
+        kind: CallKind::Group,
+        peer: Some(99),
+        group: Some(101),
+        started: time(),
+        connected: Some(time()),
+        ended: Some(time()),
+        end_reason: Some("released".into()),
+        interrupted: false,
+        live_call_id: Some(1),
+        engine_generation: Some("engine".into()),
+    };
+    c.execute("INSERT INTO calls VALUES(20,'call',3,?,0)", [serde_json::to_string(&call).unwrap()])
+        .unwrap();
+    c.execute("INSERT INTO calls VALUES(21,'deleted-call',6,'null',1)", []).unwrap();
+    let operator = OperatorState {
+        selected_contact: Some("contact".into()),
+        selected_folder: doc.codeplug.folders.first().map(|f| f.id.clone()),
+        enabled_scanlists: doc.codeplug.scanlists.iter().map(|s| s.id.clone()).collect(),
+        manual_talkgroups: doc.codeplug.talkgroups.iter().take(1).map(|g| g.id.clone()).collect(),
+        selection_mode: SelectionMode::Manual,
+        ..Default::default()
+    };
+    c.execute(
+        "INSERT INTO operator_state VALUES(1,8,?)",
+        [serde_json::to_string(&operator).unwrap()],
+    )
+    .unwrap();
+    let contact = Contact {
+        id: "contact".into(),
+        name: "Dispatcher".into(),
+        callsign: Some("OPS".into()),
+        target: ContactTarget::External {
+            gateway: doc.codeplug.gateways[0].id.clone(),
+            number: "1234".into(),
         },
     };
-    doc.codeplug.networks.push(Network {
-        id: "independent".into(),
-        name: None,
-        order: 1,
-        mcc: 902,
-        mnc: 100,
-        priority_hint: 0,
-        duplex: std::collections::BTreeMap::from([(7, 10_000_000)]),
-    });
-    let mut store = Store::initialize(&db, &binding, &doc, &TargetProfile::default()).unwrap();
-    let saved = store.heads().unwrap().saved;
-    let selection = store.select_apply(&saved, "pending-operation").unwrap();
-    let gap = store
-        .record_gap(&RecordingGap {
-            started: time(),
-            ended: None,
-            known_dropped: Some(3),
-            unknown_tail: false,
-            reason: "known pre-migration drops".into(),
-        })
+    c.execute(
+        "INSERT INTO address_book VALUES('contact',7,?,0)",
+        [serde_json::to_string(&contact).unwrap()],
+    )
+    .unwrap();
+    let gap = RecordingGap {
+        started: time(),
+        ended: Some(time()),
+        known_dropped: Some(u64::MAX),
+        unknown_tail: true,
+        reason: "known and unknown loss".into(),
+    };
+    c.execute(
+        "INSERT INTO recording_gaps VALUES(30,'gap',?)",
+        [serde_json::to_string(&gap).unwrap()],
+    )
+    .unwrap();
+    c.execute("INSERT INTO journal VALUES(50,'contact','contact',7,'upsert')", [])
         .unwrap();
-    let cursor = store.sync_status().unwrap().head;
-    drop(store);
-    relational_store(&db, imported.host_device.as_ref().unwrap(), 2);
-    assert!(matches!(Store::open(&db, &binding), Err(Error::Validation(_))));
-    let migrated = Store::migrate_v1(&db, &binding, &TargetProfile::default()).unwrap();
-    assert!(migrated.backup.is_file());
-    let mut restored = Store::open(&db, &binding).unwrap();
-    assert_eq!(restored.read_revision(&saved).unwrap(), doc);
-    assert_eq!(restored.applying().unwrap(), Some(selection.clone()));
-    assert_eq!(restored.recording_gaps(1).unwrap()[0].0, gap);
-    assert_eq!(restored.sync_status().unwrap().head, cursor);
-    assert_eq!(migrated.legacy_devices[0].device, imported.host_device.unwrap());
-    restored.record_initialized(&selection).unwrap();
-    assert_eq!(restored.heads().unwrap().last_good, Some(saved));
+    c.execute("UPDATE sqlite_sequence SET seq=100 WHERE name='journal'", []).unwrap();
+    if version == 1 {
+        c.pragma_update(None, "foreign_keys", false).unwrap();
+        c.execute_batch(include_str!("fixtures/relational_v1.sql")).unwrap();
+        c.execute(
+            "UPDATE device SET backend='SoapySdr',programming=?",
+            [serde_json::to_string(&imported.host_device.unwrap().soapysdr.unwrap()).unwrap()],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE operator_state SET body=json_set(body,'$.resume_on_cold_boot',json('true'))",
+            [],
+        )
+        .unwrap();
+    }
+    drop(c);
+    std::fs::write(
+        directory.join("binding"),
+        serde_json::to_vec(&StoreBinding {
+            store_id: ID.into(),
+            recovery_epoch: EPOCH.into(),
+            state: BindingState::Ready,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    (doc, message, call, evidence)
 }
 
 #[test]
-fn v1_resume_flag_becomes_the_single_startup_policy_with_legacy_defaults_preserved() {
-    for resume in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("station.db");
-        let binding = dir.path().join("binding");
-        let imported = import_legacy(include_str!("../../../example_config/config-offline.toml")).unwrap();
-        let mut doc = imported.document;
-        doc.codeplug.startup.raw_attach_groups = vec![42];
-        let mut store = Store::initialize(&db, &binding, &doc, &TargetProfile::default()).unwrap();
-        let saved = store.heads().unwrap().saved;
-        let operator = store.update_operator(0, &OperatorState::default(), &doc).unwrap();
+fn migration_preserves_programming_shared_fields_retry_and_pending_activation_for_both_sources() {
+    for version in [1, 2] {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut doc, message, call, evidence) = fixture(directory.path(), version);
+        let database = directory.path().join("station.db");
+        let binding = directory.path().join("binding");
+        let binding_bytes = std::fs::read(&binding).unwrap();
+        assert!(matches!(Store::open(&database,&binding),Err(Error::Schema(v)) if v==version));
+        let receipt = Store::migrate_v1(&database, &binding, &TargetProfile::default()).unwrap();
+        let backup = Connection::open(&receipt.backup).unwrap();
+        assert_eq!(
+            backup.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(),
+            version
+        );
+        assert_eq!(
+            backup
+                .query_row("SELECT seq FROM sqlite_sequence WHERE name='journal'", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            100
+        );
+        drop(backup);
+        if version == 1 {
+            doc.codeplug.startup.choice = StartupChoice::LastValid {
+                fallback: HomeSelection::default(),
+            };
+        }
+        let mut store = Store::open(&database, &binding).unwrap();
+        let heads = store.heads().unwrap();
+        assert_eq!(heads.saved.revision_id, "saved");
+        assert_eq!(heads.boot_selected.revision_id, "boot");
+        assert_eq!(heads.last_good.as_ref().unwrap().revision_id, "boot");
+        assert_eq!(store.read_revision(&heads.saved).unwrap(), doc);
+        assert_eq!(store.message("message").unwrap().body, Some(message));
+        assert_eq!(store.message("message").unwrap().version, 4);
+        assert_eq!(store.message("message").unwrap().outbox.unwrap().state, OutboxState::Admitted);
+        assert_eq!(store.attempts("message").unwrap()[0].evidence, evidence);
+        assert_eq!(store.call("call").unwrap().body, Some(call));
+        assert!(store.message("deleted-message").unwrap().deleted);
+        assert!(store.message("deleted-message").unwrap().body.is_none());
+        assert_eq!(store.message("deleted-message").unwrap().version, 9);
+        assert!(store.call("deleted-call").unwrap().deleted);
+        assert!(store.call("deleted-call").unwrap().body.is_none());
+        assert_eq!(store.call("deleted-call").unwrap().version, 6);
+        assert_eq!(store.operator_state().unwrap().version, 8);
+        assert_eq!(store.operator_state().unwrap().state.selected_contact.as_deref(), Some("contact"));
+        assert_eq!(store.contact("contact").unwrap().version, 7);
+        assert_eq!(store.contact("contact").unwrap().contact.name, "Dispatcher");
+        assert_eq!(store.recording_gaps(1).unwrap()[0].1.known_dropped, Some(u64::MAX));
+        assert_eq!(store.sync_status().unwrap().head.sequence, 100);
+        let applying = store.applying().unwrap().unwrap();
+        assert_eq!(applying.operation_id, "exact-apply");
+        store.record_initialized(&applying).unwrap();
+        assert!(store.applying().unwrap().is_none());
+        assert_eq!(std::fs::read(&binding).unwrap(), binding_bytes);
+        if version == 2 {
+            let token = store
+                .commit(&heads.boot_selected, &doc, &TargetProfile::default(), "save-key")
+                .unwrap();
+            assert_eq!(token, heads.saved);
+        }
         drop(store);
-        relational_store(&db, imported.host_device.as_ref().unwrap(), 1);
-        let c = rusqlite::Connection::open(&db).unwrap();
-        c.execute(
-            "UPDATE operator_state SET body=json_set(body,'$.resume_on_cold_boot',json(?))",
-            [if resume { "true" } else { "false" }],
-        )
-        .unwrap();
-        drop(c);
-        let receipt = Store::migrate_v1(&db, &binding, &TargetProfile::default()).unwrap();
-        assert!(
-            receipt
-                .warnings
-                .iter()
-                .any(|message| message.contains(&format!("resume_on_cold_boot={resume}")))
-        );
-        let restored = Store::open(&db, &binding).unwrap();
-        let changed = restored.read_revision(&saved).unwrap();
-        assert_eq!(changed.codeplug.startup.raw_attach_groups, vec![42]);
+        let c = Connection::open(&database).unwrap();
         assert_eq!(
-            changed.codeplug.startup.choice,
-            if resume {
-                StartupChoice::LastValid {
-                    fallback: HomeSelection::default(),
-                }
-            } else {
-                StartupChoice::default()
-            }
+            c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(),
+            SCHEMA_VERSION
         );
-        assert_eq!(restored.operator_state().unwrap().version, operator.version);
-        assert!(
-            !serde_json::to_string(&restored.operator_state().unwrap())
-                .unwrap()
-                .contains("resume_on_cold_boot")
-        );
-        let old = rusqlite::Connection::open(&receipt.backup).unwrap();
         assert_eq!(
-            old.query_row("SELECT json_extract(body,'$.resume_on_cold_boot') FROM operator_state", [], |row| {
-                row.get::<_, bool>(0)
-            })
-            .unwrap(),
-            resume
+            c.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
         );
     }
 }
 
 #[test]
-fn snapshot_cleanup_keeps_authored_home_policy_and_moves_old_hardware_out_of_runtime_db() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("station.db");
-    let binding = dir.path().join("binding");
-    let imported = import_legacy(include_str!("../../../example_config/config-offline.toml")).unwrap();
-    let doc = imported.document;
-    let mut store = Store::initialize(&db, &binding, &doc, &TargetProfile::default()).unwrap();
+fn initialized_activation_stays_historical_instead_of_becoming_pending_again() {
+    let directory = tempfile::tempdir().unwrap();
+    fixture(directory.path(), 2);
+    let database = directory.path().join("station.db");
+    let binding = directory.path().join("binding");
+    let c = Connection::open(&database).unwrap();
+    c.execute("UPDATE applies SET initialized=1", []).unwrap();
+    drop(c);
+    Store::migrate_v1(&database, &binding, &TargetProfile::default()).unwrap();
+    let mut store = Store::open(&database, &binding).unwrap();
+    assert!(store.applying().unwrap().is_none());
     let saved = store.heads().unwrap().saved;
-    let state = store.update_operator(0, &OperatorState::default(), &doc).unwrap();
-    let cursor = store.sync_status().unwrap().head;
-    drop(store);
-    let c = rusqlite::Connection::open(&db).unwrap();
-    c.execute_batch("CREATE TABLE legacy_host_devices(revision_id TEXT PRIMARY KEY REFERENCES revisions(id),programming TEXT NOT NULL);")
+    let repeated = store.select_apply(&saved, "exact-apply").unwrap();
+    assert!(store.applying().unwrap().is_none());
+    store.record_initialized(&repeated).unwrap();
+    assert_eq!(store.heads().unwrap().last_good, Some(saved));
+}
+
+#[test]
+fn legacy_revision_contacts_come_from_saved_only_and_do_not_overwrite_shared_rows() {
+    let directory = tempfile::tempdir().unwrap();
+    fixture(directory.path(), 1);
+    let database = directory.path().join("station.db");
+    let binding = directory.path().join("binding");
+    let c = Connection::open(&database).unwrap();
+    c.execute("INSERT INTO contacts VALUES('boot','removed','Removed',0,NULL,42,NULL,NULL)", [])
         .unwrap();
     c.execute(
-        "INSERT INTO legacy_host_devices VALUES(?,?)",
-        rusqlite::params![
-            saved.revision_id,
-            serde_json::to_string(imported.host_device.as_ref().unwrap()).unwrap()
-        ],
-    )
-    .unwrap();
-    c.execute(
-        "UPDATE operator_state SET body=json_set(body,'$.resume_on_cold_boot',json('true'))",
+        "INSERT INTO contacts VALUES('saved','saved-only','Saved only',0,NULL,43,NULL,NULL)",
         [],
     )
     .unwrap();
     drop(c);
-    assert!(matches!(Store::open(&db, &binding), Err(Error::Validation(_))));
-    let receipt = Store::migrate_v1(&db, &binding, &TargetProfile::default()).unwrap();
-    assert_eq!(receipt.legacy_devices[0].device, imported.host_device.unwrap());
-    assert!(
-        receipt
-            .warnings
-            .iter()
-            .any(|message| message.contains("authored v2 startup.choice preserved"))
-    );
-    let restored = Store::open(&db, &binding).unwrap();
-    assert_eq!(restored.read_revision(&saved).unwrap(), doc);
-    assert_eq!(restored.operator_state().unwrap().version, state.version);
-    assert_eq!(restored.sync_status().unwrap().head, cursor);
-    drop(restored);
-    let c = rusqlite::Connection::open(&db).unwrap();
-    assert!(
-        !c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='legacy_host_devices')",
-            [],
-            |row| row.get::<_, bool>(0)
-        )
-        .unwrap()
-    );
-    let backup = rusqlite::Connection::open(&receipt.backup).unwrap();
+    Store::migrate_v1(&database, &binding, &TargetProfile::default()).unwrap();
+    let store = Store::open(&database, &binding).unwrap();
+    assert!(matches!(store.contact("removed"), Err(Error::NotFound)));
     assert_eq!(
-        backup
-            .query_row("SELECT count(*) FROM legacy_host_devices", [], |row| row.get::<_, i64>(0))
-            .unwrap(),
-        1
+        store.contact("saved-only").unwrap().contact.target,
+        ContactTarget::Issi { issi: 43 }
     );
-}
+    assert_eq!(store.contact("contact").unwrap().contact.name, "Dispatcher");
 
-#[test]
-fn address_book_migration_uses_only_saved_contacts_and_removes_them_from_every_snapshot() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("station.db");
-    let binding = dir.path().join("binding");
-    let mut doc = import_legacy(include_str!("../../../example_config/config-offline.toml"))
-        .unwrap()
-        .document;
-    let mut store = Store::initialize(&db, &binding, &doc, &TargetProfile::default()).unwrap();
-    let original = store.heads().unwrap();
-    doc.subscriber.issi += 1;
-    let saved = store
-        .commit(&original.saved, &doc, &TargetProfile::default(), "later-programming")
-        .unwrap();
-    let cursor = store.sync_status().unwrap().head;
-    drop(store);
-    let old = serde_json::json!([
-        {"id":"same","name":"Old name","callsign":null,"order":10,"target":{"kind":"issi","issi":42}},
-        {"id":"removed","name":"Removed before saved revision","callsign":null,"order":20,"target":{"kind":"issi","issi":43}}
-    ]);
-    let latest = serde_json::json!([
-        {"id":"same","name":"Saved name","callsign":"DISPATCH","order":99,"target":{"kind":"issi","issi":44}}
-    ]);
-    let c = rusqlite::Connection::open(&db).unwrap();
+    let conflicting = tempfile::tempdir().unwrap();
+    fixture(conflicting.path(), 1);
+    let db = conflicting.path().join("station.db");
+    let c = Connection::open(&db).unwrap();
     c.execute(
-        "UPDATE revisions SET document=json_set(document,'$.codeplug.contacts',json(?)) WHERE id=?",
-        rusqlite::params![old.to_string(), original.saved.revision_id],
+        "INSERT INTO contacts VALUES('saved','contact','Different old name',0,NULL,43,NULL,NULL)",
+        [],
     )
     .unwrap();
-    c.execute(
-        "UPDATE revisions SET document=json_set(document,'$.codeplug.contacts',json(?)) WHERE id=?",
-        rusqlite::params![latest.to_string(), saved.revision_id],
-    )
-    .unwrap();
-    c.execute_batch("DROP TABLE address_book;").unwrap();
     drop(c);
-    assert!(matches!(Store::open(&db, &binding), Err(Error::Validation(_))));
-    let receipt = Store::migrate_v1(&db, &binding, &TargetProfile::default()).unwrap();
     assert!(
-        receipt
-            .warnings
-            .iter()
-            .any(|message| message.contains("moved 1 contacts from the saved revision"))
+        matches!(Store::migrate_v1(&db,&conflicting.path().join("binding"),&TargetProfile::default()),
+        Err(Error::Validation(message)) if message.contains("contact"))
     );
-    let restored = Store::open(&db, &binding).unwrap();
-    let contacts = restored.contacts_page(None, None, 10).unwrap();
-    assert_eq!(contacts.contacts.len(), 1);
-    assert_eq!(contacts.contacts[0].contact.id, "same");
-    assert_eq!(contacts.contacts[0].contact.name, "Saved name");
-    assert!(contacts.contacts[0].version > cursor.sequence as u64);
-    assert!(matches!(restored.contact("removed"), Err(Error::NotFound)));
-    assert_eq!(restored.heads().unwrap().saved, saved);
-    assert_eq!(restored.heads().unwrap().boot_selected, original.boot_selected);
-    let changes = restored.changes(&cursor, 10).unwrap();
-    assert_eq!(changes.entries.len(), 1);
-    assert_eq!(changes.entries[0].entity, Entity::Contact);
-    assert_eq!(changes.entries[0].version, changes.entries[0].sequence as u64);
-    assert_eq!(contacts.contacts[0].version, changes.entries[0].version);
-    drop(restored);
-    let c = rusqlite::Connection::open(&db).unwrap();
+    let c = Connection::open(&db).unwrap();
+    assert_eq!(c.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
     assert_eq!(
         c.query_row(
-            "SELECT count(*) FROM revisions WHERE json_type(document,'$.codeplug.contacts') IS NOT NULL",
+            "SELECT json_extract(body,'$.name') FROM address_book WHERE id='contact'",
             [],
-            |row| row.get::<_, i64>(0)
+            |row| row.get::<_, String>(0)
         )
         .unwrap(),
-        0
-    );
-    let backup = rusqlite::Connection::open(&receipt.backup).unwrap();
-    assert_eq!(
-        backup
-            .query_row(
-                "SELECT json_extract(document,'$.codeplug.contacts[1].id') FROM revisions WHERE id=?",
-                [&original.saved.revision_id],
-                |row| row.get::<_, String>(0)
-            )
-            .unwrap(),
-        "removed"
+        "Dispatcher"
     );
 }
 
 #[test]
-fn saved_contact_conflicts_roll_back_migration_without_overwriting_existing_book_rows() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("station.db");
-    let binding = dir.path().join("binding");
-    let doc = import_legacy(include_str!("../../../example_config/config-offline.toml"))
-        .unwrap()
-        .document;
-    let mut store = Store::initialize(&db, &binding, &doc, &TargetProfile::default()).unwrap();
-    let existing = Contact {
-        id: "conflicting".into(),
-        name: "Current shared name".into(),
+fn invalid_legacy_graph_is_preserved_instead_of_reset() {
+    let directory = tempfile::tempdir().unwrap();
+    fixture(directory.path(), 1);
+    let database = directory.path().join("station.db");
+    let c = Connection::open(&database).unwrap();
+    c.pragma_update(None, "foreign_keys", false).unwrap();
+    c.execute("DELETE FROM networks", []).unwrap();
+    drop(c);
+    assert!(Store::migrate_v1(&database, &directory.path().join("binding"), &TargetProfile::default()).is_err());
+    let c = Connection::open(database).unwrap();
+    assert_eq!(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    assert_eq!(
+        c.query_row("SELECT count(*) FROM revisions", [], |r| r.get::<_, i64>(0)).unwrap(),
+        2
+    );
+}
+
+#[test]
+fn migration_keeps_pruned_sequence_high_water_and_recreated_contact_rejects_stale_draft() {
+    let directory = tempfile::tempdir().unwrap();
+    fixture(directory.path(), 2);
+    let database = directory.path().join("station.db");
+    let binding = directory.path().join("binding");
+    let c = Connection::open(&database).unwrap();
+    c.execute("DELETE FROM address_book WHERE id='contact'", []).unwrap();
+    c.execute("DELETE FROM journal", []).unwrap();
+    c.execute("UPDATE sqlite_sequence SET seq=1000 WHERE name='journal'", []).unwrap();
+    c.execute("UPDATE identity SET journal_floor=1000", []).unwrap();
+    c.execute("UPDATE operator_state SET body=json_set(body,'$.selected_contact',NULL)", [])
+        .unwrap();
+    // Simulate older deleted history whose sequence is no longer present in any row.
+    c.execute(
+        "UPDATE sqlite_sequence SET seq=1000 WHERE name IN ('messages','calls','recording_gaps')",
+        [],
+    )
+    .unwrap();
+    drop(c);
+    Store::migrate_v1(&database, &binding, &TargetProfile::default()).unwrap();
+    let mut store = Store::open(&database, &binding).unwrap();
+    assert_eq!(store.sync_status().unwrap().head.sequence, 1000);
+    let doc = store.read_revision(&store.heads().unwrap().saved).unwrap();
+    let contact = Contact {
+        id: "contact".into(),
+        name: "Recreated".into(),
         callsign: None,
         target: ContactTarget::Issi { issi: 42 },
     };
-    let record = store.save_contact(&store.address_book_scope(), 0, &existing, &doc).unwrap();
+    let scope = store.address_book_scope();
+    let created = store.save_contact(&scope, 0, &contact, &doc).unwrap();
+    assert!(created.version > 1000);
+    assert!(matches!(store.save_contact(&scope, 7, &contact, &doc), Err(Error::Conflict)));
+    let message = MessageBody {
+        kind: MessageKind::Unitdata,
+        peer: None,
+        destination: None,
+        group: false,
+        mcc: None,
+        mnc: None,
+        pid: None,
+        sds_reference: None,
+        report_status: None,
+        payload: vec![],
+        bit_length: 0,
+        observed: time(),
+    };
+    assert!(store.append_incoming(&message).unwrap().sequence > 1000);
+}
+
+#[test]
+fn migration_preserves_historical_programs_and_profiles_despite_new_hardware_limits() {
+    let directory = tempfile::tempdir().unwrap();
+    let (doc, _, _, _) = fixture(directory.path(), 2);
+    let database = directory.path().join("station.db");
+    let binding = directory.path().join("binding");
+    let new_limits = TargetProfile {
+        min_frequency_hz: 100_000_000,
+        max_frequency_hz: 200_000_000,
+        ..Default::default()
+    };
+    assert!(tetra_station::compile(&doc, &new_limits).is_err());
+    Store::migrate_v1(&database, &binding, &new_limits).unwrap();
+    let store = Store::open(&database, &binding).unwrap();
     let saved = store.heads().unwrap().saved;
-    let cursor = store.sync_status().unwrap().head;
-    drop(store);
-    let legacy = serde_json::json!([
-        {"id":"new-before-conflict","name":"Must roll back too","callsign":null,"target":{"kind":"issi","issi":44}},
-        {"id":"conflicting","name":"Old codeplug name","callsign":null,"target":{"kind":"issi","issi":43}}
-    ]);
-    let c = rusqlite::Connection::open(&db).unwrap();
-    c.execute(
-        "UPDATE revisions SET document=json_set(document,'$.codeplug.contacts',json(?)) WHERE id=?",
-        rusqlite::params![legacy.to_string(), saved.revision_id],
-    )
-    .unwrap();
-    drop(c);
-    assert!(
-        matches!(Store::migrate_v1(&db,&binding,&TargetProfile::default()),Err(Error::Validation(message)) if message.contains("conflicting"))
-    );
-    let c = rusqlite::Connection::open(&db).unwrap();
-    let (version, body): (u32, String) = c
-        .query_row("SELECT version,body FROM address_book WHERE id='conflicting'", [], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })
-        .unwrap();
-    assert_eq!(u64::from(version), record.version);
-    assert_eq!(serde_json::from_str::<Contact>(&body).unwrap(), existing);
-    assert_eq!(
-        c.query_row("SELECT count(*) FROM address_book", [], |row| row.get::<_, i64>(0))
-            .unwrap(),
-        1
-    );
+    assert_eq!(store.read_revision(&saved).unwrap(), doc);
+    assert_eq!(store.compiled_revision(&saved).unwrap().target, TargetProfile::default());
+}
+
+#[test]
+fn published_schema_fixture_is_exact_for_the_supported_source() {
+    let c = Connection::open_in_memory().unwrap();
+    c.execute_batch(include_str!("fixtures/published_v2.sql")).unwrap();
+    assert_eq!(c.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 2);
     assert_eq!(
         c.query_row(
-            "SELECT json_array_length(document,'$.codeplug.contacts') FROM revisions WHERE id=?",
-            [&saved.revision_id],
+            "SELECT count(*) FROM pragma_table_info('revisions') WHERE name IN ('document','target')",
+            [],
             |row| row.get::<_, i64>(0)
         )
         .unwrap(),
         2
-    );
-    assert_eq!(
-        c.query_row("SELECT seq FROM sqlite_sequence WHERE name='journal'", [], |row| row
-            .get::<_, i64>(0))
-            .unwrap(),
-        cursor.sequence
     );
 }

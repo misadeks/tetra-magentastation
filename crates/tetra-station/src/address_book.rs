@@ -8,6 +8,7 @@ use crate::{
     Error, Result, StationDocument, Store, invalid,
     model::{Contact, ContactTarget},
     shared::{OperatorState, journal, journal_head},
+    shared_sql::{self as sql, read_contact},
 };
 
 const MAX_CONTACTS: i64 = 4096;
@@ -127,18 +128,11 @@ impl Store {
         }
         let mut contacts = self
             .connection
-            .prepare("SELECT version,body FROM address_book WHERE deleted=0 AND id>? ORDER BY id LIMIT ?")?
-            .query_map(params![after.unwrap_or(""), u32::from(limit) + 1], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-            })?
+            .prepare("SELECT id FROM address_book WHERE id>? ORDER BY id LIMIT ?")?
+            .query_map(params![after.unwrap_or(""), u32::from(limit) + 1], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?
             .into_iter()
-            .map(|(version, body)| {
-                Ok(ContactRecord {
-                    contact: serde_json::from_str(&body)?,
-                    version: u64::try_from(version).map_err(|_| invalid("invalid contact version"))?,
-                })
-            })
+            .map(|id| read_contact(&self.connection, &id))
             .collect::<Result<Vec<_>>>()?;
         let more = contacts.len() > usize::from(limit);
         contacts.truncate(usize::from(limit));
@@ -179,30 +173,15 @@ impl Store {
         }
         tx.execute("DELETE FROM address_book WHERE id=?", [id])?;
         let version = contact_change(&tx, id, true)?;
-        let operator: Option<(i64, String)> = tx
-            .query_row("SELECT version,body FROM operator_state WHERE singleton=1", [], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })
-            .optional()?;
-        if let Some((operator_version, body)) = operator {
-            let mut state: OperatorState = serde_json::from_str(&body)?;
-            if state.selected_contact.as_deref() == Some(id) {
-                state.selected_contact = None;
-                let operator_version = operator_version
-                    .checked_add(1)
-                    .ok_or_else(|| invalid("operator version overflow"))?;
-                tx.execute(
-                    "UPDATE operator_state SET version=?,body=? WHERE singleton=1",
-                    params![operator_version, serde_json::to_string(&state)?],
-                )?;
-                journal(
-                    &tx,
-                    "operator",
-                    "operator",
-                    u64::try_from(operator_version).map_err(|_| invalid("invalid operator version"))?,
-                    false,
-                )?;
-            }
+        let mut operator = sql::read_operator(&tx)?;
+        if operator.state.selected_contact.as_deref() == Some(id) {
+            operator.state.selected_contact = None;
+            operator.version = operator
+                .version
+                .checked_add(1)
+                .ok_or_else(|| invalid("operator version overflow"))?;
+            sql::write_operator(&tx, &operator)?;
+            journal(&tx, "operator", "operator", operator.version, false)?;
         }
         tx.commit()?;
         Ok(version)
@@ -211,11 +190,11 @@ impl Store {
     pub fn export_address_book(&self) -> Result<AddressBookDocument> {
         let contacts = self
             .connection
-            .prepare("SELECT body FROM address_book WHERE deleted=0 ORDER BY id LIMIT 4097")?
+            .prepare("SELECT id FROM address_book ORDER BY id LIMIT 4097")?
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?
             .into_iter()
-            .map(|body| Ok(serde_json::from_str(&body)?))
+            .map(|id| Ok(read_contact(&self.connection, &id)?.contact))
             .collect::<Result<Vec<Contact>>>()?;
         if contacts.len() > MAX_CONTACTS as usize {
             return Err(Error::Quota("address book contacts"));
@@ -240,46 +219,26 @@ fn integer(version: u64) -> Result<i64> {
     i64::try_from(version).map_err(|_| invalid("contact version is too large"))
 }
 
-fn read_contact(connection: &Connection, id: &str) -> Result<ContactRecord> {
-    let (version, body): (i64, String) = connection
-        .query_row("SELECT version,body FROM address_book WHERE id=? AND deleted=0", [id], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })
-        .optional()?
-        .ok_or(Error::NotFound)?;
-    Ok(ContactRecord {
-        contact: serde_json::from_str(&body)?,
-        version: u64::try_from(version).map_err(|_| invalid("invalid contact version"))?,
-    })
-}
-
 pub(crate) fn save_contact(connection: &Connection, expected: u64, contact: &Contact) -> Result<ContactRecord> {
     let current: Option<i64> = connection
-        .query_row("SELECT version FROM address_book WHERE id=? AND deleted=0", [&contact.id], |row| {
-            row.get(0)
-        })
+        .query_row("SELECT version FROM address_book WHERE id=?", [&contact.id], |row| row.get(0))
         .optional()?;
     if current != if expected == 0 { None } else { Some(integer(expected)?) } {
         return Err(Error::Conflict);
     }
     if current.is_none() {
-        let count: i64 = connection.query_row("SELECT count(*) FROM address_book WHERE deleted=0", [], |row| row.get(0))?;
+        let count: i64 = connection.query_row("SELECT count(*) FROM address_book", [], |row| row.get(0))?;
         if count >= MAX_CONTACTS {
             return Err(Error::Quota("address book contacts"));
         }
     }
-    // Drop deletion rows written by older versions; the journal already records those removals.
-    connection.execute("DELETE FROM address_book WHERE deleted=1", [])?;
     let version = contact_change(connection, &contact.id, false)?;
-    connection.execute(
-        "INSERT INTO address_book(id,version,body,deleted) VALUES(?,?,?,0)
-        ON CONFLICT(id) DO UPDATE SET version=excluded.version,body=excluded.body,deleted=0",
-        params![contact.id, integer(version)?, serde_json::to_string(contact)?],
-    )?;
-    Ok(ContactRecord {
+    let record = ContactRecord {
         contact: contact.clone(),
         version,
-    })
+    };
+    sql::write_contact(connection, &record)?;
+    Ok(record)
 }
 
 fn contact_change(connection: &Connection, id: &str, deleted: bool) -> Result<u64> {
@@ -300,13 +259,11 @@ pub(crate) fn seed_contacts(connection: &Connection, contacts: &[Contact], docum
             return Err(invalid(format!("duplicate saved contact ID '{}'", contact.id)));
         }
         validate_contact(contact, document)?;
-        let existing: Option<(i64, Option<String>, bool)> = connection
-            .query_row("SELECT version,body,deleted FROM address_book WHERE id=?", [&contact.id], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })
-            .optional()?;
-        if let Some((_, body, deleted)) = existing {
-            if deleted || body.as_deref().map(serde_json::from_str::<Contact>).transpose()?.as_ref() != Some(contact) {
+        let existing: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM address_book WHERE id=?)", [&contact.id], |row| {
+            row.get(0)
+        })?;
+        if existing {
+            if read_contact(connection, &contact.id)?.contact != *contact {
                 return Err(invalid(format!(
                     "address book conflict for saved contact ID '{}'; existing row was not changed",
                     contact.id

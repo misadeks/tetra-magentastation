@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::shared_sql::{self as sql, read_call, read_message, read_operator as operator_state};
 use crate::{Error, Result, StationDocument, Store, invalid, store::check_key};
 
 const MAX_PAGE: u16 = 200;
@@ -319,43 +320,12 @@ pub struct RetentionOutcome {
     pub expired_cursors_before: i64,
 }
 
-fn encode<T: Serialize>(value: &T) -> Result<String> {
-    Ok(serde_json::to_string(value)?)
-}
-fn decode<T: serde::de::DeserializeOwned>(value: &str) -> Result<T> {
-    Ok(serde_json::from_str(value)?)
-}
 fn sql_version(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<u64> {
     let value: i64 = row.get(index)?;
     u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, value))
 }
 fn sql_integer(value: u64) -> Result<i64> {
     i64::try_from(value).map_err(|_| invalid("record version exceeds SQLite integer range"))
-}
-fn state_name(value: &OutboxState) -> &'static str {
-    match value {
-        OutboxState::Queued => "queued",
-        OutboxState::Dispatching => "dispatching",
-        OutboxState::Admitted => "admitted",
-        OutboxState::LocalResult => "local_result",
-        OutboxState::RemoteReport => "remote_report",
-        OutboxState::Unknown => "unknown",
-        OutboxState::Cancelled => "cancelled",
-        OutboxState::AdmissionRejected => "admission_rejected",
-    }
-}
-fn state_from(value: &str) -> Result<OutboxState> {
-    match value {
-        "queued" => Ok(OutboxState::Queued),
-        "dispatching" => Ok(OutboxState::Dispatching),
-        "admitted" => Ok(OutboxState::Admitted),
-        "local_result" => Ok(OutboxState::LocalResult),
-        "remote_report" => Ok(OutboxState::RemoteReport),
-        "unknown" => Ok(OutboxState::Unknown),
-        "cancelled" => Ok(OutboxState::Cancelled),
-        "admission_rejected" => Ok(OutboxState::AdmissionRejected),
-        _ => Err(invalid("invalid stored outbox state")),
-    }
 }
 fn validate_time(time: &EventTime) -> Result<()> {
     check_key(&time.boot_id)?;
@@ -459,7 +429,7 @@ fn bump_message(c: &Connection, id: &str) -> Result<()> {
 }
 
 fn check_message_quota(c: &Connection, bytes: usize) -> Result<()> {
-    let (count, used): (i64, i64) = c.query_row("SELECT count(*),COALESCE(SUM(length(body)),0) FROM messages", [], |r| {
+    let (count, used): (i64, i64) = c.query_row("SELECT count(*),COALESCE(SUM(length(payload)),0) FROM messages", [], |r| {
         Ok((r.get(0)?, r.get(1)?))
     })?;
     if count >= MAX_MESSAGES || used + bytes as i64 > MAX_MESSAGE_BYTES {
@@ -471,13 +441,21 @@ fn check_message_quota(c: &Connection, bytes: usize) -> Result<()> {
 impl Store {
     pub fn append_incoming(&mut self, body: &MessageBody) -> Result<MessageRecord> {
         validate_message(body)?;
-        let body = encode(body)?;
         let id = Uuid::new_v4().to_string();
         let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        check_message_quota(&tx, body.len())?;
-        tx.execute(
-            "INSERT INTO messages(id,version,direction,body,is_read) VALUES(?,1,'incoming',?,0)",
-            params![id, body],
+        check_message_quota(&tx, body.payload.len())?;
+        sql::insert_message(
+            &tx,
+            &MessageRecord {
+                id: id.clone(),
+                sequence: 0,
+                version: 1,
+                direction: Direction::Incoming,
+                body: Some(body.clone()),
+                is_read: false,
+                deleted: false,
+                outbox: None,
+            },
         )?;
         journal(&tx, "message", &id, 1, false)?;
         tx.commit()?;
@@ -529,16 +507,31 @@ impl Store {
             drop(tx);
             return self.message(&id);
         }
-        let body_text = encode(body)?;
-        check_message_quota(&tx, body_text.len())?;
+        check_message_quota(&tx, body.payload.len())?;
         let id = Uuid::new_v4().to_string();
-        tx.execute(
-            "INSERT INTO messages(id,version,direction,body,is_read) VALUES(?,1,'outgoing',?,1)",
-            params![id, body_text],
+        sql::insert_message(
+            &tx,
+            &MessageRecord {
+                id: id.clone(),
+                sequence: 0,
+                version: 1,
+                direction: Direction::Outgoing,
+                body: Some(body.clone()),
+                is_read: true,
+                deleted: false,
+                outbox: None,
+            },
         )?;
-        tx.execute(
-            "INSERT INTO outbox VALUES(?,?,?,?,'queued',?)",
-            params![id, key.epoch, key.key, payload_digest, encode(&body.observed)?],
+        sql::insert_outbox(
+            &tx,
+            &id,
+            &key.epoch,
+            &key.key,
+            &payload_digest,
+            &OutboxStatus {
+                state: OutboxState::Queued,
+                updated: body.observed.clone(),
+            },
         )?;
         journal(&tx, "message", &id, 1, false)?;
         tx.commit()?;
@@ -606,13 +599,10 @@ impl Store {
             drop(tx);
             return self.message(id);
         }
-        if tx.execute(
-            "UPDATE outbox SET state='cancelled',updated=? WHERE message_id=? AND state='queued'",
-            params![encode(observed)?, id],
-        )? != 1
-        {
+        if state != "queued" {
             return Err(Error::TooLate);
         }
+        sql::update_outbox(&tx, id, &OutboxState::Cancelled, observed)?;
         bump_message(&tx, id)?;
         tx.commit()?;
         self.message(id)
@@ -632,13 +622,10 @@ impl Store {
             drop(tx);
             return self.message(id);
         }
-        if tx.execute(
-            "UPDATE outbox SET state='admission_rejected',updated=? WHERE message_id=? AND state='queued'",
-            params![encode(observed)?, id],
-        )? != 1
-        {
+        if state != "queued" {
             return Err(Error::TooLate);
         }
+        sql::update_outbox(&tx, id, &OutboxState::AdmissionRejected, observed)?;
         bump_message(&tx, id)?;
         tx.commit()?;
         self.message(id)
@@ -676,46 +663,33 @@ impl Store {
             local_result: None,
             remote_report: None,
         };
-        if tx.execute(
-            "UPDATE outbox SET state='dispatching',updated=? WHERE message_id=? AND state='queued'",
-            params![encode(observed)?, id],
-        )? != 1
-        {
+        let state: Option<String> = tx
+            .query_row("SELECT state FROM outbox WHERE message_id=?", [id], |row| row.get(0))
+            .optional()?;
+        if state.as_deref() != Some("queued") {
             return Err(Error::TooLate);
         }
+        sql::update_outbox(&tx, id, &OutboxState::Dispatching, observed)?;
         let attempt_id = Uuid::new_v4().to_string();
-        tx.execute(
-            "INSERT INTO attempts VALUES(?,?,'dispatching',?)",
-            params![attempt_id, id, encode(&evidence)?],
-        )?;
-        bump_message(&tx, id)?;
-        tx.commit()?;
-        Ok(AttemptRecord {
+        let attempt = AttemptRecord {
             id: attempt_id,
             message_id: id.into(),
             state: OutboxState::Dispatching,
             evidence,
-        })
+        };
+        sql::insert_attempt(&tx, &attempt)?;
+        bump_message(&tx, id)?;
+        tx.commit()?;
+        Ok(attempt)
     }
 
     pub fn attempts(&self, message_id: &str) -> Result<Vec<AttemptRecord>> {
-        let rows = self
+        let ids = self
             .connection
-            .prepare("SELECT id,state,evidence FROM attempts WHERE message_id=? ORDER BY rowid")?
-            .query_map([message_id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
-            })?
+            .prepare("SELECT id FROM attempts WHERE message_id=? ORDER BY sequence")?
+            .query_map([message_id], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        rows.into_iter()
-            .map(|(id, state, evidence)| {
-                Ok(AttemptRecord {
-                    id,
-                    message_id: message_id.into(),
-                    state: state_from(&state)?,
-                    evidence: decode(&evidence)?,
-                })
-            })
-            .collect()
+        ids.into_iter().map(|id| sql::read_attempt(&self.connection, &id)).collect()
     }
 
     /// Correlation is generation+durable attempt+local handle, never the SDS 8-bit ref alone.
@@ -727,17 +701,26 @@ impl Store {
         remote_reference: Option<u8>,
         observed: &EventTime,
     ) -> Result<AttemptRecord> {
-        self.update_attempt(attempt_id,observed,|c,attempt| {
-            if attempt.evidence.engine_generation!=engine_generation || attempt.state!=OutboxState::Dispatching { return Err(Error::Conflict); }
-            if let Some(reference)=remote_reference {
-                let reused:i64=c.query_row("SELECT count(*) FROM attempts WHERE id<>? AND json_extract(evidence,'$.engine_generation')=? AND json_extract(evidence,'$.remote_reference')=?",
-                    params![attempt_id,engine_generation,reference],|r|r.get(0))?;
-                if reused!=0 { return Err(invalid("SDS reference reused in engine generation; remote report correlation is ambiguous")); }
+        self.update_attempt(attempt_id, observed, |c, attempt| {
+            if attempt.evidence.engine_generation != engine_generation || attempt.state != OutboxState::Dispatching {
+                return Err(Error::Conflict);
             }
-            attempt.state=OutboxState::Admitted;
-            attempt.evidence.local_admission=Some(true);
-            attempt.evidence.local_handle=Some(local_handle);
-            attempt.evidence.remote_reference=remote_reference;
+            if let Some(reference) = remote_reference {
+                let reused: i64 = c.query_row(
+                    "SELECT count(*) FROM attempts WHERE id<>? AND engine_generation=? AND remote_reference=?",
+                    params![attempt_id, engine_generation, reference],
+                    |r| r.get(0),
+                )?;
+                if reused != 0 {
+                    return Err(invalid(
+                        "SDS reference reused in engine generation; remote report correlation is ambiguous",
+                    ));
+                }
+            }
+            attempt.state = OutboxState::Admitted;
+            attempt.evidence.local_admission = Some(true);
+            attempt.evidence.local_handle = Some(local_handle);
+            attempt.evidence.remote_reference = remote_reference;
             Ok(())
         })
     }
@@ -866,35 +849,19 @@ impl Store {
     ) -> Result<AttemptRecord> {
         validate_time(observed)?;
         let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (message_id, state, evidence): (String, String, String) = tx
-            .query_row("SELECT message_id,state,evidence FROM attempts WHERE id=?", [id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })
-            .optional()?
-            .ok_or(Error::NotFound)?;
-        let mut attempt = AttemptRecord {
-            id: id.into(),
-            message_id,
-            state: state_from(&state)?,
-            evidence: decode(&evidence)?,
-        };
+        let mut attempt = sql::read_attempt(&tx, id)?;
         change(&tx, &mut attempt)?;
         attempt.evidence.observed = observed.clone();
-        tx.execute(
-            "UPDATE attempts SET state=?,evidence=? WHERE id=?",
-            params![state_name(&attempt.state), encode(&attempt.evidence)?, id],
+        sql::write_attempt(&tx, &attempt)?;
+        let latest: bool = tx.query_row(
+            "SELECT state NOT IN ('queued','cancelled') AND ?=(SELECT id FROM attempts WHERE message_id=? ORDER BY sequence DESC LIMIT 1)
+             FROM outbox WHERE message_id=?",
+            params![id, attempt.message_id, attempt.message_id],
+            |row| row.get(0),
         )?;
-        tx.execute(
-            "UPDATE outbox SET state=?,updated=? WHERE message_id=? AND state NOT IN ('queued','cancelled')
-             AND ?=(SELECT id FROM attempts WHERE message_id=? ORDER BY rowid DESC LIMIT 1)",
-            params![
-                state_name(&attempt.state),
-                encode(observed)?,
-                attempt.message_id,
-                id,
-                attempt.message_id
-            ],
-        )?;
+        if latest {
+            sql::update_outbox(&tx, &attempt.message_id, &attempt.state, observed)?;
+        }
         bump_message(&tx, &attempt.message_id)?;
         tx.commit()?;
         Ok(attempt)
@@ -906,22 +873,26 @@ impl Store {
         let ids = tx
             .prepare(
                 "SELECT message_id FROM outbox WHERE state IN ('dispatching','admitted')
-                OR (state='local_result' AND (SELECT json_extract(evidence,'$.local_result')
-                    FROM attempts WHERE message_id=outbox.message_id ORDER BY rowid DESC LIMIT 1) IN ('delayed','unknown'))",
+                OR (state='local_result' AND (SELECT local_result
+                    FROM attempts WHERE message_id=outbox.message_id ORDER BY sequence DESC LIMIT 1) IN ('delayed','unknown'))",
             )?
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for id in &ids {
-            tx.execute(
-                "UPDATE outbox SET state='unknown',updated=? WHERE message_id=?",
-                params![encode(observed)?, id],
-            )?;
-            tx.execute(
-                "UPDATE attempts SET state='unknown',evidence=json_set(evidence,'$.observed',json(?))
-                WHERE message_id=? AND (state IN ('dispatching','admitted')
-                    OR (state='local_result' AND json_extract(evidence,'$.local_result') IN ('delayed','unknown')))",
-                params![encode(observed)?, id],
-            )?;
+            sql::update_outbox(&tx, id, &OutboxState::Unknown, observed)?;
+            let attempts = tx
+                .prepare(
+                    "SELECT id FROM attempts WHERE message_id=? AND (state IN ('dispatching','admitted')
+                    OR (state='local_result' AND local_result IN ('delayed','unknown')))",
+                )?
+                .query_map([id], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for attempt_id in attempts {
+                let mut attempt = sql::read_attempt(&tx, &attempt_id)?;
+                attempt.state = OutboxState::Unknown;
+                attempt.evidence.observed = observed.clone();
+                sql::write_attempt(&tx, &attempt)?;
+            }
             bump_message(&tx, id)?;
         }
         tx.commit()?;
@@ -943,13 +914,15 @@ impl Store {
         if attempts >= MAX_ATTEMPTS {
             return Err(Error::Quota("message attempts"));
         }
-        if tx.execute(
-            "UPDATE outbox SET state='queued',updated=? WHERE message_id=? AND state IN ('unknown','local_result','remote_report','admission_rejected')",
-            params![encode(observed)?, id],
-        )? != 1
-        {
+        if !current.outbox.as_ref().is_some_and(|outbox| {
+            matches!(
+                outbox.state,
+                OutboxState::Unknown | OutboxState::LocalResult | OutboxState::RemoteReport | OutboxState::AdmissionRejected
+            )
+        }) {
             return Err(Error::TooLate);
         }
+        sql::update_outbox(&tx, id, &OutboxState::Queued, observed)?;
         bump_message(&tx, id)?;
         tx.commit()?;
         self.message(id)
@@ -963,7 +936,16 @@ impl Store {
             return Err(Error::Quota("call history; explicit retention required"));
         }
         let id = Uuid::new_v4().to_string();
-        tx.execute("INSERT INTO calls(id,version,body) VALUES(?,1,?)", params![id, encode(body)?])?;
+        sql::insert_call(
+            &tx,
+            &CallRecord {
+                id: id.clone(),
+                sequence: 0,
+                version: 1,
+                body: Some(body.clone()),
+                deleted: false,
+            },
+        )?;
         journal(&tx, "call", &id, 1, false)?;
         tx.commit()?;
         self.call(&id)
@@ -992,7 +974,14 @@ impl Store {
                 "cannot replace call identity/start evidence or rewrite an ended observation",
             ));
         }
-        tx.execute("UPDATE calls SET version=version+1,body=? WHERE id=?", params![encode(body)?, id])?;
+        sql::write_call(
+            &tx,
+            &CallRecord {
+                version: current.version.checked_add(1).ok_or_else(|| invalid("call version overflow"))?,
+                body: Some(body.clone()),
+                ..current.clone()
+            },
+        )?;
         journal(&tx, "call", id, current.version + 1, false)?;
         tx.commit()?;
         self.call(id)
@@ -1009,8 +998,7 @@ impl Store {
         if current.version != expected {
             return Err(Error::Conflict);
         }
-        tx.execute("UPDATE calls SET version=version+1,deleted=1,body='null' WHERE id=?", [id])?;
-        journal(&tx, "call", id, current.version + 1, true)?;
+        tombstone_call(&tx, id, current.version)?;
         tx.commit()?;
         self.call(id)
     }
@@ -1019,21 +1007,23 @@ impl Store {
     pub fn interrupt_open_calls(&mut self, observed: &EventTime) -> Result<u64> {
         validate_time(observed)?;
         let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let rows = tx
-            .prepare("SELECT id,version,body FROM calls WHERE deleted=0 AND json_extract(body,'$.ended') IS NULL")?
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, sql_version(r, 1)?, r.get::<_, String>(2)?)))?
+        let ids = tx
+            .prepare("SELECT id FROM calls WHERE deleted=0 AND ended_boot_id IS NULL")?
+            .query_map([], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (id, version, body) in &rows {
-            let mut body: CallBody = decode(body)?;
+        for id in &ids {
+            let mut record = read_call(&tx, id)?;
+            let body = record.body.as_mut().ok_or(Error::NotFound)?;
             body.ended = Some(observed.clone());
             body.interrupted = true;
             body.end_reason = Some("engine interrupted; protocol end unknown".into());
-            validate_call(&body)?;
-            tx.execute("UPDATE calls SET version=version+1,body=? WHERE id=?", params![encode(&body)?, id])?;
-            journal(&tx, "call", id, version + 1, false)?;
+            validate_call(body)?;
+            record.version = record.version.checked_add(1).ok_or_else(|| invalid("call version overflow"))?;
+            sql::write_call(&tx, &record)?;
+            journal(&tx, "call", id, record.version, false)?;
         }
         tx.commit()?;
-        Ok(rows.len() as u64)
+        Ok(ids.len() as u64)
     }
 
     pub fn operator_state(&self) -> Result<OperatorRecord> {
@@ -1054,9 +1044,12 @@ impl Store {
             return Err(Error::Conflict);
         }
         let version = expected.checked_add(1).ok_or_else(|| invalid("operator version overflow"))?;
-        tx.execute(
-            "INSERT INTO operator_state VALUES(1,?,?) ON CONFLICT(singleton) DO UPDATE SET version=excluded.version,body=excluded.body",
-            params![sql_integer(version)?, encode(state)?],
+        sql::write_operator(
+            &tx,
+            &OperatorRecord {
+                version,
+                state: state.clone(),
+            },
         )?;
         journal(&tx, "operator", "operator", version, false)?;
         tx.commit()?;
@@ -1079,7 +1072,7 @@ impl Store {
         }
         let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let id = Uuid::new_v4().to_string();
-        tx.execute("INSERT INTO recording_gaps(id,body) VALUES(?,?)", params![id, encode(gap)?])?;
+        sql::insert_gap(&tx, 0, &id, gap)?;
         journal(&tx, "gap", &id, 1, false)?;
         let expired = tx
             .prepare("SELECT id FROM recording_gaps ORDER BY sequence DESC LIMIT -1 OFFSET ?")?
@@ -1095,83 +1088,17 @@ impl Store {
 
     pub fn recording_gaps(&self, limit: u16) -> Result<Vec<(String, RecordingGap)>> {
         check_limit(limit)?;
-        let rows = self
+        let ids = self
             .connection
-            .prepare("SELECT id,body FROM recording_gaps ORDER BY sequence DESC LIMIT ?")?
-            .query_map([limit], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .prepare("SELECT id FROM recording_gaps ORDER BY sequence DESC LIMIT ?")?
+            .query_map([limit], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        rows.into_iter().map(|(id, body)| Ok((id, decode(&body)?))).collect()
+        ids.into_iter()
+            .map(|id| Ok((id.clone(), sql::read_gap(&self.connection, &id)?)))
+            .collect()
     }
 }
 
-fn read_message(c: &Connection, id: &str) -> Result<MessageRecord> {
-    let (sequence, version, direction, body, is_read, deleted): (i64, u64, String, String, bool, bool) = c
-        .query_row(
-            "SELECT sequence,version,direction,body,is_read,deleted FROM messages WHERE id=?",
-            [id],
-            |r| Ok((r.get(0)?, sql_version(r, 1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
-        )
-        .optional()?
-        .ok_or(Error::NotFound)?;
-    let outbox: Option<(String, String)> = c
-        .query_row("SELECT state,updated FROM outbox WHERE message_id=?", [id], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
-        .optional()?;
-    Ok(MessageRecord {
-        id: id.into(),
-        sequence,
-        version,
-        direction: match direction.as_str() {
-            "incoming" => Direction::Incoming,
-            "outgoing" => Direction::Outgoing,
-            _ => return Err(invalid("invalid stored message direction")),
-        },
-        body: decode(&body)?,
-        is_read,
-        deleted,
-        outbox: outbox
-            .map(|(state, updated)| {
-                Ok::<_, Error>(OutboxStatus {
-                    state: state_from(&state)?,
-                    updated: decode(&updated)?,
-                })
-            })
-            .transpose()?,
-    })
-}
-fn read_call(c: &Connection, id: &str) -> Result<CallRecord> {
-    let (sequence, version, body, deleted): (i64, u64, String, bool) = c
-        .query_row("SELECT sequence,version,body,deleted FROM calls WHERE id=?", [id], |r| {
-            Ok((r.get(0)?, sql_version(r, 1)?, r.get(2)?, r.get(3)?))
-        })
-        .optional()?
-        .ok_or(Error::NotFound)?;
-    Ok(CallRecord {
-        id: id.into(),
-        sequence,
-        version,
-        body: decode(&body)?,
-        deleted,
-    })
-}
-fn operator_state(c: &Connection) -> Result<OperatorRecord> {
-    let row: Option<(u64, String)> = c
-        .query_row("SELECT version,body FROM operator_state WHERE singleton=1", [], |r| {
-            Ok((sql_version(r, 0)?, r.get(1)?))
-        })
-        .optional()?;
-    match row {
-        Some((version, body)) => Ok(OperatorRecord {
-            version,
-            state: decode(&body)?,
-        }),
-        None => Ok(OperatorRecord {
-            version: 0,
-            state: OperatorState::default(),
-        }),
-    }
-}
 pub fn validate_operator(state: &OperatorState, document: &StationDocument) -> Result<()> {
     let cp = &document.codeplug;
     if state.selected_talkgroup.is_some() && state.selected_contact.is_some()
@@ -1233,8 +1160,20 @@ pub fn validate_operator(state: &OperatorState, document: &StationDocument) -> R
     Ok(())
 }
 fn tombstone_message(c: &Connection, id: &str, version: u64) -> Result<()> {
-    c.execute("UPDATE messages SET deleted=1,version=version+1,body='null' WHERE id=?", [id])?;
-    journal(c, "message", id, version + 1, true)
+    let mut record = read_message(c, id)?;
+    record.version = version.checked_add(1).ok_or_else(|| invalid("message version overflow"))?;
+    record.deleted = true;
+    record.body = None;
+    sql::write_message(c, &record)?;
+    journal(c, "message", id, record.version, true)
+}
+fn tombstone_call(c: &Connection, id: &str, version: u64) -> Result<()> {
+    let mut record = read_call(c, id)?;
+    record.version = version.checked_add(1).ok_or_else(|| invalid("call version overflow"))?;
+    record.deleted = true;
+    record.body = None;
+    sql::write_call(c, &record)?;
+    journal(c, "call", id, record.version, true)
 }
 fn check_limit(limit: u16) -> Result<()> {
     if limit == 0 || limit > MAX_PAGE {
@@ -1250,8 +1189,8 @@ fn validate_reason(reason: &str) -> Result<()> {
 }
 fn local_result_resolved(c: &Connection, id: &str) -> Result<bool> {
     Ok(c.query_row(
-        "SELECT COALESCE((SELECT json_extract(evidence,'$.local_result') IN ('success','failure')
-        FROM attempts WHERE message_id=? ORDER BY rowid DESC LIMIT 1),0)",
+        "SELECT COALESCE((SELECT local_result IN ('success','failure')
+        FROM attempts WHERE message_id=? ORDER BY sequence DESC LIMIT 1),0)",
         [id],
         |r| r.get(0),
     )?)
@@ -1474,8 +1413,8 @@ impl Store {
             .prepare(
                 "SELECT m.id,m.version FROM messages m LEFT JOIN outbox o ON o.message_id=m.id
             WHERE m.deleted=0 AND m.is_read=1 AND (o.state IS NULL OR o.state IN ('cancelled','remote_report','admission_rejected')
-                OR (o.state='local_result' AND (SELECT json_extract(a.evidence,'$.local_result') IN ('success','failure')
-                    FROM attempts a WHERE a.message_id=m.id ORDER BY a.rowid DESC LIMIT 1)))
+                OR (o.state='local_result' AND (SELECT a.local_result IN ('success','failure')
+                    FROM attempts a WHERE a.message_id=m.id ORDER BY a.sequence DESC LIMIT 1)))
             ORDER BY m.sequence DESC LIMIT -1 OFFSET ?",
             )?
             .query_map([policy.keep_read_messages], |r| Ok((r.get::<_, String>(0)?, sql_version(r, 1)?)))?
@@ -1485,14 +1424,13 @@ impl Store {
         }
         let calls = tx
             .prepare(
-                "SELECT id,version FROM calls WHERE deleted=0 AND json_extract(body,'$.ended') IS NOT NULL
+                "SELECT id,version FROM calls WHERE deleted=0 AND ended_boot_id IS NOT NULL
             ORDER BY sequence DESC LIMIT -1 OFFSET ?",
             )?
             .query_map([policy.keep_ended_calls], |r| Ok((r.get::<_, String>(0)?, sql_version(r, 1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for (id, version) in &calls {
-            tx.execute("UPDATE calls SET version=version+1,deleted=1,body='null' WHERE id=?", [id])?;
-            journal(&tx, "call", id, version + 1, true)?;
+            tombstone_call(&tx, id, *version)?;
         }
         let floor = (journal_head(&tx)? - i64::from(policy.journal_entries)).max(0);
         tx.execute("DELETE FROM journal WHERE sequence<=?", [floor])?;

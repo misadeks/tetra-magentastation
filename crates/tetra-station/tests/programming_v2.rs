@@ -460,7 +460,7 @@ fn per_network_settings_and_effective_activation_roundtrip_without_mutating_shar
 }
 
 #[test]
-fn revision_snapshot_preserves_complete_document_order_and_compiles_only_when_requested() {
+fn relational_revision_preserves_complete_document_order_and_compiles_only_when_requested() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("station.db");
     let binding = dir.path().join("binding");
@@ -474,11 +474,21 @@ fn revision_snapshot_preserves_complete_document_order_and_compiles_only_when_re
     assert_eq!(store.compiled_revision(&saved).unwrap().engine_settings, expected.engine_settings);
     drop(store);
     let c = rusqlite::Connection::open(&db).unwrap();
-    let (json, target): (String, String) = c
-        .query_row("SELECT document,target FROM revisions WHERE id=?", [&saved.revision_id], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })
+    let names = c
+        .prepare("SELECT id FROM networks WHERE revision_id=? ORDER BY position")
+        .unwrap()
+        .query_map([&saved.revision_id], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap();
-    assert_eq!(serde_json::from_str::<StationDocument>(&json).unwrap(), doc);
-    assert_eq!(serde_json::from_str::<TargetProfile>(&target).unwrap(), TargetProfile::default());
+    assert_eq!(names, doc.codeplug.networks.iter().map(|n| n.id.clone()).collect::<Vec<_>>());
+    assert_eq!(
+        c.query_row(
+            "SELECT target_id FROM target_profiles WHERE revision_id=?",
+            [&saved.revision_id],
+            |row| row.get::<_, String>(0)
+        )
+        .unwrap(),
+        TargetProfile::default().target_id
+    );
 }

@@ -20,9 +20,13 @@ change the portable radio components or C ABI.
 folders, talkgroups, frequency lists, scanlists and gateways have IDs
 that stay the same when their names change. Lists have an explicit order.
 
-Each revision stores one checked JSON document and its target limits. There are
-no separate programming tables for each object and no saved compiled copies.
-`compiled_revision` builds engine settings from the document when requested.
+The API still reads and writes a complete `StationDocument`. SQLite stores its
+values in named columns and related rows: networks, groups, lists, memberships,
+startup choices and target limits. Foreign keys keep references within the same
+saved version. `compiled_revision` reads those rows and builds engine settings
+when requested. There is no second JSON or compiled copy in the database.
+See `src/schema.sql` for the complete schema and the repository's
+`docs/SQLITE_SCHEMA.md` for the table guide.
 
 Before saving, the library checks values, references and size limits. It rejects
 missing IDs, invalid radio values and frequency ranges that exceed the target's
@@ -157,11 +161,19 @@ Adopting a database also needs an explicit operation. It changes the recovery
 and submission IDs and marks pending sends uncertain: the file could be an old
 backup whose queued messages were already sent.
 
-Schema 2 stores document snapshots. Offline `Store::migrate_v1` handles old
-schema-1 and early relational schema-2 databases. It first makes a protected
-SQLite backup, checks their documents, then replaces the old programming
-tables in one transaction. Revision IDs, parent links, selected revisions,
-save results and shared records survive.
+Database schema 3 uses typed SQL columns and relation tables. The public document
+format stays at version 2. Offline `Store::migrate_v1` keeps its old method name,
+but accepts both supported schema-1 and schema-2 stores. It first makes a protected
+SQLite backup, reads the old values, then replaces the old tables in one
+transaction. Version IDs, parent links, selected versions, save retry results,
+send state, history, contacts and operator choices survive. A failed transaction
+leaves the old store usable by its old software. An interrupted successful
+transaction leaves the complete new schema.
+
+Historical target profiles stay with their versions. The target argument is used
+only where the old format had no target metadata. Migration checks data and
+references, not whether every old program fits today's radio. Before loading an
+old program, the host still checks it against its current hardware and limits.
 
 Old hardware is returned in the migration result and remains in the original
 backup. It is not kept in the runtime database. If the result is lost, inspect
@@ -187,6 +199,13 @@ as a separate recovery copy.
 Protect the database, station-ID file, journals, backups and exports with
 filesystem permissions. SQLite does not encrypt data or control user access.
 Deployment must provide suitable directory permissions for the service.
+
+No SQL column contains a JSON document, message body, clock object or result
+object. SDS bytes use BLOBs. Most numbers use checked INTEGER columns. SQLite has
+no unsigned 64-bit integer type, so full-range monotonic times, local handles and
+known-drop counts use exactly eight big-endian bytes. Their column names say what
+they mean; fixed byte order also preserves numeric sorting. Missing values stay
+NULL, not made-up zeroes.
 
 ## Shared address book
 
@@ -230,7 +249,7 @@ Contact edits and deletions use the existing journal with entity `contact`.
 Imports return `contacts` separately; the host must ask for those row changes
 explicitly. They are never saved as a side effect of importing programming.
 Database migration takes contacts only from the saved revision, keeps their IDs,
-and removes them from every runtime snapshot. It does not merge old revisions
+and leaves them out of every new programming version. It does not merge old revisions
 that might bring deleted contacts back. Conflicting shared IDs stop migration
 without overwriting either side. The protected backup keeps all old versions.
 Full database backup/restore includes the shared book.

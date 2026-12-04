@@ -8,7 +8,9 @@ pub mod address_book;
 pub mod bootstrap;
 pub mod compiler;
 pub mod model;
+mod programming;
 pub mod shared;
+mod shared_sql;
 pub mod store;
 
 pub use address_book::{AddressBookDocument, AddressBookPage, AddressBookScope, ContactRecord};

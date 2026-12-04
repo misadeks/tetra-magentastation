@@ -112,7 +112,9 @@ fn abrupt_save_exit_recovers_old_or_committed_document_without_selecting_boot() 
             .unwrap();
         let receipts: i64 = recovered
             .connection
-            .query_row("SELECT count(*) FROM commits", [], |row| row.get(0))
+            .query_row("SELECT count(*) FROM revisions WHERE submission_key IS NOT NULL", [], |row| {
+                row.get(0)
+            })
             .unwrap();
         assert_eq!(revisions, if committed { 2 } else { 1 });
         assert_eq!(receipts, if committed { 1 } else { 0 });
@@ -131,34 +133,83 @@ fn abrupt_save_exit_recovers_old_or_committed_document_without_selecting_boot() 
 }
 
 fn legacy_database(directory: &Path) -> (Heads, Vec<u8>, crate::shared::ChangeCursor) {
-    let mut store = initialize(directory);
-    let heads = store.heads().unwrap();
-    let operator = OperatorState::default();
-    store.update_operator(0, &operator, &document()).unwrap();
-    store
-        .record_gap(&RecordingGap {
-            started: EventTime {
-                boot_id: "storage-test".into(),
-                monotonic_ms: 0,
-                utc_ms: None,
-                clock_quality: ClockQuality::Unknown,
-            },
-            ended: None,
-            known_dropped: None,
-            unknown_tail: true,
-            reason: "software crash test marker".into(),
-        })
+    let (database, binding_path) = paths(directory);
+    let connection = Connection::open(database).unwrap();
+    connection
+        .execute_batch(include_str!("../tests/fixtures/published_v2.sql"))
         .unwrap();
-    let cursor = store.sync_status().unwrap().head;
-    drop(store);
-    let (database, binding) = paths(directory);
-    let connection = Connection::open(&database).unwrap();
+    let binding = StoreBinding {
+        store_id: Uuid::new_v4().to_string(),
+        recovery_epoch: Uuid::new_v4().to_string(),
+        state: BindingState::Ready,
+    };
+    connection
+        .execute(
+            "INSERT INTO identity VALUES(1,?,?,0,'submission-epoch')",
+            params![binding.store_id, binding.recovery_epoch],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO revisions VALUES('original',1,NULL,2,?,?)",
+            params![
+                serde_json::to_string(&document()).unwrap(),
+                serde_json::to_string(&TargetProfile::default()).unwrap()
+            ],
+        )
+        .unwrap();
+    connection
+        .execute("INSERT INTO station_head VALUES(1,'original','original',NULL)", [])
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO operator_state VALUES(1,1,?)",
+            [serde_json::to_string(&OperatorState::default()).unwrap()],
+        )
+        .unwrap();
+    let gap = RecordingGap {
+        started: EventTime {
+            boot_id: "storage-test".into(),
+            monotonic_ms: 0,
+            utc_ms: None,
+            clock_quality: ClockQuality::Unknown,
+        },
+        ended: None,
+        known_dropped: None,
+        unknown_tail: true,
+        reason: "software crash test marker".into(),
+    };
+    connection
+        .execute(
+            "INSERT INTO recording_gaps(id,body) VALUES('gap',?)",
+            [serde_json::to_string(&gap).unwrap()],
+        )
+        .unwrap();
+    connection
+        .execute("INSERT INTO journal(entity,id,version,mutation) VALUES('gap','gap',1,'upsert')", [])
+        .unwrap();
+    let token = RevisionToken {
+        store_id: binding.store_id.clone(),
+        recovery_epoch: binding.recovery_epoch.clone(),
+        revision_id: "original".into(),
+    };
+    let heads = Heads {
+        saved: token.clone(),
+        boot_selected: token,
+        last_good: None,
+    };
+    let cursor = crate::shared::ChangeCursor {
+        store_id: binding.store_id.clone(),
+        recovery_epoch: binding.recovery_epoch.clone(),
+        sequence: 1,
+    };
+    std::fs::write(&binding_path, serde_json::to_vec(&binding).unwrap()).unwrap();
     connection.pragma_update(None, "foreign_keys", false).unwrap();
     let tx = connection.unchecked_transaction().unwrap();
     tx.execute_batch(include_str!("../tests/fixtures/relational_v1.sql")).unwrap();
     tx.commit().unwrap();
     drop(connection);
-    (heads, std::fs::read(binding).unwrap(), cursor)
+    (heads, std::fs::read(binding_path).unwrap(), cursor)
 }
 
 fn migration_backups(directory: &Path) -> Vec<PathBuf> {
@@ -186,8 +237,8 @@ fn abrupt_migration_exit_preserves_legacy_backup_and_rolls_back_or_finishes_sche
         assert!(!snapshot_schema(&backup).unwrap());
         drop(backup);
         let recovered = connection(&database).unwrap();
-        verify_version(&recovered, &expected, if committed { 2 } else { 1 }).unwrap();
-        assert_eq!(snapshot_schema(&recovered).unwrap(), committed);
+        verify_version(&recovered, &expected, if committed { SCHEMA_VERSION } else { 1 }).unwrap();
+        assert!(!snapshot_schema(&recovered).unwrap());
         drop(recovered);
         if !committed {
             assert!(matches!(Store::open(&database, &binding), Err(Error::Schema(1))));
@@ -231,7 +282,8 @@ fn sqlite_full_returns_error_and_leaves_heads_document_and_receipt_unchanged() {
     assert_eq!(
         store
             .connection
-            .query_row("SELECT count(*) FROM commits", [], |row| row.get::<_, i64>(0))
+            .query_row("SELECT count(*) FROM revisions WHERE submission_key IS NOT NULL", [], |row| row
+                .get::<_, i64>(0))
             .unwrap(),
         0
     );
@@ -253,7 +305,7 @@ fn failed_commit_returns_error_and_rolls_back_document_head_and_receipt() {
         CREATE TABLE commit_failure_probe (
             revision_id TEXT REFERENCES revisions(id) DEFERRABLE INITIALLY DEFERRED
         );
-        CREATE TRIGGER reject_test_commit AFTER INSERT ON commits BEGIN
+        CREATE TRIGGER reject_test_commit AFTER UPDATE OF submission_key ON revisions BEGIN
             INSERT INTO commit_failure_probe VALUES('nonexistent-revision');
         END;
     ",
@@ -273,7 +325,8 @@ fn failed_commit_returns_error_and_rolls_back_document_head_and_receipt() {
     assert_eq!(
         store
             .connection
-            .query_row("SELECT count(*) FROM commits", [], |row| row.get::<_, i64>(0))
+            .query_row("SELECT count(*) FROM revisions WHERE submission_key IS NOT NULL", [], |row| row
+                .get::<_, i64>(0))
             .unwrap(),
         0
     );
