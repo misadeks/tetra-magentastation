@@ -208,7 +208,11 @@ external number through a gateway. It has no display-order field.
 Clients create stable IDs. A stale row version fails with a conflict. Writes
 also need the current store/recovery scope from `address_book_scope()` or a page.
 After restore, old scopes fail even if their row version happens to match.
-The book allows up to 4,096 rows, including retained deletions.
+The book allows up to 4,096 live contacts. Deleting a contact removes its row and
+writes a deletion entry to the bounded change journal. Creating that ID again
+with version 0 gets a newer journal sequence as its version. An old open form
+still conflicts; versions never restart at 1 for a reused ID. Clients must use
+the returned version, not calculate it themselves.
 
 External contacts refer to a codeplug gateway by ID. Saving or newly selecting
 one checks that route against the host's current programming. Removing a gateway

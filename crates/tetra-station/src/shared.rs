@@ -428,7 +428,7 @@ fn validate_call(body: &CallBody) -> Result<()> {
     Ok(())
 }
 
-fn journal_head(c: &Connection) -> Result<i64> {
+pub(crate) fn journal_head(c: &Connection) -> Result<i64> {
     Ok(c.query_row(
         "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='journal'),0)",
         [],

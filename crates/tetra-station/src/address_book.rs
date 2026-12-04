@@ -7,7 +7,7 @@ use tetra_config::magentastation as legacy;
 use crate::{
     Error, Result, StationDocument, Store, invalid,
     model::{Contact, ContactTarget},
-    shared::{OperatorState, journal},
+    shared::{OperatorState, journal, journal_head},
 };
 
 const MAX_CONTACTS: i64 = 4096;
@@ -154,7 +154,7 @@ impl Store {
         })
     }
 
-    /// Version zero creates a new ID. Existing rows, including deleted rows, require their current version.
+    /// Version zero creates an absent ID. Updates require the current returned version.
     pub fn save_contact(
         &mut self,
         scope: &AddressBookScope,
@@ -177,12 +177,8 @@ impl Store {
         if current.version != expected_version {
             return Err(Error::Conflict);
         }
-        let version = current.version.checked_add(1).ok_or_else(|| invalid("contact version overflow"))?;
-        tx.execute(
-            "UPDATE address_book SET version=?,body=NULL,deleted=1 WHERE id=?",
-            params![integer(version)?, id],
-        )?;
-        journal(&tx, "contact", id, version, true)?;
+        tx.execute("DELETE FROM address_book WHERE id=?", [id])?;
+        let version = contact_change(&tx, id, true)?;
         let operator: Option<(i64, String)> = tx
             .query_row("SELECT version,body FROM operator_state WHERE singleton=1", [], |row| {
                 Ok((row.get(0)?, row.get(1)?))
@@ -259,28 +255,40 @@ fn read_contact(connection: &Connection, id: &str) -> Result<ContactRecord> {
 
 pub(crate) fn save_contact(connection: &Connection, expected: u64, contact: &Contact) -> Result<ContactRecord> {
     let current: Option<i64> = connection
-        .query_row("SELECT version FROM address_book WHERE id=?", [&contact.id], |row| row.get(0))
+        .query_row("SELECT version FROM address_book WHERE id=? AND deleted=0", [&contact.id], |row| {
+            row.get(0)
+        })
         .optional()?;
     if current != if expected == 0 { None } else { Some(integer(expected)?) } {
         return Err(Error::Conflict);
     }
     if current.is_none() {
-        let count: i64 = connection.query_row("SELECT count(*) FROM address_book", [], |row| row.get(0))?;
+        let count: i64 = connection.query_row("SELECT count(*) FROM address_book WHERE deleted=0", [], |row| row.get(0))?;
         if count >= MAX_CONTACTS {
-            return Err(Error::Quota("address book contacts, including retained deletions"));
+            return Err(Error::Quota("address book contacts"));
         }
     }
-    let version = expected.checked_add(1).ok_or_else(|| invalid("contact version overflow"))?;
+    // Drop deletion rows written by older versions; the journal already records those removals.
+    connection.execute("DELETE FROM address_book WHERE deleted=1", [])?;
+    let version = contact_change(connection, &contact.id, false)?;
     connection.execute(
         "INSERT INTO address_book(id,version,body,deleted) VALUES(?,?,?,0)
         ON CONFLICT(id) DO UPDATE SET version=excluded.version,body=excluded.body,deleted=0",
         params![contact.id, integer(version)?, serde_json::to_string(contact)?],
     )?;
-    journal(connection, "contact", &contact.id, version, false)?;
     Ok(ContactRecord {
         contact: contact.clone(),
         version,
     })
+}
+
+fn contact_change(connection: &Connection, id: &str, deleted: bool) -> Result<u64> {
+    let next = journal_head(connection)?
+        .checked_add(1)
+        .ok_or_else(|| invalid("contact version overflow"))?;
+    let version = u64::try_from(next).map_err(|_| invalid("invalid contact journal sequence"))?;
+    journal(connection, "contact", id, version, deleted)?;
+    Ok(version)
 }
 
 /// Migration only: a conflicting shared row is never overwritten by an old codeplug.

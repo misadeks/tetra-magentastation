@@ -164,7 +164,7 @@ fn deleting_the_selected_contact_clears_only_that_choice_in_the_same_commit() {
     let operator = store.update_operator(0, &state, &programmed).unwrap();
     let cursor = store.sync_status().unwrap().head;
     let version = store.delete_contact(&scope, "selected", created.version).unwrap();
-    assert_eq!(version, 2);
+    assert!(version > created.version);
     assert!(matches!(store.contact("selected"), Err(Error::NotFound)));
     let cleared = store.operator_state().unwrap();
     assert_eq!(cleared.version, operator.version + 1);
@@ -177,22 +177,27 @@ fn deleting_the_selected_contact_clears_only_that_choice_in_the_same_commit() {
     );
     let changes = store.changes(&cursor, 10).unwrap();
     assert_eq!(changes.entries.len(), 2);
-    assert!(
-        changes
-            .entries
-            .iter()
-            .any(|entry| entry.entity == Entity::Contact && entry.deleted && entry.version == 2)
-    );
+    assert!(changes.entries.iter().any(|entry| entry.entity == Entity::Contact
+        && entry.deleted
+        && entry.version == version
+        && entry.version == entry.sequence as u64));
     assert!(
         changes
             .entries
             .iter()
             .any(|entry| entry.entity == Entity::Operator && entry.version == cleared.version)
     );
+    let recreated = store.save_contact(&scope, 0, &contact("selected"), &document()).unwrap();
+    assert!(recreated.version > version);
     assert!(matches!(
-        store.save_contact(&scope, 0, &contact("selected"), &document()),
+        store.save_contact(&scope, created.version, &contact("selected"), &document()),
         Err(Error::Conflict)
     ));
+    assert!(matches!(
+        store.delete_contact(&scope, "selected", created.version),
+        Err(Error::Conflict)
+    ));
+    assert_eq!(store.contact("selected").unwrap(), recreated);
 }
 
 #[test]
@@ -284,4 +289,43 @@ fn programming_rollback_and_old_imports_do_not_overwrite_the_shared_book() {
     let portable = serde_json::json!({"schema_version":2,"codeplug":old_json["codeplug"]});
     let imported_portable = tetra_station::import_codeplug(&portable.to_string()).unwrap();
     assert_eq!(imported_portable.contacts, imported.contacts);
+}
+
+#[test]
+fn older_deletion_rows_are_reclaimed_and_recreated_ids_do_not_accept_old_updates() {
+    let (directory, mut store) = setup();
+    let scope = store.address_book_scope();
+    let first = store.save_contact(&scope, 0, &contact("legacy"), &document()).unwrap();
+    let deleted = store.delete_contact(&scope, "legacy", first.version).unwrap();
+    drop(store);
+    let database = directory.path().join("station.db");
+    let connection = rusqlite::Connection::open(&database).unwrap();
+    connection
+        .execute(
+            "INSERT INTO address_book(id,version,body,deleted) VALUES(?,?,NULL,1)",
+            rusqlite::params!["legacy", i64::try_from(deleted).unwrap()],
+        )
+        .unwrap();
+    drop(connection);
+    let mut store = Store::open(&database, &directory.path().join("binding")).unwrap();
+    let recreated = store.save_contact(&scope, 0, &contact("legacy"), &document()).unwrap();
+    assert!(recreated.version > deleted);
+    assert!(matches!(
+        store.save_contact(&scope, first.version, &contact("legacy"), &document()),
+        Err(Error::Conflict)
+    ));
+    drop(store);
+    let connection = rusqlite::Connection::open(&database).unwrap();
+    assert_eq!(
+        connection
+            .query_row("SELECT count(*) FROM address_book WHERE deleted=1", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        connection
+            .query_row("SELECT count(*) FROM address_book", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
 }

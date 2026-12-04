@@ -6,6 +6,7 @@ use std::{
 };
 
 use super::*;
+use crate::model::{Contact, ContactTarget};
 use crate::shared::{ClockQuality, EventTime, OperatorState, RecordingGap};
 
 const CRASH_EXIT: i32 = 91;
@@ -397,4 +398,101 @@ fn second_writer_lock_wait_is_bounded_and_does_not_replace_the_store() {
     );
     assert!(started.elapsed() < Duration::from_secs(10));
     assert_eq!(store.heads().unwrap().saved, original.saved);
+}
+
+#[test]
+fn contact_create_delete_churn_does_not_exhaust_an_empty_address_book() {
+    let connection = Connection::open_in_memory().unwrap();
+    connection.pragma_update(None, "foreign_keys", true).unwrap();
+    connection.execute_batch(include_str!("schema.sql")).unwrap();
+    let binding = StoreBinding {
+        store_id: Uuid::new_v4().to_string(),
+        recovery_epoch: Uuid::new_v4().to_string(),
+        state: BindingState::Ready,
+    };
+    connection
+        .execute(
+            "INSERT INTO identity(singleton,store_id,recovery_epoch,submission_epoch) VALUES(1,?,?,?)",
+            params![binding.store_id, binding.recovery_epoch, Uuid::new_v4().to_string()],
+        )
+        .unwrap();
+    let mut store = Store {
+        connection,
+        binding,
+        live_pin: None,
+    };
+    let scope = store.address_book_scope();
+    let document = document();
+    for index in 0..4097 {
+        let contact = Contact {
+            id: format!("contact-{index}"),
+            name: "Short-lived contact".into(),
+            callsign: None,
+            target: ContactTarget::Issi { issi: 42 },
+        };
+        let created = store.save_contact(&scope, 0, &contact, &document).unwrap();
+        store.delete_contact(&scope, &contact.id, created.version).unwrap();
+    }
+    assert!(store.contacts_page(None, None, 1).unwrap().contacts.is_empty());
+    assert_eq!(
+        store
+            .connection
+            .query_row("SELECT count(*) FROM address_book", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    let contact = Contact {
+        id: "after-churn".into(),
+        name: "Still usable".into(),
+        callsign: None,
+        target: ContactTarget::Issi { issi: 43 },
+    };
+    let first = store.save_contact(&scope, 0, &contact, &document).unwrap();
+    let deleted = store.delete_contact(&scope, &contact.id, first.version).unwrap();
+    store
+        .retain(&crate::shared::RetentionPolicy {
+            keep_read_messages: 0,
+            keep_ended_calls: 0,
+            journal_entries: 1,
+        })
+        .unwrap();
+    let reused = store.save_contact(&scope, 0, &contact, &document).unwrap();
+    assert!(reused.version > deleted);
+    assert!(matches!(
+        store.save_contact(&scope, first.version, &contact, &document),
+        Err(Error::Conflict)
+    ));
+    let current = store.sync_status().unwrap().head;
+    assert_eq!(reused.version, current.sequence as u64);
+
+    for index in 0..4095 {
+        let contact = Contact {
+            id: format!("live-{index}"),
+            name: "Live contact".into(),
+            callsign: None,
+            target: ContactTarget::Issi { issi: 44 },
+        };
+        store.save_contact(&scope, 0, &contact, &document).unwrap();
+    }
+    let extra = Contact {
+        id: "over-capacity".into(),
+        name: "Extra contact".into(),
+        callsign: None,
+        target: ContactTarget::Issi { issi: 45 },
+    };
+    let full_cursor = store.sync_status().unwrap().head;
+    assert!(matches!(
+        store.save_contact(&scope, 0, &extra, &document),
+        Err(Error::Quota("address book contacts"))
+    ));
+    assert_eq!(store.sync_status().unwrap().head, full_cursor);
+    store.delete_contact(&scope, &contact.id, reused.version).unwrap();
+    store.save_contact(&scope, 0, &extra, &document).unwrap();
+    assert_eq!(
+        store
+            .connection
+            .query_row("SELECT count(*) FROM address_book", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        4096
+    );
 }

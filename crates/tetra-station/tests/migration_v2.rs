@@ -386,13 +386,15 @@ fn address_book_migration_uses_only_saved_contacts_and_removes_them_from_every_s
     assert_eq!(contacts.contacts.len(), 1);
     assert_eq!(contacts.contacts[0].contact.id, "same");
     assert_eq!(contacts.contacts[0].contact.name, "Saved name");
-    assert_eq!(contacts.contacts[0].version, 1);
+    assert!(contacts.contacts[0].version > cursor.sequence as u64);
     assert!(matches!(restored.contact("removed"), Err(Error::NotFound)));
     assert_eq!(restored.heads().unwrap().saved, saved);
     assert_eq!(restored.heads().unwrap().boot_selected, original.boot_selected);
     let changes = restored.changes(&cursor, 10).unwrap();
     assert_eq!(changes.entries.len(), 1);
     assert_eq!(changes.entries[0].entity, Entity::Contact);
+    assert_eq!(changes.entries[0].version, changes.entries[0].sequence as u64);
+    assert_eq!(contacts.contacts[0].version, changes.entries[0].version);
     drop(restored);
     let c = rusqlite::Connection::open(&db).unwrap();
     assert_eq!(
