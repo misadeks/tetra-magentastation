@@ -294,7 +294,7 @@ without claiming voice. Retries remain minimal.
 | MAC queued transfers / reserved slots | 16 / 6 |
 | MAC audio frames / stolen blocks / filter groups | 4 / 16 / 256 |
 | Downlink fragment chains | 4, each 4096 bits |
-| MM groups / actions | 63 / 8 |
+| MM groups / actions | 63 / 7 |
 | MLE candidates / identities / actions | 256 / 64 / 8 |
 | CMCE calls / originations / actions | 16 / 16 / 40 |
 | SDS actions / tracked references | 4 / 256 |
@@ -368,7 +368,7 @@ smaller inline queues already meet the measured component budget.
 | `HandsetReassembly`, `HandsetRandomAccess`, `HandsetAccessParams` | Existing reassembly, RA and parameter types | Unchanged four 4096-bit chains, one strict RA procedure, all four access codes |
 
 The default types remain LLC `8/8/8/8/24`, MAC `16/16/4/256`,
-MLE `256/64/8`, MM 8 actions, CMCE `16/16/40`, SDS `256/4`.
+MLE `256/64/8`, MM 7 actions, CMCE `16/16/40`, SDS `256/4`.
 `Mac<R>` and `IdentitySet` remain default aliases; custom storage uses
 `MacEngine<R, TRANSFERS, STOLEN, AUDIO, GROUPS>` and `GroupFilter<GROUPS>`.
 MLE keeps the concrete `MleAction` enum and its full 64-group output, including
@@ -488,8 +488,12 @@ if candidate.mle.mcc == 238 && candidate.mle.mnc == 6 {
 queue constants plus separately borrowed in-place initialization wrappers.
 `profile::HANDSET_COMPONENT_STATE_BYTES` enforces a separate 24576-byte
 aggregate ceiling; component ceilings are LLC 4096, MAC 6144, MLE 2560,
-MM 3072, CMCE 2048 and SDS 1024 bytes. Default aggregate/buffer/ABI ceilings
-remain independent and unchanged.
+MM 3584, CMCE 2048 and SDS 1024 bytes. MM keeps desired registration groups
+separate from confirmed affiliation and retains at most 63 packed pending
+group requests for implicit acknowledgement outcomes. Its default action
+backlog is seven rather than eight slots so the existing 4608-byte C ABI
+storage and 65536-byte default aggregate ceilings remain unchanged. The
+five-output event burst and 24576-byte handset aggregate bound are unchanged.
 
 ## Versioned C ABI
 

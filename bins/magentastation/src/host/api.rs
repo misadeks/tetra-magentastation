@@ -37,6 +37,7 @@ pub struct Worker {
     target: TargetProfile,
     history: super::history::History,
     current_intent: Option<tetra_station::shared::OperatorState>,
+    initial_operator_pending: bool,
     minimum_engine_generation: u64,
     fallback_attempted: bool,
     recording_generation_ready: Option<u64>,
@@ -101,6 +102,7 @@ impl Worker {
                 target,
                 history: Default::default(),
                 current_intent: None,
+                initial_operator_pending: true,
                 minimum_engine_generation: 0,
                 fallback_attempted: false,
                 recording_generation_ready: None,
@@ -220,6 +222,7 @@ impl Worker {
         self.history = Default::default();
         self.recording_generation_ready = None;
         self.current_intent = None;
+        self.initial_operator_pending = true;
         if recover {
             if let Some(store) = &mut self.store {
                 self.history.recover(store, &self.service).map_err(storage_error)?;
@@ -351,7 +354,9 @@ impl Worker {
                 }
                 let result = (|| {
                     let revision: RevisionToken = decode(target.revision.clone())?;
-                    if let Some(intent) = self.current_intent.clone() {
+                    if self.initial_operator_pending
+                        && let Some(intent) = self.current_intent.clone()
+                    {
                         let record = self.store()?.operator_state().map_err(storage_error)?;
                         if record.state != intent {
                             let document = self.store()?.read_revision(&revision).map_err(storage_error)?;
@@ -375,6 +380,7 @@ impl Worker {
                     let Some(active) = self.service.supervisor.publish_ready(&target, generation) else {
                         return;
                     };
+                    self.initial_operator_pending = false;
                     self.recording_generation_ready = Some(generation);
                     self.service
                         .broadcast("engine", json!({"state":"ready","engine_generation":generation,"active":active}));

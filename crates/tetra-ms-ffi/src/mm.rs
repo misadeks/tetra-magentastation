@@ -1116,9 +1116,17 @@ mod tests {
             let reset = status(pointer);
             assert_eq!(reset.registration, 0);
             assert_eq!(reset.actions, 0);
-            assert_eq!(reset.attached_count, 2);
-            assert_eq!(&reset.attached[..2], &[91, 220]);
-            assert_ne!(reset.attached[0], cfg.groups[0]);
+            assert_eq!(reset.attached_count, 0);
+            assert_eq!(tetra_ms_mm_push_event(pointer, &event(REGISTER)), OK);
+            drain(pointer);
+            assert_eq!(tetra_ms_mm_push_event(pointer, &downlink("01010110")), OK);
+            drain(pointer);
+            assert_eq!(status(pointer).attached_count, 0);
+            assert_eq!(tetra_ms_mm_push_event(pointer, &downlink("1011000")), OK);
+            let confirmed = status(pointer);
+            assert_eq!(confirmed.attached_count, 2);
+            assert_eq!(&confirmed.attached[..2], &[91, 220]);
+            assert_ne!(confirmed.attached[0], cfg.groups[0]);
         }
     }
 
@@ -1212,9 +1220,8 @@ mod tests {
             assert_eq!(tetra_ms_mm_push_event(pointer, &downlink("1001")), UNSUPPORTED);
             assert_eq!(tetra_ms_mm_push_event(pointer, &downlink("010")), TRUNCATED);
             assert_eq!(tetra_ms_mm_push_event(pointer, &event(LINK_BREAK)), OK);
-            assert_eq!(tetra_ms_mm_push_event(pointer, &event(LINK_REOPEN)), OK);
             let before = status(pointer);
-            assert_eq!(tetra_ms_mm_push_event(pointer, &event(LINK_BREAK)), QUEUE_FULL);
+            assert_eq!(tetra_ms_mm_push_event(pointer, &event(LINK_REOPEN)), QUEUE_FULL);
             assert_eq!(status(pointer), before);
             assert_eq!(tetra_ms_mm_reset(pointer, &config()), OK);
             for count in 1..=4 {

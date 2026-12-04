@@ -109,10 +109,8 @@ impl MmMs {
 
     pub fn new(config: SharedConfig, telemetry: Option<TelemetrySink>, control: Option<ControlEndpoint>) -> Self {
         let serving_la = config.config().cell.location_area;
-        // Seed the runtime attached-group set from config (cl. 16.8). Before any
-        // registration this is the set the MS will request; after registration it
-        // holds the SwMI-confirmed attached set. The desired set is the base
-        // `[ms].attach_groups` union the GSSIs of every scan list whose
+        // Seed requested groups, not network-confirmed affiliation (cl. 16.8).
+        // The desired set is base `[ms].attach_groups` union every scan list whose
         // programmed default is `active` (Plane B), so default-active scan lists
         // are affiliated at the first registration.
         let attached_gssis = config.config().initial_groups().expect("validated initial affiliations");
@@ -152,13 +150,6 @@ impl MmMs {
             pending_scan_after_detach: false,
             last_tick: None,
         }
-    }
-
-    #[cfg(test)]
-    fn seed_group(&mut self, gssi: u32) {
-        let mut groups = self.attach_groups();
-        groups.push(gssi);
-        self.core.configure_groups(&groups).unwrap();
     }
 
     fn core_error_detail(error: MmError) -> String {
@@ -304,11 +295,7 @@ impl MmMs {
             .issi
     }
 
-    /// Group identities (GSSIs) this MS currently intends to have attached
-    /// (ETSI TS 100 392-2 cl. 16.8 group identity attachment). Returns the live
-    /// runtime set (seeded from config, updated by attach/detach), sorted for
-    /// deterministic PDU ordering. On an initial registration this equals the
-    /// configured set; on a re-registration it reflects the current attachments.
+    /// Network-confirmed GSSIs (cl. 16.8), sorted for deterministic PDU ordering.
     fn attach_groups(&self) -> Vec<u32> {
         self.attached_gssis.iter().copied().collect()
     }
@@ -739,7 +726,7 @@ impl MmMs {
             tracing::info!(
                 "MM(MS): scanlist '{name}' {} (not registered); desired groups now {:?}",
                 if active { "activated" } else { "deactivated" },
-                self.attach_groups()
+                desired
             );
             self.respond(ack(true, "scanlist state updated; will affiliate at next registration".to_string()));
             return;
@@ -1043,31 +1030,49 @@ impl MmMs {
         self.respond(ack(true, format!("camping on {carrier_hz} Hz")));
     }
 
-    /// Begin a standalone group-identity amendment (cl. 16.8.2) that attaches
-    /// `attach` and detaches `detach` GSSIs in a single U-ATTACH/DETACH GROUP
-    /// IDENTITY (amendment mode), WITHOUT emitting any control-plane response.
-    /// Used internally for scan-list-driven affiliation changes. Returns `Err`
-    /// with a human-readable reason when it cannot start (not registered, an op
-    /// already outstanding, or an empty delta).
+    /// Send a group delta in one bounded PDU, using replacement for a large delta.
+    /// Internal callers handle admission errors; this emits no control response.
     fn begin_group_amendment(&mut self, queue: &mut MessageQueue, attach: &[u32], detach: &[u32], handle: u32) -> Result<(), String> {
-        let requests: Vec<GroupRequest> = attach
-            .iter()
-            .map(|&gssi| GroupRequest {
-                gssi,
-                operation: GroupOperation::Attach {
-                    class_of_usage: GROUP_CLASS_OF_USAGE,
-                },
-            })
-            .chain(detach.iter().map(|&gssi| GroupRequest {
-                gssi,
-                operation: GroupOperation::Detach { reason: 0b10 },
-            }))
-            .collect();
+        let replacement = attach.len() + detach.len() > tetra_ms_core::mm::MAX_GROUPS;
+        let requests: Vec<GroupRequest> = if replacement {
+            self.manual_selection_allowed()?;
+            let mut desired = self.attached_gssis.iter().copied().collect::<BTreeSet<_>>();
+            for group in detach {
+                desired.remove(group);
+            }
+            desired.extend(attach.iter().copied());
+            if desired.len() > tetra_ms_core::mm::MAX_GROUPS {
+                return Err("replacement receive groups exceed affiliation capacity".into());
+            }
+            desired
+                .into_iter()
+                .map(|gssi| GroupRequest {
+                    gssi,
+                    operation: GroupOperation::Attach {
+                        class_of_usage: GROUP_CLASS_OF_USAGE,
+                    },
+                })
+                .collect()
+        } else {
+            attach
+                .iter()
+                .map(|&gssi| GroupRequest {
+                    gssi,
+                    operation: GroupOperation::Attach {
+                        class_of_usage: GROUP_CLASS_OF_USAGE,
+                    },
+                })
+                .chain(detach.iter().map(|&gssi| GroupRequest {
+                    gssi,
+                    operation: GroupOperation::Detach { reason: 0b10 },
+                }))
+                .collect()
+        };
         self.core_event(
             queue,
             MmEvent::Groups {
                 handle,
-                detach_all: false,
+                detach_all: replacement,
                 report_requested: false,
                 requests: &requests,
             },
@@ -2037,6 +2042,14 @@ mod tests {
     use tetra_saps::lmm::{LmmMleScanCompleteInd, LmmMleScanResultInd};
 
     const MS_ISSI: u32 = 1000001;
+
+    impl MmMs {
+        fn seed_group(&mut self, gssi: u32) {
+            let mut queue = MessageQueue::new();
+            self.begin_group_amendment(&mut queue, &[gssi], &[], 0).unwrap();
+            deliver_dl(self, &mut queue, build_group_ack(&[gssi], &[]));
+        }
+    }
 
     const MS_TOML: &str = r#"
 config_version = "0.6"
@@ -4290,13 +4303,14 @@ order = 2\n"
         let cfg = from_toml_str(&scanlist_toml(true)).expect("valid scanlist config");
         let mm = MmMs::new(SharedConfig::from_parts(cfg, None), None, None);
 
-        assert_eq!(mm.attach_groups(), vec![100, 200], "Alpha's GSSIs seeded");
+        assert!(mm.attach_groups().is_empty(), "configured groups are not network-confirmed");
+        assert_eq!(mm.desired_affiliation_set(), BTreeSet::from([100, 200]));
         assert!(mm.active_scanlists.contains("Alpha"));
         assert!(!mm.active_scanlists.contains("Bravo"));
 
         let snap = mm.runtime_snapshot();
         assert_eq!(snap.active_scanlists, vec!["Alpha".to_string()]);
-        assert_eq!(snap.attached_groups, vec![100, 200]);
+        assert!(snap.attached_groups.is_empty());
     }
 
     /// Activating an unknown scan list is refused (`accepted = false`) with no
@@ -4332,7 +4346,8 @@ order = 2\n"
         assert_eq!(handle, 91);
         assert!(accepted);
         assert!(mm.active_scanlists.contains("Alpha"));
-        assert_eq!(mm.attach_groups(), vec![100, 200], "desired set updated locally");
+        assert_eq!(mm.desired_affiliation_set(), BTreeSet::from([100, 200]));
+        assert!(mm.attach_groups().is_empty(), "desired groups are not network-confirmed");
         assert!(mm.pending_group_op.is_none());
         assert!(q.pop_front().is_none(), "no PDU while unregistered");
     }
@@ -4395,6 +4410,67 @@ order = 2\n"
 
         deliver_dl(&mut mm, &mut q, build_group_ack(&[], &[100, 200]));
         assert!(!mm.attached_gssis.contains(&100) && !mm.attached_gssis.contains(&200));
+    }
+
+    #[test]
+    fn initial_group_timeout_does_not_confirm_groups_and_explicit_retry_sends() {
+        use crate::net_control::channel::HostOperatorIntent;
+        let (mut mm, source, _) = ms_mm_wired();
+        let mut queue = MessageQueue::new();
+        let intent = HostOperatorIntent {
+            enabled_scanlists: Vec::new(),
+            manual_groups: vec![101],
+            manual_selection: false,
+        };
+        mm.set_initial_operator_intent(&intent).unwrap();
+        assert!(mm.runtime_snapshot().attached_groups.is_empty());
+        mm.rx_activate_conf(&mut queue, &activate_conf(true));
+        queue.pop_front().unwrap();
+        deliver_dl(&mut mm, &mut queue, build_accept());
+        drain_mle_identities(&mut queue);
+        pop_group_pdu(&mut queue);
+        assert!(mm.runtime_snapshot().attached_groups.is_empty());
+        drain(&source);
+        mm.advance_time(&mut queue, T353_TIMEOUT_SLOTS + 1, TransferState::Pending);
+        assert!(find_group_confirm(&drain(&source)).unwrap().group_identities.is_empty());
+        assert!(mm.pending_group_op.is_none());
+        assert!(mm.runtime_snapshot().attached_groups.is_empty());
+        mm.apply_host_intent(&intent, &mut queue).unwrap();
+        let (_, retry) = pop_group_pdu(&mut queue);
+        assert_eq!(retry.group_identity_uplink.unwrap()[0].gssi, Some(101));
+        deliver_dl(&mut mm, &mut queue, build_group_ack(&[], &[]));
+        assert_eq!(mm.runtime_snapshot().attached_groups, vec![101]);
+    }
+
+    #[test]
+    fn disjoint_receive_sets_use_bounded_replacement_without_interrupting_a_call() {
+        use crate::net_control::channel::HostOperatorIntent;
+        let (mut mm, source, _) = ms_mm_wired();
+        let mut queue = MessageQueue::new();
+        register_wired(&mut mm, &mut queue, &source);
+        let old = (1..=32).collect::<Vec<_>>();
+        let mut intent = HostOperatorIntent {
+            enabled_scanlists: Vec::new(),
+            manual_groups: old.clone(),
+            manual_selection: false,
+        };
+        mm.apply_host_intent(&intent, &mut queue).unwrap();
+        pop_group_pdu(&mut queue);
+        deliver_dl(&mut mm, &mut queue, build_group_ack(&old, &[]));
+        drain_mle_identities(&mut queue);
+        intent.manual_groups = (101..=132).collect();
+        mm.config.state_write().call_active = true;
+        assert!(mm.apply_host_intent(&intent, &mut queue).unwrap_err().contains("call"));
+        assert!(queue.pop_front().is_none());
+        assert_eq!(mm.attach_groups(), old);
+        mm.config.state_write().call_active = false;
+        mm.apply_host_intent(&intent, &mut queue).unwrap();
+        let (_, replacement) = pop_group_pdu(&mut queue);
+        assert!(replacement.group_identity_attach_detach_mode);
+        assert_eq!(replacement.group_identity_uplink.unwrap().len(), 32);
+        assert_eq!(mm.attach_groups(), old);
+        deliver_dl(&mut mm, &mut queue, build_group_ack(&[], &[]));
+        assert_eq!(mm.attach_groups(), intent.manual_groups);
     }
 
     /// Re-activating an already-active scan list is an idempotent no-op: accepted,

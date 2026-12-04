@@ -10,6 +10,7 @@ pub(super) enum Downlink<'a> {
     Accept {
         temporary: bool,
         groups: Option<GroupElements<'a>>,
+        default_group_lifetime: u8,
     },
     Command {
         report: bool,
@@ -19,6 +20,7 @@ pub(super) enum Downlink<'a> {
         cause: u8,
     },
     GroupAck {
+        all_accepted: bool,
         groups: GroupElements<'a>,
     },
 }
@@ -177,13 +179,24 @@ pub(super) fn decode(bits: BitView<'_>) -> Result<Downlink<'_>, Error> {
             } else {
                 None
             };
-            r.generic(obit, 1, false)?;
+            let default_group_lifetime = match r.element(obit, 1)? {
+                Some(mut item) => {
+                    let lifetime = item.read(2)? as u8;
+                    item.exact_end()?;
+                    lifetime
+                }
+                None => 0,
+            };
             r.generic(obit, 10, false)?;
             r.generic(obit, 12, true)?;
             r.generic(obit, 13, false)?;
             r.generic(obit, 15, false)?;
             r.end(obit)?;
-            Ok(Downlink::Accept { temporary, groups })
+            Ok(Downlink::Accept {
+                temporary,
+                groups,
+                default_group_lifetime,
+            })
         }
         6 | 7 => {
             let kind = bits.read(0, 4)?;
@@ -208,7 +221,8 @@ pub(super) fn decode(bits: BitView<'_>) -> Result<Downlink<'_>, Error> {
             }
         }
         11 => {
-            r.skip(2)?;
+            let all_accepted = r.read(1)? == 0;
+            r.skip(1)?;
             let obit = r.read(1)? != 0;
             r.generic(obit, 15, false)?;
             let groups = if let Some(groups) = r.element(obit, 7)? {
@@ -218,7 +232,7 @@ pub(super) fn decode(bits: BitView<'_>) -> Result<Downlink<'_>, Error> {
             };
             r.generic(obit, 12, true)?;
             r.end(obit)?;
-            Ok(Downlink::GroupAck { groups })
+            Ok(Downlink::GroupAck { all_accepted, groups })
         }
         other => Err(Error::UnsupportedPdu(other)),
     }

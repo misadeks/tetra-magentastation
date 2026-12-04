@@ -27,6 +27,7 @@ fn documented_async_radio_rejection_matches_the_actual_event() {
         target: TargetProfile::default(),
         history: Default::default(),
         current_intent: None,
+        initial_operator_pending: true,
         minimum_engine_generation: 0,
         fallback_attempted: false,
         recording_generation_ready: None,
@@ -85,6 +86,7 @@ fn child_acknowledgement_waits_for_the_host_to_save_initial_operator_choices() {
         target: TargetProfile::default(),
         history: Default::default(),
         current_intent: None,
+        initial_operator_pending: true,
         minimum_engine_generation: 0,
         fallback_attempted: false,
         recording_generation_ready: None,
@@ -219,6 +221,7 @@ issi = 1000002
         target: TargetProfile::default(),
         history: Default::default(),
         current_intent: Some(current_intent.clone()),
+        initial_operator_pending: false,
         minimum_engine_generation: 0,
         fallback_attempted: false,
         recording_generation_ready: Some(7),
@@ -345,7 +348,7 @@ issi = 1000002
         .shared_request(
             "operator.update",
             json!({
-                "expected_version":operator.version,"state":{"selected_talkgroup":"b","enabled_scanlists":["listen-b"]}
+                "expected_version":operator.version,"state":{"selected_talkgroup":"b","enabled_scanlists":["listen-b"],"manual_talkgroups":["a"]}
             }),
         )
         .unwrap_err();
@@ -354,6 +357,34 @@ issi = 1000002
         "intent must validate against live metadata projection, not a future cold-boot head"
     );
     assert_eq!(update.details.unwrap()["intent_saved"], true);
+    let saved_intent = worker.store().unwrap().operator_state().unwrap();
+    assert_eq!(saved_intent.state.manual_talkgroups, vec!["a".to_string()]);
+    let (next_target, next_intent) = worker.target(&active_revision, "rejected-intent-restart".into()).unwrap();
+    assert!(
+        next_intent.manual_talkgroups.is_empty(),
+        "restart preserves last accepted radio intent"
+    );
+    worker
+        .store_mut()
+        .unwrap()
+        .select_apply(&active_revision, &next_target.operation_id)
+        .unwrap();
+    {
+        let mut engine = worker.service.supervisor.state.lock().unwrap();
+        engine.state = "starting".into();
+        engine.generation = 8;
+        engine.applying = Some(json!({"revision":active_revision,"operation_id":next_target.operation_id}));
+    }
+    worker.notice(Notice::Ready {
+        target: next_target,
+        generation: 8,
+    });
+    let after_restart = worker.store().unwrap().operator_state().unwrap();
+    assert_eq!(after_restart.version, saved_intent.version);
+    assert_eq!(
+        after_restart.state, saved_intent.state,
+        "readiness must not overwrite saved-but-not-admitted choices"
+    );
     running.store(false, Ordering::Release);
     thread.join().unwrap();
     drop(worker);

@@ -47,7 +47,8 @@ pub const MAX_REGISTRATION_ATTEMPTS: u8 = 5;
 pub const N351_MAX_SYSTEM_REJECTIONS: u8 = 4;
 pub const GROUP_CLASS_OF_USAGE: u8 = 4;
 pub const MAX_GROUPS: usize = 63;
-pub const ACTION_CAPACITY: usize = 8;
+// Keep the fixed ABI storage bound while retaining a full pending group request.
+pub const ACTION_CAPACITY: usize = 7;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -335,6 +336,27 @@ pub struct GroupRequest {
     pub operation: GroupOperation,
 }
 
+impl GroupRequest {
+    fn packed(self) -> u32 {
+        match self.operation {
+            GroupOperation::Attach { class_of_usage } => self.gssi | (u32::from(class_of_usage) << 24),
+            GroupOperation::Detach { reason } => self.gssi | (u32::from(reason) << 24) | (1 << 31),
+        }
+    }
+
+    fn from_packed(value: u32) -> Self {
+        let argument = ((value >> 24) & 7) as u8;
+        Self {
+            gssi: value & 0xff_ffff,
+            operation: if value & (1 << 31) == 0 {
+                GroupOperation::Attach { class_of_usage: argument }
+            } else {
+                GroupOperation::Detach { reason: argument }
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroupOperation {
     Attach { class_of_usage: u8 },
@@ -452,6 +474,10 @@ pub struct MmEngine<const ACTIONS: usize> {
     config: Config,
     admission: AdmissionMode,
     state: MmState,
+    registration_groups: GroupSet,
+    // Keep requests once, packed outside actions so confirmations do not enlarge the action queue.
+    pending_requests: GroupList,
+    default_group_lifetime: u8,
     actions: Queue<Action, ACTIONS>,
 }
 
@@ -463,7 +489,7 @@ impl<const ACTIONS: usize> MmEngine<ACTIONS> {
     /// Target-specific action storage, including the queue length and padding.
     pub const ACTION_QUEUE_BYTES: usize = core::mem::size_of::<Queue<Action, ACTIONS>>();
 
-    fn initial_state(config: Config, groups: &[u32]) -> Result<MmState, Error> {
+    fn initial_state(config: Config) -> Result<MmState, Error> {
         config.validate()?;
         Ok(MmState {
             reg_state: RegState::Idle,
@@ -479,7 +505,7 @@ impl<const ACTIONS: usize> MmEngine<ACTIONS> {
             temporary_registration: false,
             serving_la: config.initial_la,
             out_of_service: false,
-            attached_gssis: GroupSet::from_slice(groups)?,
+            attached_gssis: GroupSet::new(),
             pending_group_op: None,
         })
     }
@@ -489,7 +515,10 @@ impl<const ACTIONS: usize> MmEngine<ACTIONS> {
         Ok(Self {
             config,
             admission: AdmissionMode::Active,
-            state: Self::initial_state(config, groups)?,
+            state: Self::initial_state(config)?,
+            registration_groups: GroupSet::from_slice(groups)?,
+            pending_requests: GroupList::new(),
+            default_group_lifetime: 0,
             actions: Queue::new(),
         })
     }
@@ -523,8 +552,11 @@ impl<const ACTIONS: usize> MmEngine<ACTIONS> {
             core::ptr::addr_of_mut!((*out).state.temporary_registration).write(false);
             core::ptr::addr_of_mut!((*out).state.serving_la).write(config.initial_la);
             core::ptr::addr_of_mut!((*out).state.out_of_service).write(false);
-            core::ptr::addr_of_mut!((*out).state.attached_gssis).write(attached);
+            core::ptr::addr_of_mut!((*out).state.attached_gssis).write(GroupSet::new());
             core::ptr::addr_of_mut!((*out).state.pending_group_op).write(None);
+            core::ptr::addr_of_mut!((*out).registration_groups).write(attached);
+            core::ptr::addr_of_mut!((*out).pending_requests).write(GroupList::new());
+            core::ptr::addr_of_mut!((*out).default_group_lifetime).write(0);
             Queue::init_at(core::ptr::addr_of_mut!((*out).actions));
             Ok(storage.assume_init_mut())
         }
@@ -567,9 +599,9 @@ impl<const ACTIONS: usize> MmEngine<ACTIONS> {
         Ok(())
     }
 
-    /// Replace the caller's desired groups before registration (or restored state).
+    /// Replace desired groups for registration without inventing confirmed affiliation.
     pub fn configure_groups(&mut self, groups: &[u32]) -> Result<(), Error> {
-        self.state.attached_gssis = GroupSet::from_slice(groups)?;
+        self.registration_groups = GroupSet::from_slice(groups)?;
         Ok(())
     }
 
@@ -673,7 +705,7 @@ impl<const ACTIONS: usize> MmEngine<ACTIONS> {
             &mut bits,
             LocationUpdateType::ItsiAttach,
             self.config,
-            self.state.attached_gssis.as_slice(),
+            self.registration_groups.as_slice(),
             registration,
         )?;
         self.state.attempts = 0;
@@ -745,7 +777,7 @@ impl<const ACTIONS: usize> MmEngine<ACTIONS> {
             if self.admission == AdmissionMode::ReceiveOnly {
                 return Err(Error::ReceiveOnly);
             }
-            wire::initial_location_update(&mut bits, lu, self.config, self.state.attached_gssis.as_slice(), registration)?;
+            wire::initial_location_update(&mut bits, lu, self.config, self.registration_groups.as_slice(), registration)?;
         }
         self.state.current_cell = Some(cell);
         self.state.serving_la = cell.la;
@@ -784,6 +816,10 @@ impl<const ACTIONS: usize> MmEngine<ACTIONS> {
         }
         let mut sdu = PackedBits::new();
         wire::groups(&mut sdu, detach_all, requests)?;
+        let mut pending = GroupList::new();
+        for request in requests {
+            pending.push(request.packed())?;
+        }
         self.actions.push(Action::Send {
             sdu,
             priority: 3,
@@ -795,6 +831,7 @@ impl<const ACTIONS: usize> MmEngine<ACTIONS> {
             handle,
             t353_countdown: T353_TIMEOUT_SLOTS,
         });
+        self.pending_requests = pending;
         Ok(())
     }
 
@@ -807,9 +844,13 @@ impl<const ACTIONS: usize> MmEngine<ACTIONS> {
     fn downlink(&mut self, pdu: &wire::Downlink<'_>, registration: &RegistrationConfig) -> Result<(), Error> {
         match pdu {
             wire::Downlink::Command { report, mni } => self.downlink_command(*report, *mni, registration),
-            wire::Downlink::Accept { temporary, groups } => self.downlink_accept(*temporary, groups.as_ref()),
+            wire::Downlink::Accept {
+                temporary,
+                groups,
+                default_group_lifetime,
+            } => self.downlink_accept(*temporary, groups.as_ref(), *default_group_lifetime),
             wire::Downlink::Reject { cause } => self.downlink_reject(*cause),
-            wire::Downlink::GroupAck { groups } => self.downlink_group_ack(groups),
+            wire::Downlink::GroupAck { all_accepted, groups } => self.downlink_group_ack(*all_accepted, groups),
         }
     }
 
@@ -827,7 +868,7 @@ impl<const ACTIONS: usize> MmEngine<ACTIONS> {
             &mut sdu,
             LocationUpdateType::DemandLocationUpdating,
             self.config,
-            self.state.attached_gssis.as_slice(),
+            self.registration_groups.as_slice(),
             report,
             registration.class_of_ms,
         )?;
@@ -838,23 +879,44 @@ impl<const ACTIONS: usize> MmEngine<ACTIONS> {
     }
 
     #[inline(never)]
-    fn downlink_accept(&mut self, temporary: bool, groups: Option<&wire::GroupElements<'_>>) -> Result<(), Error> {
+    fn downlink_accept(
+        &mut self,
+        temporary: bool,
+        groups: Option<&wire::GroupElements<'_>>,
+        default_group_lifetime: u8,
+    ) -> Result<(), Error> {
         if self.state.reg_state == RegState::Registered {
             return Ok(());
         }
         let mut attached = GroupAttachments::new();
-        let mut new_groups = self.state.attached_gssis;
+        let mut new_groups = GroupSet::new();
         if let Some(groups) = groups {
             groups.attachments(&mut attached)?;
-            new_groups = GroupSet::new();
             for group in attached.iter() {
                 new_groups.insert(group.gssi)?;
             }
         }
-        let post_attach = !new_groups.is_empty() && self.state.pending_group_op.is_none();
+        let requested = if self.registration_groups.is_empty() {
+            new_groups
+        } else {
+            self.registration_groups
+        };
+        let post_attach = !requested.is_empty() && self.state.pending_group_op.is_none();
         let mut sdu = PackedBits::new();
+        let mut pending = GroupList::new();
         if post_attach {
-            wire::attach_set(&mut sdu, &new_groups)?;
+            wire::attach_set(&mut sdu, &requested)?;
+            for &gssi in requested.iter() {
+                pending.push(
+                    GroupRequest {
+                        gssi,
+                        operation: GroupOperation::Attach {
+                            class_of_usage: GROUP_CLASS_OF_USAGE,
+                        },
+                    }
+                    .packed(),
+                )?;
+            }
         }
         self.state.temporary_registration = temporary;
         self.state.reg_state = RegState::Registered;
@@ -864,6 +926,7 @@ impl<const ACTIONS: usize> MmEngine<ACTIONS> {
         self.state.t351_countdown = 0;
         self.state.system_rejection_count = 0;
         self.state.attached_gssis = new_groups;
+        self.default_group_lifetime = default_group_lifetime;
         self.queue_registration_identities(&new_groups);
         self.queue_registration_success(&attached);
         if post_attach {
@@ -878,6 +941,7 @@ impl<const ACTIONS: usize> MmEngine<ACTIONS> {
                 handle: 0,
                 t353_countdown: T353_TIMEOUT_SLOTS,
             });
+            self.pending_requests = pending;
         }
         Ok(())
     }
@@ -904,29 +968,43 @@ impl<const ACTIONS: usize> MmEngine<ACTIONS> {
     }
 
     #[inline(never)]
-    fn downlink_group_ack(&mut self, groups: &wire::GroupElements<'_>) -> Result<(), Error> {
+    fn downlink_group_ack(&mut self, all_accepted: bool, groups: &wire::GroupElements<'_>) -> Result<(), Error> {
         let Some(op) = self.state.pending_group_op else { return Ok(()) };
         let mut attached = GroupAttachments::new();
         let mut detached = GroupList::new();
         groups.collect(&mut attached, &mut detached)?;
-        let mut next = self.state.attached_gssis;
-        if op.detach_all {
-            next = GroupSet::new();
-            for group in attached.iter() {
-                next.insert(group.gssi)?;
+        if !all_accepted && attached.is_empty() && detached.is_empty() {
+            return Err(Error::InvalidPdu);
+        }
+        for packed in self.pending_requests.iter() {
+            let request = GroupRequest::from_packed(*packed);
+            if attached.iter().any(|group| group.gssi == request.gssi) || detached.as_slice().contains(&request.gssi) {
+                continue;
             }
-        } else {
-            for gssi in detached.iter() {
-                next.remove(gssi);
-            }
-            for group in attached.iter() {
-                if !detached.as_slice().contains(&group.gssi) {
-                    next.insert(group.gssi)?;
+            match request.operation {
+                GroupOperation::Attach { class_of_usage } => {
+                    attached.push(request.gssi, self.default_group_lifetime, class_of_usage)?;
                 }
+                GroupOperation::Detach { .. } => detached.push(request.gssi)?,
+            }
+        }
+        let mut next = if op.detach_all {
+            GroupSet::new()
+        } else {
+            self.state.attached_gssis
+        };
+        for gssi in detached.iter() {
+            next.remove(gssi);
+        }
+        for group in attached.iter() {
+            if !detached.as_slice().contains(&group.gssi) {
+                next.insert(group.gssi)?;
             }
         }
         self.state.attached_gssis = next;
+        self.registration_groups = next;
         self.state.pending_group_op = None;
+        self.pending_requests = GroupList::new();
         self.queue_identities(&next, &detached);
         self.queue_group_confirm(op, &attached, &detached);
         Ok(())
@@ -1048,6 +1126,7 @@ impl<const ACTIONS: usize> MmEngine<ACTIONS> {
             } else {
                 let op = *op;
                 self.state.pending_group_op = None;
+                self.pending_requests = GroupList::new();
                 self.actions.push(Action::GroupConfirm {
                     op,
                     attached: GroupAttachments::new(),

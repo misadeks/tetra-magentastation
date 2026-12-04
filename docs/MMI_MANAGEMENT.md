@@ -266,6 +266,10 @@ a running radio returns an error:
 Keep the saved record and explain that it did not take effect on the radio.
 
 Accepted current intent survives a child-radio restart within one host run.
+A saved-but-rejected choice remains saved and is not overwritten by that
+restart's readiness bookkeeping. The running radio can still use the last
+accepted intent. Read the saved operator record and current radio state
+separately, and retry admission explicitly with the returned record version.
 A host restart follows HOME/LAST policy. A deleted contact clears only that
 selection, not valid receive groups/lists. No API restores calls, PTT,
 registration grants, or uncertain transmissions.

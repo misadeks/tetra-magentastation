@@ -164,7 +164,7 @@ station configuration or the full host status.
 | `serving_la` | `u16` | Cached serving location area; initially configured LA before selection. |
 | `rssi_dbfs` | `f32?` | Uncalibrated receive level relative to demodulator full scale; `null` when unavailable. Not dBm. |
 | `colour_code` | `u8` | Configured cell colour code in this legacy snapshot; not a new survey measurement. |
-| `attached_groups` | `u32[]` | Current intended GSSI set, seeded from settings; not by itself proof of a fresh acknowledgement for every group. |
+| `attached_groups` | `u32[]` | Last network-confirmed GSSIs; empty before initial confirmation. Interpret with current registration/service state, not as proof of continuing coverage. |
 | `active_scanlists` | `string[]` | Legacy scanlist names; public operator updates use stable IDs. |
 | `restart_required` | `bool` | Engine's legacy staged-change hint; use host saved/running revision state for host configuration. |
 | `selection_mode_manual` | `bool` | Manual rather than automatic cell selection. |
@@ -371,6 +371,22 @@ not implement arbitrary foreign-network group selection. Missing attachment
 class uses the handler's default; missing detachment request uses its local
 user-detach reason. Do not rely on these fallbacks through the public host,
 which rejects the raw request.
+
+The MS retains requested identities until the group acknowledgement or
+timeout. A successful acknowledgement may omit all or some accepted groups;
+the MS applies those implicit outcomes as well as explicitly reported
+exceptions. Confirmed attachment metadata uses the request's class and the
+network's default lifetime unless the acknowledgement overrides them.
+
+Startup settings and scanlist choices are desired groups, not confirmed
+attachments. A registration accept alone does not confirm a separate group
+attachment. A timed-out operation leaves the confirmed set unchanged; an
+explicit operator retry can request the missing groups again.
+
+When an attachment/detachment delta would exceed the 63-entry wire count,
+the MS uses a bounded replacement containing the final desired set. This
+replacement is refused during an active/establishing call. Ordinary operator
+admission still does not prove that the network accepted the change.
 
 | Object | Field | Type |
 | --- | --- | --- |
