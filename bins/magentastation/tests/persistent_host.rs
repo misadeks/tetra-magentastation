@@ -273,6 +273,85 @@ impl Client {
 }
 
 #[test]
+fn documented_host_handshake_and_command_examples_work_with_the_real_server() {
+    let fixture = Fixture::start(true);
+    fixture.connect(&["management"]).ready();
+    let document = include_str!("../../../docs/MMI_PROTOCOL.md").replace("\r\n", "\n");
+    let example = |name| -> Value {
+        let marker = format!("<!-- host:{name} -->");
+        let block = document
+            .split_once(&marker)
+            .unwrap()
+            .1
+            .trim_start()
+            .strip_prefix("```json\n")
+            .unwrap()
+            .split_once("\n```")
+            .unwrap()
+            .0;
+        serde_json::from_str(block).unwrap()
+    };
+    let stream = TcpStream::connect(("127.0.0.1", fixture.port)).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut request = format!("ws://127.0.0.1:{}/ms", fixture.port).into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("sec-websocket-protocol", "magentastation-host-v1".parse().unwrap());
+    let (mut socket, _) = tungstenite::client(request, stream).unwrap();
+    let mut hello = example("hello");
+    hello["token"] = json!(fixture.token);
+    socket.send(Message::Text(hello.to_string())).unwrap();
+    let welcome = Client::read(&mut socket);
+    let documented = example("welcome");
+    assert_eq!(
+        welcome.as_object().unwrap().keys().collect::<Vec<_>>(),
+        documented.as_object().unwrap().keys().collect::<Vec<_>>()
+    );
+    for (field, expected) in documented["capabilities"].as_object().unwrap() {
+        assert_eq!(&welcome["capabilities"][field], expected, "capability {field}");
+    }
+    let snapshot = Client::read(&mut socket);
+    assert_eq!(snapshot["type"], "snapshot");
+    assert_eq!(snapshot["sequence"], 0);
+    let mut read = example("status");
+    read["session"] = welcome["session"].clone();
+    socket.send(Message::Text(read.to_string())).unwrap();
+    loop {
+        let frame = Client::read(&mut socket);
+        if frame["type"] == "response" && frame["id"] == read["id"] {
+            assert!(frame.get("error").is_none(), "{frame}");
+            assert_eq!(frame["result"]["engine"]["state"], "ready");
+            break;
+        }
+    }
+    let mut command = example("command");
+    command["session"] = welcome["session"].clone();
+    command["args"]["lease"] = welcome["controller"]["lease"].clone();
+    command["args"]["engine_generation"] = welcome["controller"]["engine_generation"].clone();
+    socket.send(Message::Text(command.to_string())).unwrap();
+    let mut command_id = None;
+    let mut outcome = None;
+    loop {
+        let frame = Client::read(&mut socket);
+        if frame["type"] == "response" && frame["id"] == command["id"] {
+            assert!(frame.get("error").is_none(), "{frame}");
+            assert_eq!(frame["result"]["state"], "queued");
+            command_id = Some(frame["result"]["command_id"].clone());
+        } else if frame["event"] == "radio.response" {
+            outcome = Some(frame["payload"].clone());
+        }
+        if let Some(outcome) = &outcome
+            && command_id.as_ref() == Some(&outcome["command_id"])
+        {
+            assert_eq!(outcome["lease"], welcome["controller"]["lease"]);
+            let _: tetra_entities::net_control::ControlResponse = serde_json::from_value(outcome["payload"].clone()).unwrap();
+            break;
+        }
+    }
+}
+
+#[test]
 fn missing_host_hardware_keeps_drafts_and_history_available_but_blocks_save_and_radio() {
     let fixture = Fixture::start_configured(true, false, 3000, false, |_| {});
     let mut editor = fixture.connect(&["management"]);

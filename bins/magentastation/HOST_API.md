@@ -1,5 +1,12 @@
 # MagentaStation host API
 
+**Implementing an MMI or Android app? Start with the complete
+[MMI protocol contract](../../docs/MMI_PROTOCOL.md).** Its radio and
+management appendices define every JSON payload, nested TNxx field, enum,
+default, and limitation. It includes a source-derived machine-readable type
+catalog and examples checked with the actual serializers. This page is the
+short host overview, not a substitute for that contract.
+
 The host runs the editor, API, database, and shared history. The radio runs
 in a separate child process. Restarting the radio does not close the editor
 or disconnect management clients.
