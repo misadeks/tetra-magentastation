@@ -178,14 +178,20 @@ impl Worker {
     }
 
     fn store(&self) -> Result<&Store, ApiError> {
-        self.store
-            .as_ref()
-            .ok_or_else(|| ApiError::new("store_unavailable", "station storage requires explicit initialization or recovery"))
+        self.store.as_ref().ok_or_else(|| Self::storage_unavailable_error(&self.service))
     }
     fn store_mut(&mut self) -> Result<&mut Store, ApiError> {
-        self.store
-            .as_mut()
-            .ok_or_else(|| ApiError::new("store_unavailable", "station storage requires explicit initialization or recovery"))
+        self.store.as_mut().ok_or_else(|| Self::storage_unavailable_error(&self.service))
+    }
+
+    fn storage_unavailable_error(service: &Service) -> ApiError {
+        let storage = service.storage.lock().unwrap();
+        ApiError::new(
+            "store_unavailable",
+            storage["reason"]
+                .as_str()
+                .unwrap_or("station storage requires explicit initialization or recovery"),
+        )
     }
 
     fn unavailable(&mut self, error: ApiError) {

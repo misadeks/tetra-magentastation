@@ -24,7 +24,7 @@ struct Args {
     /// Export shared contacts to a new address-book JSON file.
     #[arg(long, value_name = "CONTACTS_JSON", requires = "convert_legacy")]
     contacts_output: Option<PathBuf>,
-    /// Migrate a version-1 station store offline, preserving a protected backup and receipt.
+    /// Migrate a supported older station database offline, keeping a protected backup and receipt.
     #[arg(long, value_name = "HOST_TOML", conflicts_with_all = ["config", "engine", "convert_legacy"])]
     migrate_store: Option<PathBuf>,
 }

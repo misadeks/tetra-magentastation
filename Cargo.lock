@@ -760,6 +760,7 @@ dependencies = [
  "ctrlc",
  "libc",
  "rcgen",
+ "rusqlite",
  "rustls",
  "rustls-pemfile",
  "serde",

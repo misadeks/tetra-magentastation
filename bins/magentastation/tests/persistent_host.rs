@@ -3,7 +3,7 @@ use std::{
     fs,
     io::{Read, Write},
     net::{TcpListener, TcpStream},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
     time::{Duration, Instant},
@@ -36,6 +36,17 @@ impl Fixture {
     }
 
     fn start_configured(initialized: bool, tls: bool, init_timeout_ms: u64, device: bool, edit: impl FnOnce(&mut StationDocument)) -> Self {
+        Self::start_prepared(initialized, tls, init_timeout_ms, device, edit, |_| {})
+    }
+
+    fn start_prepared(
+        initialized: bool,
+        tls: bool,
+        init_timeout_ms: u64,
+        device: bool,
+        edit: impl FnOnce(&mut StationDocument),
+        prepare: impl FnOnce(&Path),
+    ) -> Self {
         let directory = std::env::temp_dir().join(format!("magentastation-host-test-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&directory).unwrap();
         fs::create_dir(directory.join("backups")).unwrap();
@@ -116,6 +127,7 @@ init_timeout_ms = {init_timeout_ms}
             ),
         )
         .unwrap();
+        prepare(&directory);
         let child = Command::new(env!("CARGO_BIN_EXE_magentastation"))
             .arg(directory.join("config.toml"))
             .stdin(Stdio::null())
@@ -145,8 +157,7 @@ init_timeout_ms = {init_timeout_ms}
         Client::connect(self.port, roles, &self.token)
     }
     fn restart_host(&mut self) {
-        self.child.kill().unwrap();
-        self.child.wait().unwrap();
+        self.stop_host();
         self.child = Command::new(env!("CARGO_BIN_EXE_magentastation"))
             .arg(self.directory.join("config.toml"))
             .stdin(Stdio::null())
@@ -162,6 +173,12 @@ init_timeout_ms = {init_timeout_ms}
             );
             assert!(Instant::now() < deadline, "restarted host listener did not start");
             thread::sleep(Duration::from_millis(10));
+        }
+    }
+    fn stop_host(&mut self) {
+        if self.child.try_wait().unwrap().is_none() {
+            self.child.kill().unwrap();
+            self.child.wait().unwrap();
         }
     }
     fn http(&self, path: &str, authority: &str, origin: Option<&str>) -> String {
@@ -345,6 +362,289 @@ fn explicit_v1_imports_preserve_real_subscriber_and_never_adopt_imported_hardwar
     assert_eq!(
         editor.call("maintenance.export", json!({"format":"legacy_toml"}))["error"]["code"],
         "invalid_request"
+    );
+}
+
+#[test]
+fn offline_migration_preserves_station_data_and_public_json_from_supported_old_schemas() {
+    for source_version in [1, 2] {
+        let mut fixture = Fixture::start_prepared(
+            false,
+            false,
+            3000,
+            true,
+            |_| {},
+            |directory| seed_old_store(directory, source_version),
+        );
+        let binding = fs::read(fixture.directory.join("station.binding")).unwrap();
+        let mut editor = fixture.connect(&["management"]);
+        let refused = editor.call("config.read", json!({}));
+        assert_eq!(refused["error"]["code"], "store_unavailable");
+        assert!(refused["error"]["message"].as_str().unwrap().contains(&source_version.to_string()));
+        let blocked = editor.ok("host.status", json!({}));
+        assert!(blocked["storage"]["reason"].as_str().unwrap().contains(&source_version.to_string()));
+        assert_eq!(blocked["engine"]["generation"], 0);
+        assert!(blocked["engine"]["active"].is_null());
+        assert_eq!(
+            editor.call("store.initialize", json!({"document":fixture.document}))["error"]["code"],
+            "resync_required",
+            "an older database is not permission to initialize over it"
+        );
+        drop(editor);
+        fixture.stop_host();
+        let migration = Command::new(env!("CARGO_BIN_EXE_magentastation"))
+            .arg("--migrate-store")
+            .arg(fixture.directory.join("config.toml"))
+            .output()
+            .unwrap();
+        assert!(migration.status.success(), "{}", String::from_utf8_lossy(&migration.stderr));
+        assert_eq!(fs::read(fixture.directory.join("station.binding")).unwrap(), binding);
+        let receipt_paths = fs::read_dir(&fixture.directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.to_string_lossy().ends_with(".backup.receipt.json"))
+            .collect::<Vec<_>>();
+        assert_eq!(receipt_paths.len(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&receipt_paths[0]).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let receipt: Value = serde_json::from_slice(&fs::read(&receipt_paths[0]).unwrap()).unwrap();
+        assert_eq!(receipt["schema_version"], 3);
+        assert!(!receipt["warnings"].as_array().unwrap().is_empty());
+        let backup =
+            rusqlite::Connection::open_with_flags(receipt["backup"].as_str().unwrap(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert_eq!(
+            backup.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(),
+            source_version
+        );
+        assert_eq!(
+            backup
+                .query_row("SELECT body FROM address_book WHERE id='old-contact'", [], |row| row
+                    .get::<_, String>(0))
+                .unwrap(),
+            old_contact().to_string()
+        );
+        drop(backup);
+        let repeated = Command::new(env!("CARGO_BIN_EXE_magentastation"))
+            .arg("--migrate-store")
+            .arg(fixture.directory.join("config.toml"))
+            .output()
+            .unwrap();
+        assert!(!repeated.status.success(), "a current store must not be migrated again");
+        assert_eq!(
+            fs::read_dir(&fixture.directory)
+                .unwrap()
+                .filter(|entry| entry.as_ref().unwrap().file_name().to_string_lossy().ends_with(".backup"))
+                .count(),
+            1
+        );
+        fixture.restart_host();
+        let mut editor = fixture.connect(&["management"]);
+        let ready = editor.ready();
+        assert_eq!(ready["capabilities"]["document_schema"], 2);
+        let saved = editor.ok("config.read", json!({}));
+        assert_eq!(saved["revision"]["revision_id"], "old-saved");
+        assert_eq!(saved["boot_selected"]["revision_id"], "old-boot");
+        assert_eq!(saved["active"]["revision"]["revision_id"], "old-boot");
+        assert_eq!(saved["document"]["codeplug"]["networks"][0]["name"], "Saved before migration");
+        assert_eq!(editor.ok("contacts.get", json!({"id":"old-contact"}))["contact"], old_contact());
+        assert_eq!(
+            editor.ok("history.get", json!({"entity":"message","id":"old-message"}))["body"],
+            old_message()
+        );
+        let operator = editor.ok("operator.read", json!({}));
+        assert!(operator["state"]["selected_talkgroup"].is_null());
+        assert_eq!(operator["state"]["selected_contact"], "old-contact");
+        assert_eq!(operator["state"]["enabled_scanlists"], json!(["operations-scan"]));
+        let mut edited = saved["document"].clone();
+        edited["codeplug"]["networks"][0]["name"] = json!("Saved after migration");
+        let stage = editor.ok("config.stage", json!({"document":edited,"base_revision":saved["revision"]}));
+        let committed = editor.ok(
+            "config.commit",
+            json!({"stage_id":stage["stage_id"],"expected_revision":saved["revision"]}),
+        );
+        assert_ne!(committed["revision"], saved["revision"]);
+        assert_eq!(
+            editor.ok("config.apply", json!({"revision":committed["revision"]}))["state"],
+            "active"
+        );
+        assert_eq!(
+            editor.ok("host.status", json!({}))["engine"]["generation"],
+            ready["engine"]["generation"]
+        );
+        assert_eq!(
+            editor.call(
+                "config.stage",
+                json!({"document":saved["document"],"base_revision":saved["revision"]})
+            )["error"]["code"],
+            "conflict"
+        );
+        drop(editor);
+        fixture.stop_host();
+        let config_path = fixture.directory.join("config.toml");
+        let mut config = tetra_station::bootstrap::HostConfig::load(&config_path).unwrap();
+        config.radio_limits = Some(TargetProfile {
+            min_frequency_hz: 430_000_000,
+            max_frequency_hz: 439_000_000,
+            ..Default::default()
+        });
+        fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
+        fixture.restart_host();
+        let mut editor = fixture.connect(&["management"]);
+        let preserved = editor.ok("config.read", json!({}));
+        assert_eq!(preserved["revision"], committed["revision"]);
+        assert_eq!(
+            editor.ok("config.validate", json!({"document":preserved["document"]}))["valid"],
+            false
+        );
+        assert_eq!(
+            editor.call("config.apply", json!({"revision":preserved["revision"]}))["error"]["code"],
+            "validation_failed"
+        );
+        let inhibited = editor.ok("host.status", json!({}));
+        assert_eq!(inhibited["engine"]["generation"], 0);
+        assert!(inhibited["engine"]["active"].is_null());
+    }
+}
+
+fn old_contact() -> Value {
+    json!({"id":"old-contact","name":"Kept from the address book","callsign":"DISP","target":{"kind":"issi","issi":1000002}})
+}
+
+fn old_message() -> Value {
+    json!({
+        "kind":"sds_tl","peer":1000002,"destination":1000001,"group":false,
+        "mcc":901,"mnc":9999,"pid":130,"sds_reference":7,"report_status":null,
+        "payload":[65],"bit_length":8,
+        "observed":{"boot_id":"old-host","monotonic_ms":17,"utc_ms":null,"clock_quality":"unknown"}
+    })
+}
+
+fn seed_old_store(directory: &Path, version: i64) {
+    let database = rusqlite::Connection::open(directory.join("station.sqlite")).unwrap();
+    database
+        .execute_batch(include_str!("../../../crates/tetra-station/tests/fixtures/published_v2.sql"))
+        .unwrap();
+    let mut document: StationDocument = serde_json::from_str(include_str!("../../../example_config/codeplug.json")).unwrap();
+    document.codeplug.startup.choice = serde_json::from_value(json!({
+        "mode":"last_valid","fallback":{"talkgroup":"dispatch","folder":"operations","scanlist":"operations-scan"}
+    }))
+    .unwrap();
+    let target = serde_json::to_string(&TargetProfile::default()).unwrap();
+    database
+        .execute("INSERT INTO identity VALUES(1,'old-store','old-epoch',0,'old-submissions')", [])
+        .unwrap();
+    database
+        .execute(
+            "INSERT INTO revisions VALUES('old-boot',1,NULL,2,?,?)",
+            rusqlite::params![serde_json::to_string(&document).unwrap(), target],
+        )
+        .unwrap();
+    document.codeplug.networks[0].name = Some("Saved before migration".into());
+    database
+        .execute(
+            "INSERT INTO revisions VALUES('old-saved',2,'old-boot',2,?,?)",
+            rusqlite::params![serde_json::to_string(&document).unwrap(), target],
+        )
+        .unwrap();
+    database
+        .execute("INSERT INTO station_head VALUES(1,'old-saved','old-boot','old-boot')", [])
+        .unwrap();
+    database
+        .execute("INSERT INTO address_book VALUES('old-contact',7,?,0)", [old_contact().to_string()])
+        .unwrap();
+    database
+        .execute("INSERT INTO journal VALUES(7,'contact','old-contact',7,'upsert')", [])
+        .unwrap();
+    database
+        .execute(
+            "INSERT INTO operator_state VALUES(1,4,?)",
+            [json!({
+                "selected_talkgroup":null,"selected_contact":"old-contact","selected_folder":"operations",
+                "enabled_scanlists":["operations-scan"],"manual_talkgroups":[],"selection_mode":"automatic"
+            })
+            .to_string()],
+        )
+        .unwrap();
+    database
+        .execute("INSERT INTO journal VALUES(8,'operator','operator',4,'upsert')", [])
+        .unwrap();
+    database
+        .execute(
+            "INSERT INTO messages VALUES(1,'old-message',2,'incoming',?,1,0)",
+            [old_message().to_string()],
+        )
+        .unwrap();
+    database
+        .execute("INSERT INTO journal VALUES(9,'message','old-message',2,'upsert')", [])
+        .unwrap();
+    if version == 1 {
+        database
+            .execute(
+                "UPDATE operator_state SET body=json_set(body,'$.resume_on_cold_boot',json('true'))",
+                [],
+            )
+            .unwrap();
+        database.pragma_update(None, "foreign_keys", false).unwrap();
+        database
+            .execute_batch(include_str!("../../../crates/tetra-station/tests/fixtures/relational_v1.sql"))
+            .unwrap();
+    }
+    fs::write(
+        directory.join("station.binding"),
+        json!({"store_id":"old-store","recovery_epoch":"old-epoch","state":"ready"}).to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn unsupported_database_schema_keeps_management_available_without_replacing_data() {
+    let mut original = Vec::new();
+    let mut fixture = Fixture::start_prepared(
+        true,
+        false,
+        3000,
+        true,
+        |_| {},
+        |directory| {
+            let database = rusqlite::Connection::open(directory.join("station.sqlite")).unwrap();
+            database.pragma_update(None, "user_version", 999).unwrap();
+            drop(database);
+            original = fs::read(directory.join("station.sqlite")).unwrap();
+        },
+    );
+    let mut editor = fixture.connect(&["management"]);
+    let refused = editor.call("config.read", json!({}));
+    assert_eq!(refused["error"]["code"], "store_unavailable");
+    assert!(refused["error"]["message"].as_str().unwrap().contains("999"));
+    let status = editor.ok("host.status", json!({}));
+    assert_eq!(status["storage"]["state"], "unavailable");
+    assert!(status["storage"]["reason"].as_str().unwrap().contains("999"));
+    assert_eq!(status["engine"]["generation"], 0);
+    assert!(status["engine"]["active"].is_null());
+    editor.ok("host.bootstrap", json!({}));
+    assert_eq!(
+        editor.call("store.initialize", json!({"document":fixture.document}))["error"]["code"],
+        "resync_required",
+        "an unsupported database is not permission to initialize over it"
+    );
+    drop(editor);
+    fixture.stop_host();
+    assert_eq!(fs::read(fixture.directory.join("station.sqlite")).unwrap(), original);
+    let result = Command::new(env!("CARGO_BIN_EXE_magentastation"))
+        .arg("--migrate-store")
+        .arg(fixture.directory.join("config.toml"))
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("999"));
+    assert_eq!(fs::read(fixture.directory.join("station.sqlite")).unwrap(), original);
+    assert!(
+        !fs::read_dir(&fixture.directory)
+            .unwrap()
+            .any(|entry| entry.unwrap().file_name().to_string_lossy().contains(".backup"))
     );
 }
 

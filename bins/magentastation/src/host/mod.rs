@@ -84,10 +84,11 @@ pub fn migrate_store(path: &std::path::Path) -> Result<(), String> {
     if TcpStream::connect_timeout(&SocketAddr::new(bind, config.management.port), Duration::from_millis(250)).is_ok() {
         return Err("configured management listener is live; stop the host before offline store migration".into());
     }
+    let default_target = tetra_station::TargetProfile::default();
     let migration = tetra_station::Store::migrate_v1(
         &config.storage.database,
         &config.storage.binding,
-        &tetra_station::TargetProfile::default(),
+        config.radio_limits.as_ref().unwrap_or(&default_target),
     )
     .map_err(|error| error.to_string())?;
     let mut receipt_name = migration.backup.as_os_str().to_os_string();
@@ -105,7 +106,7 @@ pub fn migrate_store(path: &std::path::Path) -> Result<(), String> {
         serde_json::to_writer_pretty(
             &mut receipt,
             &serde_json::json!({
-                "schema_version":2,"backup":migration.backup,
+                "schema_version":tetra_station::store::SCHEMA_VERSION,"backup":migration.backup,
                 "legacy_devices":migration.legacy_devices,"warnings":migration.warnings
             }),
         )?;

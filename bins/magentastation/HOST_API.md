@@ -8,8 +8,10 @@ Host TOML version 1 holds the database paths, listener, access rules, logging,
 and SDR settings. Relative paths start at the TOML file's directory. SDR
 settings belong in `[device]` and `[device.soapysdr]`.
 
-The database holds version-2 `StationDocument` programming, shared contacts,
-operator choices and history. Programming does not contain SDR settings or passwords.
+The database holds radio programming, shared contacts, operator choices and
+history in relational tables with typed columns. The API still reads and
+writes version-2 `StationDocument` JSON; clients do not open SQLite or need to
+know its table layout. Programming does not contain SDR settings or passwords.
 If the database cannot be opened, management stays available and the radio
 stays off. Missing hardware settings also keep the radio off; the host never
 picks a default device.
@@ -376,11 +378,29 @@ adopting that hardware. Interrupted work uses
 automatically. An unavailable database alone is not evidence of first use
 and must not be presented as an invitation to reset it.
 
-`--migrate-store HOST_TOML` runs offline. It refuses a live configured listener
-and respects SQLite writer exclusion. It keeps a SQLite-aware backup and a
-new protected JSON receipt with old hardware settings and warnings. It does
-not start the radio or select hardware. If writing the receipt fails, the
-error names the recoverable backup.
+Database schema 3 is separate from document version 2 and host protocol
+version 1. Normal startup refuses older or newer unsupported database schemas
+and keeps management available with the radio off. It never resets an old
+database to make it open.
+
+`--migrate-store HOST_TOML` explicitly migrates supported schema-1 and schema-2
+databases to schema 3. Stop the host first. The command refuses a live
+configured listener and respects SQLite writer exclusion. It keeps a
+SQLite-aware backup in the source format and a new protected JSON receipt.
+The receipt identifies the destination schema and keeps any extracted old
+hardware settings and migration warnings. Existing versions keep their stored
+limits. For schema-1 data that has no stored profile, the configured
+`radio_limits` profile supplies the missing metadata. Migration checks that
+the old data is valid but does not discard historical programming because
+today's hardware has different limits. Save, Apply, and startup still check
+the selected programming against the current host limits.
+This command does not start the radio, adopt hardware, or change the public
+JSON formats. If writing the receipt fails, the error names the recoverable
+backup.
+
+Older software must not open the migrated file. For a software rollback, stop
+the host and use the preserved pre-migration backup with the matching older
+software and binding. Data written after migration is not in that backup.
 
 Configure persistent local storage for database, binding, and backups. The
 host never falls back to a temporary/default database. Protect these files,
