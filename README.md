@@ -57,7 +57,7 @@ acquisition data, device setup and trusted limits. Do not copy example
 identity/frequency values into a real deployment. RF needs authorization.
 
 The native MMI is a separate consumer. This repository provides its
-[integration contract](bins/magentastation/HOST_API.md) and a
+[complete MMI contract](docs/MMI_PROTOCOL.md) and a
 [read-only reference client](examples/ms-interface/README.md), not native-app
 changes. Old radio TOML/interfaces remain an explicit
 [compatibility runtime](examples/ms-interface/LEGACY_PROTOCOL.md), not the
@@ -96,6 +96,7 @@ codeplug validation and SQLite storage. Portable cores do not depend on it.
 - [MS architecture and limitations](docs/MS_MODE.md)
 - [Control, telemetry, provisioning and speech interface](examples/ms-interface/README.md)
 - [Persistent host API and native-client contract](bins/magentastation/HOST_API.md)
+- [Complete Android MMI wire contract and TNxx message definitions](docs/MMI_PROTOCOL.md)
 - [mDNS discovery for Android and PC clients](docs/MS_DISCOVERY.md)
 - [ETSI user-SAP catalog and implementation coverage](docs/MS_USER_SAP.md)
 - [Portable Rust/C integration and memory budgets](docs/PORTABLE_MS.md)

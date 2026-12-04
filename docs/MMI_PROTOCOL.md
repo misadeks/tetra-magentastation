@@ -207,11 +207,11 @@ in this event sequence.
 | `configuration` | change hint: `{saved:RevisionToken}` or current `Status`; refetch `config.read`/status |
 | `engine` | lifecycle hint, e.g. `{state,engine_generation,active}` or `{state:"interrupted",engine_generation,reason}`; early failures may be `{state:"fault",reason}` |
 | `engine.fallback` | `Activation` on an automatic last-good attempt, or `{error:ApiError}` |
-| `history` | `{head:ChangeCursor}` or `{gap:true,reason:string}` |
+| `history` | `{head:ChangeCursor}`, `{gap:true,reason:string}`, or `{gap:true,known_dropped:u64}` |
 | `contacts.changed` | `{scope:AddressBookScope,id:string,version:u64,deleted:boolean}` |
 | `controller.revoked` | `{lease:u64,reason:string}` |
 | `messages.rejected` | `{id:string,reason:string,state:"admission_rejected"}` |
-| `radio.response` | `{command_id:string,engine_generation:u64,lease:u64,payload:ControlResponse}` or `{command_id,engine_generation,error:string}` |
+| `radio.response` | `{command_id:string,engine_generation:u64,lease:u64,payload:ControlResponse}` or `{command_id:string,engine_generation:u64,error:{code:string,message:string}}` |
 | `radio.operation` | `{engine_generation:u64,operation_id:string?,outcome:OperatorOutcome}` |
 | `radio.event` | `{engine_generation:u64,payload:ServerFrame}` |
 
@@ -220,6 +220,17 @@ state if needed. If sequence continuity is lost, close/reconnect for a fresh
 snapshot. There is no replay/resnapshot RPC for the ephemeral event stream.
 Durable history uses separate database cursors. Use them after every
 reconnect, even when no event gap was observed.
+
+The asynchronous radio rejection has no `lease` field. Correlate its command
+ID and generation with the pending command and that command's captured lease;
+do not attach it to a new lease.
+
+For example (the code is illustrative; handle it as an extensible string):
+
+<!-- host:radio-error -->
+```json
+{"type":"event","sequence":1,"event":"radio.response","payload":{"command_id":"command-uuid","engine_generation":1,"error":{"code":"command_rejected","message":"engine rejected command or outcome is unknown"}}}
+```
 
 `radio.event.payload` is an object tagged with its own `"type"`, normally
 `"event"` with a nested externally tagged `TelemetryEvent`. Its inner

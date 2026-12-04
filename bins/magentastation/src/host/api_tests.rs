@@ -3,6 +3,59 @@ use tetra_station::bootstrap::*;
 use tetra_station::compile;
 
 #[test]
+fn documented_async_radio_rejection_matches_the_actual_event() {
+    let config: HostConfig = toml::from_str(include_str!("../../../../example_config/host.toml")).unwrap();
+    let running = Arc::new(AtomicBool::new(true));
+    let (supervisor, _, _, thread) =
+        super::super::supervisor::Supervisor::spawn("contract-test".into(), running.clone(), 0, 1, 1000, Default::default());
+    let (requests, _) = crossbeam_channel::bounded(1);
+    let service = Service::new("contract-test".into(), supervisor, requests, &config.storage.database);
+    let (output, received) = crossbeam_channel::bounded(4);
+    let (speech, _) = crossbeam_channel::bounded(1);
+    service
+        .add(
+            "session".into(),
+            super::super::service::Peer::new(std::collections::HashSet::new(), output, speech, Arc::new(AtomicBool::new(false))),
+        )
+        .unwrap();
+    service.bootstrap("session").unwrap();
+    let mut worker = Worker {
+        config,
+        store: None,
+        service,
+        stages: HashMap::new(),
+        target: TargetProfile::default(),
+        history: Default::default(),
+        current_intent: None,
+        minimum_engine_generation: 0,
+        fallback_attempted: false,
+        recording_generation_ready: None,
+    };
+    worker.notice(Notice::Event {
+        generation: 1,
+        event: ipc::FromEngine::Rejected {
+            id: "session:command-uuid".into(),
+            code: "command_rejected".into(),
+        },
+    });
+    let guide = include_str!("../../../../docs/MMI_PROTOCOL.md").replace("\r\n", "\n");
+    let literal = guide
+        .split_once("<!-- host:radio-error -->")
+        .unwrap()
+        .1
+        .trim_start()
+        .strip_prefix("```json\n")
+        .unwrap()
+        .split_once("\n```")
+        .unwrap()
+        .0;
+    let documented: Value = serde_json::from_str(literal).unwrap();
+    assert_eq!(received.recv_timeout(Duration::from_secs(1)).unwrap(), documented);
+    running.store(false, Ordering::Release);
+    thread.join().unwrap();
+}
+
+#[test]
 fn child_acknowledgement_waits_for_the_host_to_save_initial_operator_choices() {
     let directory = std::env::temp_dir().join(format!("station-ready-order-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&directory).unwrap();
