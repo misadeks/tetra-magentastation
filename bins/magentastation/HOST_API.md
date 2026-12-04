@@ -164,6 +164,8 @@ another revision.
 `active` requires a running radio that acknowledged startup. `last_good`
 records a previous successful selection; it does not mean the radio is
 running now.
+The host publishes `ready` only after saving its initial operator choices and
+finishing the selected revision's startup work.
 
 Validation uses the configured host hardware and target safety limits.
 With no hardware configured, the editor can read programming and keep a draft,

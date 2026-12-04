@@ -340,7 +340,7 @@ impl Worker {
         match notice {
             Notice::Ready { target, generation } => {
                 let live = self.service.supervisor.snapshot();
-                if live.generation != generation || live.state != "ready" {
+                if live.generation != generation || live.state != "starting" {
                     return;
                 }
                 let result = (|| {
@@ -356,7 +356,7 @@ impl Worker {
                     }
                     self.store_mut()?.pin_engine_revision(Some(&revision)).map_err(storage_error)?;
                     let selection = ApplySelection {
-                        operation_id: target.operation_id,
+                        operation_id: target.operation_id.clone(),
                         revision,
                     };
                     self.store_mut()?.record_initialized(&selection).map_err(storage_error)?;
@@ -365,12 +365,13 @@ impl Worker {
                 if let Err(error) = result {
                     self.unavailable(error);
                 } else {
-                    self.recording_generation_ready = Some(generation);
                     self.refresh_storage();
-                    self.service.broadcast(
-                        "engine",
-                        json!({"state":"ready","engine_generation":generation,"active":self.service.supervisor.snapshot().active}),
-                    );
+                    let Some(active) = self.service.supervisor.publish_ready(&target, generation) else {
+                        return;
+                    };
+                    self.recording_generation_ready = Some(generation);
+                    self.service
+                        .broadcast("engine", json!({"state":"ready","engine_generation":generation,"active":active}));
                     self.service.broadcast("configuration", self.service.status());
                 }
             }

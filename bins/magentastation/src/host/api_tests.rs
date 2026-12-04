@@ -3,6 +3,67 @@ use tetra_station::bootstrap::*;
 use tetra_station::compile;
 
 #[test]
+fn child_acknowledgement_waits_for_the_host_to_save_initial_operator_choices() {
+    let directory = std::env::temp_dir().join(format!("station-ready-order-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&directory).unwrap();
+    let mut config: HostConfig = toml::from_str(include_str!("../../../../example_config/host.toml")).unwrap();
+    config.storage.database = directory.join("station.sqlite");
+    config.storage.binding = directory.join("station.binding");
+    let document: StationDocument = serde_json::from_str(include_str!("../../../../example_config/codeplug.json")).unwrap();
+    let mut store = Store::initialize(
+        &config.storage.database,
+        &config.storage.binding,
+        &document,
+        &TargetProfile::default(),
+    )
+    .unwrap();
+    let revision = store.heads().unwrap().boot_selected;
+    let selection = store.select_apply(&revision, "startup-order").unwrap();
+    let running = Arc::new(AtomicBool::new(true));
+    let (supervisor, _, _, thread) =
+        super::super::supervisor::Supervisor::spawn("test-host".into(), running.clone(), 0, 1, 1000, Default::default());
+    let (requests, _) = crossbeam_channel::bounded(1);
+    let service = Service::new("test-host".into(), supervisor, requests, &config.storage.database);
+    let mut worker = Worker {
+        config,
+        store: Some(store),
+        service,
+        stages: HashMap::new(),
+        target: TargetProfile::default(),
+        history: Default::default(),
+        current_intent: None,
+        minimum_engine_generation: 0,
+        fallback_attempted: false,
+        recording_generation_ready: None,
+    };
+    let (target, intent) = worker.target(&revision, selection.operation_id).unwrap();
+    worker.current_intent = Some(intent);
+    {
+        let mut engine = worker.service.supervisor.state.lock().unwrap();
+        engine.state = "starting".into();
+        engine.generation = 7;
+        engine.applying = Some(json!({"revision":revision,"operation_id":target.operation_id}));
+    }
+    let (notices, ready) = crossbeam_channel::bounded(1);
+    super::super::supervisor::notify_ready(&worker.service.supervisor.state, &target, 7, "None", &notices).unwrap();
+    assert_eq!(worker.service.status()["engine"]["state"], "starting");
+    assert!(worker.service.status()["engine"]["active"].is_null());
+    assert!(worker.shared_request("operator.read", json!({})).unwrap()["state"]["selected_talkgroup"].is_null());
+    worker.notice(ready.try_recv().unwrap());
+    assert_eq!(worker.service.status()["engine"]["state"], "ready");
+    assert_eq!(
+        worker.shared_request("operator.read", json!({})).unwrap()["state"]["selected_talkgroup"],
+        "dispatch"
+    );
+    assert_eq!(worker.store().unwrap().heads().unwrap().last_good, Some(revision));
+    assert!(worker.store().unwrap().applying().unwrap().is_none());
+    running.store(false, Ordering::Release);
+    thread.join().unwrap();
+    drop(worker);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn metadata_apply_during_active_call_never_requests_radio_shutdown() {
     let directory = std::env::temp_dir().join(format!("station-metadata-call-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&directory).unwrap();

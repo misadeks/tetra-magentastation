@@ -122,6 +122,7 @@ struct Process {
     speech_stream: TcpStream,
     stopping_at: Option<Instant>,
     started_at: Instant,
+    child_ready: bool,
     stop_admission: Option<(String, Sender<Result<(), String>>)>,
     intents: std::collections::HashMap<String, PendingIntent>,
 }
@@ -129,6 +130,27 @@ struct Process {
 struct PendingIntent {
     response: Sender<Result<(), String>>,
     intent: tetra_entities::net_control::channel::HostOperatorIntent,
+}
+
+pub(super) fn notify_ready(
+    state: &Mutex<EngineState>,
+    target: &Target,
+    generation: u64,
+    backend: &str,
+    notices: &Sender<Notice>,
+) -> Result<(), String> {
+    let mut snapshot = state.lock().unwrap();
+    if snapshot.generation != generation || snapshot.state != "starting" {
+        return Err("radio startup reply is no longer current".into());
+    }
+    snapshot.backend = Some(backend.into());
+    drop(snapshot);
+    notices
+        .try_send(Notice::Ready {
+            target: target.clone(),
+            generation,
+        })
+        .map_err(|_| "host recorder unavailable at engine initialization".into())
 }
 
 impl Drop for Process {
@@ -303,6 +325,7 @@ fn spawn(
         speech_stream: voice,
         stopping_at: None,
         started_at: Instant::now(),
+        child_ready: false,
         stop_admission: None,
         intents: Default::default(),
     })
@@ -352,6 +375,7 @@ impl Supervisor {
                             let _ = process.writer.try_send(ToEngine::Controller { lease: 0 });
                             let _ = process.writer.try_send(ToEngine::Stop);
                             process.stopping_at = Some(Instant::now());
+                            state.lock().unwrap().state = "stopping".into();
                         }
                     } else {
                         break;
@@ -522,30 +546,13 @@ impl Supervisor {
                         match &event {
                             FromEngine::Ready { backend, identity }
                                 if process.stopping_at.is_none()
+                                    && !process.child_ready
                                     && identity.revision == process.target.revision
                                     && identity.operation_id == process.target.operation_id =>
                             {
-                                let mut snapshot = state.lock().unwrap();
-                                snapshot.state = "ready".into();
-                                snapshot.backend = Some(backend.clone());
-                                snapshot.reason = None;
-                                snapshot.active = Some(json!({
-                                    "revision":process.target.revision,"engine_loaded_revision":process.target.revision,
-                                    "engine_generation":generation,
-                                    "initialized_ms":ipc::monotonic_ms()
-                                }));
-                                snapshot.last_active = snapshot.active.clone();
-                                snapshot.loaded_settings = Some(Arc::new(process.target.settings.clone()));
-                                snapshot.warnings = process.target.warnings.clone();
-                                snapshot.applying = None;
-                                if notices
-                                    .try_send(Notice::Ready {
-                                        target: process.target.clone(),
-                                        generation,
-                                    })
-                                    .is_err()
-                                {
-                                    ended = Some("host recorder unavailable at engine initialization".into());
+                                process.child_ready = true;
+                                if let Err(reason) = notify_ready(&state, &process.target, generation, backend, &notices) {
+                                    ended = Some(reason);
                                 }
                             }
                             FromEngine::Frame {
@@ -617,9 +624,7 @@ impl Supervisor {
                         if stopped.elapsed() > Duration::from_secs(2) {
                             ended = Some("bounded engine shutdown deadline".into());
                         }
-                    } else if state.lock().unwrap().state == "starting"
-                        && process.started_at.elapsed() > Duration::from_millis(init_timeout_ms)
-                    {
+                    } else if !process.child_ready && process.started_at.elapsed() > Duration::from_millis(init_timeout_ms) {
                         ended = Some("engine initialization deadline expired".into());
                     }
                     match process.child.try_wait() {
@@ -724,6 +729,30 @@ impl Supervisor {
 
     pub fn snapshot(&self) -> EngineState {
         self.state.lock().unwrap().clone()
+    }
+
+    pub fn publish_ready(&self, target: &Target, generation: u64) -> Option<Value> {
+        let mut snapshot = self.state.lock().unwrap();
+        if snapshot.generation != generation
+            || snapshot.state != "starting"
+            || !snapshot.applying.as_ref().is_some_and(|applying| {
+                applying["operation_id"].as_str() == Some(target.operation_id.as_str()) && applying["revision"] == target.revision
+            })
+        {
+            return None;
+        }
+        let active = json!({
+            "revision":target.revision,"engine_loaded_revision":target.revision,
+            "engine_generation":generation,"initialized_ms":ipc::monotonic_ms()
+        });
+        snapshot.active = Some(active.clone());
+        snapshot.last_active = snapshot.active.clone();
+        snapshot.loaded_settings = Some(Arc::new(target.settings.clone()));
+        snapshot.warnings = target.warnings.clone();
+        snapshot.reason = None;
+        snapshot.applying = None;
+        snapshot.state = "ready".into();
+        Some(active)
     }
 
     pub fn start(&self, target: Target) -> Result<(), String> {
