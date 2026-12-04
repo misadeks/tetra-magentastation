@@ -74,11 +74,15 @@ always a fallback; do not add a custom UDP discovery protocol.
 a service has a familiar instance name. Verify the trusted endpoint and TLS
 certificate first. Preserve normal certificate/name checks, including when
 connecting through a resolved IP with a separate TLS hostname. Do not install
-a trust-all verifier. Plaintext is accepted only for an explicitly configured
-loopback listener; it is not permission to expose credentials over a local
-network or an unprotected forwarding service.
-Reject a network advertisement asking you to send credentials over plaintext;
-the `tls` hint does not override the endpoint's configured trust policy.
+a trust-all verifier. Plaintext is allowed on loopback or through the host's
+default-false `allow_insecure_http` option on a concrete private/link-local bind.
+The latter still requires a token, but exposes credentials and all traffic.
+It is for an explicitly selected trusted private-link deployment, not an
+automatic fallback or an unprotected forwarding service.
+Reject plaintext advertisements unless the user has configured that exact
+HTTP deployment. The `tls` hint does not authorize a downgrade or credential
+reuse. Native Android clients also need an appropriate narrowly scoped
+cleartext-network policy when supporting this explicit mode.
 
 Use `wss://<trusted-authority>/ms` for network access. The host checks exact
 HTTP authority, then Origin if present. A native client may omit Origin;

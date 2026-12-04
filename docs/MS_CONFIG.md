@@ -34,6 +34,7 @@ Paths are relative to that file. Unknown settings are rejected.
 | `management.served_authorities` | Exact allowed Host names/addresses, with ports where needed |
 | `management.allowed_origins` | Allowed browser origins |
 | `management.token_file` | Protected credential file |
+| `management.allow_insecure_http` | Default false; explicit plaintext opt-in on a concrete private/link-local bind, still with credentials |
 | `management.tls` | Certificate and private-key file paths |
 | `management.discovery` | mDNS enabled/name and optional advertised authority; loopback is not advertised |
 | `logging.filter`, `directory` | Log level/filter and optional file directory |
@@ -47,9 +48,15 @@ available, but the radio stays off. Use explicit `backend = "None"` for
 offline work. Real SDR operation also needs valid host-owned radio limits.
 Those are configured limits, not a claim that hardware has been measured.
 
-The listener defaults to loopback. Non-loopback access needs real TLS,
+The listener defaults to loopback. Non-loopback access requires TLS by default,
 credentials, and matching authority/origin settings. Clients must verify the
-certificate. Never disable verification to make a connection work.
+certificate, not disable verification to make a connection work.
+
+An isolated private deployment can explicitly set `allow_insecure_http = true`
+and omit TLS only with a concrete private or link-local bind. Wildcard and public
+plaintext binds remain rejected, and the token is still required. HTTP exposes
+credentials and traffic; a private address alone does not establish a trusted
+link. See the [host API](../bins/magentastation/HOST_API.md) for the exact option.
 
 The host can advertise `_magentastation._tcp.local.` for Android/PC discovery.
 It publishes endpoint metadata only; existing TLS, token, authority and role

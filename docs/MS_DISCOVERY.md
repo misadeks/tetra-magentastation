@@ -24,8 +24,9 @@ The SRV port is the actual API listener port. TXT values are UTF-8 strings:
 
 No token, certificate key, subscriber identity, contact or radio programming
 is advertised. There is no persistent station ID in this discovery version.
-Existing non-loopback validation still requires TLS, so ordinary network
-advertisements use `tls=1`; discovery does not create a plaintext opt-out.
+Existing non-loopback validation requires TLS by default. A host explicitly
+configured with `allow_insecure_http` on a concrete private/link-local bind can
+advertise `tls=0`. Discovery itself never enables that option.
 The instance name is a display hint and may change to resolve a name conflict.
 An authenticated snapshot supplies the store identity when storage is ready.
 
@@ -83,6 +84,9 @@ Discovery data is unauthenticated. Do not send a saved token just because a
 service claims a familiar name, address or ID. Do not automatically transfer
 credentials to a new authority or bypass certificate/hostname checks.
 The SRV resolver hostname alone is not a trusted TLS identity.
+Do not downgrade to HTTP because a TXT record says `tls=0`; only an explicitly
+configured trusted private-link client profile may use that mode. It is not
+encrypted and does not authenticate the server.
 
 Android applications must handle the applicable local-network permissions.
 They must not require Internet validation for the local USB connection.

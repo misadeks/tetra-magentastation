@@ -15,6 +15,8 @@ binding = "station-data/station.binding.json"
 bind = "127.0.0.1"
 port = 9100
 editor_enabled = true
+# Keep false for encrypted remote access; private-link HTTP requires explicit opt-in.
+# allow_insecure_http = false
 served_authorities = ["127.0.0.1:9100", "localhost:9100"]
 allowed_origins = ["http://127.0.0.1:9100", "http://localhost:9100"]
 token_file = "station-data/management.token"
@@ -25,7 +27,7 @@ token_file = "station-data/management.token"
 # name = "MagentaStation"
 # authority must already be present in management.served_authorities.
 
-# Non-loopback access requires actual TLS and an explicitly trusted authority.
+# Non-loopback access requires TLS by default and an explicitly trusted authority.
 # [management.tls]
 # certificate_file = "station-data/server.crt"
 # private_key_file = "station-data/server.key"
