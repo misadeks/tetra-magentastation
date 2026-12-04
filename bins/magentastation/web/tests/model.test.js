@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   Draft, clone, sameRevision, newRecord, referencesTo, parseField, ordered, sameDocument,
-  folderMembers, moveTalkgroups, reorderTalkgroups, removeFolderKeepingTalkgroups, recordFields,
+  folderMembers, moveTalkgroups, placeTalkgroups, reorderTalkgroups, removeFolderKeepingTalkgroups, recordFields,
   DOCUMENT_VERSION, singletonFields, startupHome, setStartupMode, referenceOptions,
 } from "../model.js";
 import { fixtureDocument, token } from "./station-fixture.js";
@@ -114,6 +114,41 @@ test("removing a folder explicitly keeps all talkgroups in Unfiled without delet
   assert.equal(document.codeplug.talkgroups[0].folder, null);
   assert.equal(document.codeplug.talkgroups[0].id, id);
   assert.deepEqual(document.codeplug.scanlists[0].talkgroups, [id]);
+});
+
+test("dropping talkgroups reorders their folder and preserves group references", () => {
+  const document = fixtureDocument();
+  const original = document.codeplug.talkgroups[0];
+  document.codeplug.talkgroups.push(
+    { ...clone(original), id: "two", gssi: 102, order: 10 },
+    { ...clone(original), id: "three", gssi: 103, order: 20 },
+  );
+  assert.equal(placeTalkgroups(document, ["three"], "work", "group"), true);
+  assert.deepEqual(folderMembers(document, "work").map((row) => row.id), ["three", "group", "two"]);
+  assert.equal(placeTalkgroups(document, ["three", "group"], "work"), true);
+  assert.deepEqual(folderMembers(document, "work").map((row) => row.id), ["two", "three", "group"]);
+  assert.deepEqual(document.codeplug.scanlists[0].talkgroups, ["group"]);
+  assert.equal(document.codeplug.talkgroups[0], original);
+  assert.equal(placeTalkgroups(document, ["group"], "work", "group"), false);
+});
+
+test("dropping across folders inserts before the target and rejects stale drops atomically", () => {
+  const document = fixtureDocument();
+  const original = document.codeplug.talkgroups[0];
+  document.codeplug.folders.push({ id: "other", name: "Other", order: 10 });
+  document.codeplug.talkgroups.push({ ...clone(original), id: "target", gssi: 102, folder: "other" });
+  assert.equal(placeTalkgroups(document, ["group"], "other", "target"), true);
+  assert.deepEqual(folderMembers(document, "other").map((row) => row.id), ["group", "target"]);
+  const before = clone(document);
+  for (const [ids, folder, target] of [
+    [["group"], undefined, null], [["group"], "missing", null],
+    [["group", "group"], "other", null], [["missing"], "other", null], [["group"], "work", "target"],
+  ]) {
+    assert.throws(() => placeTalkgroups(document, ids, folder, target));
+    assert.deepEqual(document, before);
+  }
+  assert.equal(placeTalkgroups(document, ["group"], null), true);
+  assert.equal(document.codeplug.talkgroups[0].folder, null);
 });
 
 test("document equality ignores object key order, not ordered list changes", () => {

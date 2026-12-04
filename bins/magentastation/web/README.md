@@ -13,6 +13,8 @@ browser or operating system; this page cannot bypass certificate errors.
 
 The editor opens **saved programming**, which may differ from the running
 radio. Edits stay in a local draft until you choose **Write to station**.
+Station pages and codeplug sections share the sidebar. Programming **Undo**
+and **Write to station** stay in the header; Contacts keeps its separate Save.
 The station checks the draft, saves a new version, then applies that exact
 version. Changes that need a radio restart get a warning first. An active call
 can prevent Apply; the browser never forces a call to end.
@@ -26,6 +28,9 @@ Talkgroups opens first. Choose a folder, then edit names and GSSIs in place.
 **Add existing** moves a group without copying it. Moving or renaming keeps
 scanlist references intact. Removing a group from a folder puts it in Unfiled;
 deleting a folder keeps its groups. **Undo** restores local edits.
+Drag the grip to another folder or Unfiled, onto a row to insert before it,
+or into the list's remaining space to move to the end. On touch screens use
+the selection Move and Move up/down actions instead.
 Folder search and group search are separate. Enter opens a folder result,
 Up/Down moves through results, Escape clears the search, and Ctrl/Cmd+K focuses
 folder search. Smaller screens use **Sections** instead of the sidebar.

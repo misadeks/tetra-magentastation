@@ -218,6 +218,28 @@ export function reorderTalkgroups(document, folderId, ids, direction) {
   rows.forEach((group, index) => { group.order = index * 10; });
 }
 
+export function placeTalkgroups(document, ids, folderId, beforeId = null) {
+  if (folderId === undefined) throw new Error("Open a folder or Unfiled before reordering.");
+  if (folderId !== null && !document.codeplug.folders.some((folder) => folder.id === folderId)) {
+    throw new Error("The destination folder no longer exists.");
+  }
+  const selected = new Set(ids);
+  const moving = folderMembers(document).filter((group) => selected.has(group.id));
+  if (selected.size !== ids.length || moving.length !== selected.size) {
+    throw new Error("The talkgroup selection changed. Select the groups again.");
+  }
+  if (!moving.length || selected.has(beforeId)) return false;
+  const previous = folderMembers(document, folderId);
+  const remaining = previous.filter((group) => !selected.has(group.id));
+  const index = beforeId === null ? remaining.length : remaining.findIndex((group) => group.id === beforeId);
+  if (index < 0) throw new Error("The drop destination changed. Try again.");
+  const next = [...remaining.slice(0, index), ...moving, ...remaining.slice(index)];
+  if (previous.length === next.length && previous.every((group, position) => group.id === next[position].id)) return false;
+  for (const group of moving) group.folder = folderId;
+  next.forEach((group, position) => { group.order = position * 10; });
+  return true;
+}
+
 export function removeFolderKeepingTalkgroups(document, folderId) {
   const index = document.codeplug.folders.findIndex((folder) => folder.id === folderId);
   if (index < 0) throw new Error("The folder no longer exists.");

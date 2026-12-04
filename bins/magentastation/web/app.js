@@ -3,7 +3,7 @@ import { AddressBook } from "./contacts.js";
 import {
   Draft, clone, domains, getPath, setPath, recordFields, singletonFields,
   newRecord, ordered, referencesTo, parseField, sameRevision, revisionLabel, revisionDetail,
-  sameDocument, folderMembers, moveTalkgroups, reorderTalkgroups, removeFolderKeepingTalkgroups,
+  sameDocument, folderMembers, moveTalkgroups, placeTalkgroups, reorderTalkgroups, removeFolderKeepingTalkgroups,
   DOCUMENT_VERSION, startupHome, setStartupMode, referenceOptions,
 } from "./model.js";
 
@@ -43,7 +43,7 @@ const addressBook = new AddressBook(api, {
 
 function focusMainContent() {
   $("#main").focus({ preventScroll: true });
-  window.scrollTo(0, 0);
+  $("#main").scrollTop = 0;
 }
 function closeSections(returnFocus = true) {
   returnSectionFocus = returnFocus;
@@ -54,7 +54,8 @@ function closeSections(returnFocus = true) {
 function syncSectionNavigation() {
   const sidebar = $("#section-sidebar");
   const toggle = $("#section-toggle");
-  const menu = $("#module-list");
+  const menu = $("#section-menu");
+  $("#program-actions").hidden = state.locked || state.area !== "programming" || ["contacts", "device"].includes(state.domain);
   sidebar.hidden = state.locked || sectionMedia.matches;
   toggle.hidden = state.locked || !sectionMedia.matches;
   const destination = sectionMedia.matches ? $("#section-drawer-content") : sidebar;
@@ -70,7 +71,7 @@ function el(tag, attrs = {}, ...children) {
     if (name === "className") node.className = value;
     else if (name === "text") node.textContent = value;
     else if (name.startsWith("on")) node.addEventListener(name.slice(2).toLowerCase(), value);
-    else if (name === "checked" || name === "disabled" || name === "readOnly") node[name] = value;
+    else if (["checked", "disabled", "readOnly", "draggable"].includes(name)) node[name] = value;
     else node.setAttribute(name, value === true ? "" : value);
   }
   for (const child of children.flat(Infinity)) {
@@ -111,7 +112,7 @@ function showError(error) {
 }
 function heading(title, description, actions = []) {
   return el("div", { className: "section-heading" },
-    el("div", {}, el("h1", {}, title), el("p", {}, description)),
+    el("div", {}, el("h1", {}, title), description ? el("p", {}, description) : null),
     actions.length ? el("div", { className: "actions" }, actions) : null);
 }
 function surface(title, description, children, actions = [], className = "") {
@@ -743,12 +744,40 @@ function pickerKeys(event, list, index) {
     : Math.max(0, Math.min(controls.length - 1, index + (event.key === "ArrowUp" ? -1 : 1)));
   controls[next]?.focus();
 }
-function moveSelection(ids, destination) {
+function moveSelection(ids, destination, beforeId = undefined) {
   try {
-    remember(); moveTalkgroups(draft.document, ids, destination);
+    const candidate = clone(draft.document);
+    if (beforeId === undefined) moveTalkgroups(candidate, ids, destination);
+    else if (!placeTalkgroups(candidate, ids, destination, beforeId)) return;
+    if (sameDocument(candidate, draft.document)) return;
+    remember(); draft.document = candidate;
     state.groupSelection.clear(); changed(); render();
     announce(`Moved ${ids.length} talkgroups to ${folderTitle(destination)} in the local draft.`);
   } catch (error) { setNotice(error.message, "error"); }
+}
+const talkgroupDragType = "application/x-ms-talkgroups";
+function talkgroupDropTarget(destination, beforeId = undefined) {
+  if (destination === undefined) return {};
+  const marker = beforeId === undefined ? "drop-folder" : beforeId === null ? "drop-end" : "drop-before";
+  const accepts = (event) => !state.busy && Array.from(event.dataTransfer?.types || []).includes(talkgroupDragType);
+  return {
+    onDragover: (event) => {
+      if (!accepts(event)) return;
+      event.preventDefault(); event.stopPropagation();
+      event.dataTransfer.dropEffect = "move";
+      event.currentTarget.classList.add(marker);
+    },
+    onDragleave: (event) => {
+      if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.classList.remove(marker);
+    },
+    onDrop: (event) => {
+      if (!accepts(event)) return;
+      event.preventDefault(); event.stopPropagation();
+      event.currentTarget.classList.remove(marker);
+      const ids = event.dataTransfer.getData(talkgroupDragType).split("\n").filter(Boolean);
+      if (ids.length) moveSelection(ids, destination, beforeId);
+    },
+  };
 }
 function createTalkgroup(template = null) {
   const destination = template ? template.folder : state.folderId ?? null;
@@ -767,7 +796,7 @@ function createTalkgroup(template = null) {
     group.order = Math.min(4294967295, (rows.at(-1)?.order || 0) + 10);
     draft.document.codeplug.talkgroups.push(group);
     state.groupSearch = ""; state.groupLimit = rows.length + 100; changed(); render();
-  }, "The new talkgroup gets its own stable identity. It is not automatically added to scanlists or startup affiliations.");
+  }, "Not automatically added to scanlists or startup groups.");
 }
 async function deleteTalkgroup(group) {
   const references = referencesTo(draft.document, "talkgroups", group.id);
@@ -811,7 +840,7 @@ function addExistingTalkgroups() {
   search.addEventListener("input", () => { limit = 100; populate(); });
   populate();
   localDialog(`Add to ${folderTitle(destination)}`, [
-    el("p", { className: "help" }, "A talkgroup has one folder. Adding an existing group moves it; its identity, scanlist and startup references stay unchanged."),
+    el("p", { className: "help" }, "Moves talkgroups without changing their scanlist or startup membership."),
     search, count, list, more, el("div", { className: "actions dialog-actions" }, submit),
   ]);
 }
@@ -835,13 +864,7 @@ function renderFolderNavigator() {
       tabindex: state.folderId === folder.id || !selectedVisible && index === 0 ? "0" : "-1",
       "aria-current": state.folderId === folder.id ? "true" : "false",
       onKeydown: (event) => pickerKeys(event, list, index),
-      onDragover: (event) => { if (!state.busy && event.dataTransfer.types.includes("application/x-ms-talkgroups")) event.preventDefault(); },
-      onDrop: (event) => {
-        if (state.busy) return;
-        event.preventDefault();
-        const ids = event.dataTransfer.getData("application/x-ms-talkgroups").split("\n").filter(Boolean);
-        if (ids.length) moveSelection(ids, folder.id);
-      },
+      ...talkgroupDropTarget(folder.id),
     })));
     matches.forEach((folder, index) => list.children[index].append(
       el("span", { className: "folder-glyph", "aria-hidden": true }, "▱"),
@@ -863,7 +886,9 @@ function renderFolderNavigator() {
     search,
     el("div", { className: "catalog-links" },
       button(`All talkgroups (${cp.talkgroups.length})`, () => chooseFolder(undefined), { className: state.folderId === undefined ? "selected" : "" }),
-      button(`Unfiled (${counts.get(null) || 0})`, () => chooseFolder(null), { className: state.folderId === null ? "selected" : "" })),
+      button(`Unfiled (${counts.get(null) || 0})`, () => chooseFolder(null), {
+        className: state.folderId === null ? "selected" : "", ...talkgroupDropTarget(null),
+      })),
     el("div", { className: "folder-count" }, count,
       button("Browse all", () => folderPicker("Find a folder", (id) => chooseFolder(id, true)), { className: "text-button" })),
     hiddenSelection, list);
@@ -908,7 +933,8 @@ function renderTalkgroups() {
   search.value = state.groupSearch;
   const bulk = el("div", { className: "bulk-actions" });
   const count = el("p", { className: "member-search-count", role: "status" });
-  const list = el("div", { className: "members", role: "group", "aria-label": "Talkgroups in selected folder" });
+  const list = el("div", { className: "members", role: "group", "aria-label": "Talkgroups in selected folder",
+    ...talkgroupDropTarget(state.folderId, null) });
   const more = button("Show more talkgroups", () => { state.groupLimit += 100; populateRows(); });
   const populateBulk = () => {
     const ids = [...state.groupSelection];
@@ -932,17 +958,21 @@ function renderTalkgroups() {
       const modified = !sameDocument(group, draft.original.codeplug.talkgroups.find((original) => original.id === group.id));
       const name = recordFields("talkgroups", group).find((field) => field.path === "name");
       const gssi = recordFields("talkgroups", group).find((field) => field.path === "gssi");
-      return el("div", { className: `talkgroup-row ${modified ? "modified" : ""}`, "data-group-id": group.id },
+      return el("div", { className: `talkgroup-row ${modified ? "modified" : ""}`, "data-group-id": group.id,
+        ...talkgroupDropTarget(state.folderId, group.id) },
         el("label", { className: "talkgroup-select" }, el("input", { type: "checkbox", checked: state.groupSelection.has(group.id), "aria-label": `Select ${group.name || group.id}`,
           onChange: (event) => {
             if (event.target.checked) state.groupSelection.add(group.id); else state.groupSelection.delete(group.id);
             populateBulk();
           } }), el("span", { className: "sr-only" }, `Select ${group.name || group.id}`)),
-        el("span", { className: "drag-handle", draggable: true, "aria-hidden": true, title: "Drag to a folder, or use Move",
+        el("span", { className: "drag-handle", draggable: true, "aria-hidden": "true", title: "Drag to move or reorder",
           onDragstart: (event) => {
             if (state.busy) { event.preventDefault(); return; }
             const ids = state.groupSelection.has(group.id) ? [...state.groupSelection] : [group.id];
-            event.dataTransfer.setData("application/x-ms-talkgroups", ids.join("\n"));
+            event.dataTransfer.effectAllowed = "move";
+            event.dataTransfer.setData(talkgroupDragType, ids.join("\n"));
+            event.dataTransfer.setData("text/plain", ids.join("\n"));
+            event.currentTarget.closest(".talkgroup-row").classList.add("dragging");
           } }, "⠿"),
         el("span", { className: "ordinal" }, rows.indexOf(group) + 1),
         fieldControl({ ...name, label: `Name of ${group.name || group.id}` }, group, `codeplug.talkgroups[${index}]`, `talkgroups:${group.id}`),
@@ -961,8 +991,7 @@ function renderTalkgroups() {
     }),
     button("New", () => createTalkgroup(), { className: "text-button", "aria-label": "New talkgroup in this folder" })),
     bulk, count, el("div", { className: "column-headings", "aria-hidden": true }, el("span", {}, "Name"), el("span", {}, "GSSI")), list,
-    el("div", { className: "member-more" }, more),
-    el("p", { className: "organization-note" }, "Edit names and GSSIs in place. Drag to a folder or use selection actions to move and reorder."));
+    el("div", { className: "member-more" }, more));
   populateBulk(); populateRows(); shell.append(content); return shell;
 }
 
@@ -977,7 +1006,7 @@ function renderRecords(domain) {
   const addControls = domain.id === "frequency_lists" ? [
     button("Add list", () => add("list")), button("Add range", () => add("range")),
   ] : [button(`Add ${domain.singular}`, () => add())];
-  const body = el("div", {});
+  const body = el("div", { className: "records-body" });
   if (domain.id === "networks") body.append(el("div", { className: "surface-body" },
     fieldControl({ path: "codeplug.home_network", label: "Home network", type: "ref", source: "networks" }, draft.document)));
   if (domain.id === "frequency_lists") body.append(el("div", { className: "surface-body" },
@@ -1015,9 +1044,7 @@ function renderRecords(domain) {
     const record = el("section", { className: "record", "aria-label": `${domain.singular} ${row.name || position + 1}` },
       el("div", { className: "record-heading" },
         el("div", {}, el("h3", { id: "selected-record-title", tabindex: "-1" }, row.name || (domain.id === "networks" ? `Network ${row.mcc}/${row.mnc}` : `New ${domain.singular}`)),
-          el("p", { className: "help" }, `${recordSummary(domain.id, row)} · position ${position + 1} of ${sorted.length}`),
-          el("details", { className: "object-identity" }, el("summary", {}, "Object identity"),
-            el("code", {}, row.id))),
+          el("p", { className: "help" }, recordSummary(domain.id, row))),
         el("div", { className: "record-tools" },
           button("↑", () => move(-1), { disabled: position === 0, "aria-label": `Move ${row.name || domain.singular} up` }),
           button("↓", () => move(1), { disabled: position === sorted.length - 1, "aria-label": `Move ${row.name || domain.singular} down` }),
@@ -1029,7 +1056,7 @@ function renderRecords(domain) {
             copy.order = Math.min(4294967295, sorted.at(-1).order + 10);
             rows.push(copy); state.selections.set(domain.id, copy.id); state.filters.delete(domain.id);
             changed(); render();
-            setNotice("Duplicated into the local draft with a new stable ID. Assign any required unique radio identity before validating; nothing was saved.", "warning");
+            setNotice("Duplicated in the draft. Check the copied values before Write.", "warning");
           }),
           button("Remove", remove, { className: "danger", "aria-label": `Remove ${row.name || domain.singular}` }))),
       row.source ? el("p", { className: "help" }, row.source.kind === "range" ? "Carrier range" : "Explicit downlink list") : null,
@@ -1059,11 +1086,11 @@ function renderRecords(domain) {
     const countId = `count-${domain.id}`;
     const tableBody = el("tbody", {});
     const picker = el("div", { className: "record-list", "aria-describedby": countId },
-      el("table", { className: "records-table" }, el("thead", {}, el("tr", {}, el("th", { scope: "col" }, "Alias"), el("th", { scope: "col" }, "Identity / type"))), tableBody));
+      el("table", { className: "records-table" }, el("thead", {}, el("tr", {}, el("th", { scope: "col" }, "Name"), el("th", { scope: "col" }, "Details"))), tableBody));
     const count = el("p", { id: countId, className: "help", role: "status" });
     const populate = (query) => {
       const filter = query.trim().toLocaleLowerCase();
-      const matching = sorted.filter((item) => `${item.name || ""} ${item.id} ${recordSummary(domain.id, item)}`.toLocaleLowerCase().includes(filter));
+      const matching = sorted.filter((item) => `${item.name || ""} ${recordSummary(domain.id, item)}`.toLocaleLowerCase().includes(filter));
       const choose = (item, focusList = false) => {
         state.selections.set(domain.id, item.id); render();
         if (focusList) document.querySelector(".record-select[aria-pressed='true']")?.focus();
@@ -1083,15 +1110,16 @@ function renderRecords(domain) {
         })), el("td", {}, recordSummary(domain.id, item)))));
       count.textContent = `${matching.length} of ${sorted.length} shown${matching.length ? "" : " · no matches"}`;
     };
-    const search = el("input", { id: filterId, type: "search", placeholder: "Name, ID, or identity", value: state.filters.get(domain.id) || "",
+    const search = el("input", { id: filterId, type: "search", placeholder: "Find a name or number", value: state.filters.get(domain.id) || "",
       onInput: (event) => { state.filters.set(domain.id, event.target.value); populate(event.target.value); } });
     const indexPanel = el("div", { className: "record-index" },
       el("label", { for: filterId }, `Find ${domain.singular}`), search,
-      count, picker, el("p", { className: "help" }, "Select an alias to edit its properties. Up/Down moves through the list."));
+      count, picker);
     populate(state.filters.get(domain.id) || "");
     body.append(el("div", { className: "record-browser" }, indexPanel, record));
   }
-  return surface(domain.title, domain.description, body, el("div", { className: "actions compact" }, addControls));
+  return el("section", { className: "surface records-surface", "aria-label": domain.title },
+    el("div", { className: "records-toolbar" }, addControls), body);
 }
 function clearRecordIssues(prefix) {
   for (const map of [state.fieldErrors, state.rawValues]) {
@@ -1255,11 +1283,7 @@ function renderProgramming() {
   const domain = domains.find((item) => item.id === state.domain);
   if (domain.id === "contacts") return addressBook.render();
   if (domain.id === "device") return renderHardwareSetup();
-  const result = el("div", {}, heading(domain.title, domain.id === "talkgroups"
-    ? "Manage folders and talkgroups. Edit names and identities directly." : domain.description,
-  [el("span", { className: "draft-state", "data-draft-state": true, role: "status" }),
-    button("Undo", undoEdit, { className: "text-button", "data-undo": true }),
-    button("Write to station", () => writeDraft(), { className: "primary", "data-write": true })]));
+  const result = el("div", { className: "programming-page" }, heading(domain.title, ""));
   if (!draft.document) {
     result.append(state.loading ? loading("Loading saved programming…") : notice("No saved programming is available. Inspect Maintenance for database status and explicit setup/recovery options.", "warning"));
     return result;
@@ -1724,7 +1748,7 @@ function route() {
 api.addEventListener("connection", ({ detail }) => {
   state.connected = detail.state === "connected";
   $("#connection").dataset.state = detail.state;
-  $("#connection").textContent = detail.state === "connected" ? "Connected · management" : detail.state === "connecting" ? "Connecting…" : "Offline";
+  $("#connection").textContent = detail.state === "connected" ? "Connected" : detail.state === "connecting" ? "Connecting…" : "Offline";
   $("#connection").setAttribute("aria-label", $("#connection").textContent);
   $("#connection").title = $("#connection").textContent;
   if (detail.state === "offline" && !state.locked) {
@@ -1789,6 +1813,17 @@ $(".skip-link").addEventListener("click", (event) => {
   event.preventDefault(); focusMainContent();
 });
 window.addEventListener("hashchange", route);
+$("#undo").addEventListener("click", undoEdit);
+$("#write").addEventListener("click", () => writeDraft());
+for (const link of $("#main-nav").querySelectorAll("a")) link.addEventListener("click", () => {
+  closeSections(false); focusSectionContent = true;
+  if (location.hash === link.hash) { focusMainContent(); focusSectionContent = false; }
+});
+document.addEventListener("dragend", () => {
+  for (const node of document.querySelectorAll(".drop-before, .drop-folder, .drop-end, .dragging")) {
+    node.classList.remove("drop-before", "drop-folder", "drop-end", "dragging");
+  }
+});
 $("#section-toggle").addEventListener("click", () => {
   if (state.locked) return;
   returnSectionFocus = true;

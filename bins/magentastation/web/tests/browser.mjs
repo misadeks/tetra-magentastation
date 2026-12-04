@@ -77,11 +77,14 @@ try {
       await page.getByLabel("Management credential", { exact: true }).fill(credential);
       await page.getByRole("button", { name: "Unlock station", exact: true }).click();
     };
-    const domain = async (label) => {
+    const navigate = async (label) => {
       if (await page.locator("#section-toggle").isVisible() && !await page.locator("#section-drawer").evaluate((drawer) => drawer.open)) {
         await page.getByRole("button", { name: "Sections", exact: true }).click();
       }
-      await page.locator("#module-list").getByRole("link", { name: label, exact: true }).click();
+      await page.locator("#section-menu").getByRole("link", { name: label, exact: true }).click();
+    };
+    const domain = async (label) => {
+      await navigate(label);
       await page.getByRole("heading", { name: label, exact: true, level: 1 }).waitFor();
     };
     const write = () => page.getByRole("button", { name: "Write to station", exact: true });
@@ -109,7 +112,7 @@ try {
     assert.deepEqual(await page.evaluate(() => [Object.keys(localStorage), Object.keys(sessionStorage)]), [[], []]);
     if (name === "mobile") {
       await page.getByRole("button", { name: "Sections", exact: true }).click();
-      await page.getByRole("dialog", { name: "Codeplug", exact: true }).waitFor();
+      await page.getByRole("dialog", { name: "Navigation", exact: true }).waitFor();
       await page.keyboard.press("Escape");
       await page.waitForFunction(() => document.querySelector("#section-toggle").getAttribute("aria-expanded") === "false" && document.activeElement.id === "section-toggle");
       assert.equal(await page.locator("#section-drawer").evaluate((drawer) => drawer.open), false);
@@ -126,14 +129,37 @@ try {
     if (fixture) {
       assert.equal(await page.locator(".folder-result").count(), 200);
       assert.equal(await page.locator(".module-menu").count(), 0, "section navigation must not be a top dropdown");
+      assert.equal(await page.locator(".topbar #main-nav").count(), 0);
+      assert.equal(await page.locator(".topbar [data-write]").isVisible(), true);
+      assert.equal(await page.locator(".topbar [data-undo]").isVisible(), true);
+      assert.equal(await page.locator("#content [data-write], #content [data-undo]").count(), 0);
       if (name === "mobile") {
         assert.equal(await page.locator("[data-draft-state]").isVisible(), true);
         const row = await firstName().boundingBox();
         assert.ok(row.y < viewport.height - 180, `First editable row starts too low: ${row.y}`);
         const hit = await page.locator(".talkgroup-select").first().boundingBox();
         assert.ok(hit.width >= 44 && hit.height >= 44);
+        const folders = await page.locator(".folder-list").evaluate((list) => ({ height: list.clientHeight, scroll: list.scrollHeight }));
+        assert.ok(folders.height >= 70 && folders.scroll > folders.height, JSON.stringify(folders));
       }
       if (name === "desktop") {
+        const fullEditor = await page.evaluate(() => ({
+          shell: document.querySelector(".organize-shell").getBoundingClientRect().toJSON(),
+          main: document.querySelector("main").getBoundingClientRect().toJSON(),
+          viewport: { width: innerWidth, height: innerHeight },
+        }));
+        assert.ok(fullEditor.shell.height > 700, `Editor retained a fixed-height ceiling: ${JSON.stringify(fullEditor)}`);
+        assert.ok(fullEditor.main.right >= viewport.width - 1, JSON.stringify(fullEditor));
+        assert.ok(fullEditor.shell.bottom >= viewport.height - 90, JSON.stringify(fullEditor));
+        await page.setViewportSize({ width: 1920, height: 1200 });
+        const wide = await page.locator(".organize-shell").boundingBox();
+        assert.ok(wide.width > 1600 && wide.height > 1000, JSON.stringify(wide));
+        await capture("wide-editor");
+        await page.setViewportSize({ width: 720, height: 500 });
+        const short = await page.locator("main").evaluate((main) => ({ height: main.clientHeight, scroll: main.scrollHeight }));
+        assert.ok(short.scroll > short.height, JSON.stringify(short));
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+        await page.setViewportSize(viewport);
         await page.setViewportSize({ width: 1014, height: 985 });
         const bounds = await page.evaluate(() => {
           const shell = document.querySelector(".organize-shell").getBoundingClientRect();
@@ -163,6 +189,17 @@ try {
         await capture("intermediate-panes");
         await page.setViewportSize(viewport);
         await chooseWork();
+        const beforeDrag = await page.locator(".talkgroup-row").evaluateAll((rows) => rows.map((row) => row.dataset.groupId));
+        assert.equal(await page.locator(".drag-handle").last().evaluate((node) => node.draggable), true);
+        await page.locator(".drag-handle").last().dragTo(page.locator(".talkgroup-row").first());
+        assert.deepEqual(await page.locator(".talkgroup-row").evaluateAll((rows) => rows.map((row) => row.dataset.groupId)),
+          [beforeDrag.at(-1), ...beforeDrag.slice(0, -1)]);
+        await page.getByRole("button", { name: "Undo", exact: true }).click();
+        assert.deepEqual(await page.locator(".talkgroup-row").evaluateAll((rows) => rows.map((row) => row.dataset.groupId)), beforeDrag);
+        await page.locator(".drag-handle").first().dragTo(page.getByRole("button", { name: /^Unfiled \(/ }));
+        assert.equal(await page.locator(`[data-group-id='${beforeDrag[0]}']`).count(), 0);
+        await page.getByRole("button", { name: "Undo", exact: true }).click();
+        assert.deepEqual(await page.locator(".talkgroup-row").evaluateAll((rows) => rows.map((row) => row.dataset.groupId)), beforeDrag);
       }
       const savedBeforeSearch = JSON.stringify(fixture.saved);
       await page.getByLabel("Find folders", { exact: true }).fill("District 019");
@@ -193,6 +230,7 @@ try {
       await page.getByRole("button", { name: "Export local draft", exact: true }).click();
       await page.getByText("Correct invalid fields before exporting", { exact: false }).waitFor();
       await domain("Networks & home");
+      assert.equal(await page.getByText("Object identity", { exact: true }).count(), 0);
       await page.getByText("1 field needs attention before Write.", { exact: true }).waitFor();
       await domain("Talkgroups");
       assert.equal(await gssi().inputValue(), "16777216", "invalid draft input must follow stable ID across navigation");
@@ -216,11 +254,15 @@ try {
       await page.getByRole("checkbox", { name: "Select Dispatch edited", exact: true }).check();
       await page.getByRole("button", { name: "Move up", exact: true }).click();
       assert.equal(await row().count(), 1);
-      const data = await page.evaluateHandle(() => new DataTransfer());
-      await row().locator(".drag-handle").dispatchEvent("dragstart", { dataTransfer: data });
-      await page.locator(".folder-result[title='District 003 operations and coordination']").dispatchEvent("drop", { dataTransfer: data });
+      if (name === "desktop") await row().locator(".drag-handle")
+        .dragTo(page.locator(".folder-result[title='District 003 operations and coordination']"));
+      else {
+        await page.getByRole("checkbox", { name: "Select Dispatch edited", exact: true }).check();
+        await page.getByRole("button", { name: "Move…", exact: true }).click();
+        await page.getByLabel("Find destination folder", { exact: true }).fill("District 003");
+        await page.locator("#editor-dialog").getByRole("button", { name: "District 003 operations and coordination", exact: true }).click();
+      }
       assert.equal(await row().count(), 0);
-      await data.dispose();
 
       await page.getByRole("button", { name: "New folder", exact: true }).click();
       await page.getByLabel("Folder name", { exact: true }).fill("Spare");
@@ -293,6 +335,15 @@ try {
       await page.getByLabel("First carrier", { exact: true }).waitFor();
       await page.getByRole("button", { name: "Undo", exact: true }).click();
       assert.equal(await page.getByLabel("Downlink frequencies (Hz)", { exact: true }).inputValue(), "439825000\n439850000");
+      if (name === "mobile") {
+        const editor = await page.locator(".record-browser").evaluate((root) => ({
+          height: root.clientHeight, scroll: root.scrollHeight,
+          recordOverflow: getComputedStyle(root.querySelector(".record")).overflowY,
+        }));
+        assert.ok(editor.height > 240 && editor.scroll > editor.height, JSON.stringify(editor));
+        assert.equal(editor.recordOverflow, "visible", "mobile forms must not be trapped in a tiny nested scroll pane");
+      }
+      await capture("frequency-editor");
       await page.goto(`${baseUrl}#device`);
       await page.getByRole("heading", { name: "Hardware setup", exact: true }).waitFor();
       assert.equal(await page.getByLabel("Radio backend", { exact: true }).count(), 0);
@@ -443,7 +494,7 @@ try {
       fixture.saved.codeplug.networks[0].name = "Another editor";
       fixture.revision = token(++fixture.revisionNumber);
       fixture.documents.set(fixture.revision.revision_id, structuredClone(fixture.saved));
-      await page.getByRole("link", { name: "Status & health", exact: true }).click();
+      await navigate("Status & health");
       await page.getByRole("heading", { name: "Station overview", exact: true }).waitFor();
       await page.getByRole("button", { name: "Refresh status", exact: true }).click();
       await domain("Talkgroups");
@@ -547,9 +598,9 @@ try {
         await capture("contacts");
       }
     }
-    await page.getByRole("link", { name: "Status & health", exact: true }).click();
+    await navigate("Status & health");
     await capture("status");
-    await page.getByRole("link", { name: "Messages & calls", exact: true }).click();
+    await navigate("Messages & calls");
     await page.getByRole("button", { name: "Refresh history", exact: true }).click();
     if (fixture) {
       await page.getByRole("heading", { name: "Incoming SDS", exact: true }).waitFor();
@@ -574,7 +625,7 @@ try {
       await page.getByRole("button", { name: "Calls", exact: true }).click();
       await page.getByText("Interrupted · end uncertain", { exact: true }).waitFor();
     }
-    await page.getByRole("link", { name: "Maintenance", exact: true }).click();
+    await navigate("Maintenance");
     await page.getByRole("heading", { name: "Maintenance", exact: true }).waitFor();
     const maintenanceHash = new URL(page.url()).hash;
     await page.locator(".skip-link").focus();

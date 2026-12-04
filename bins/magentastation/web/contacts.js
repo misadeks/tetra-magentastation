@@ -272,7 +272,7 @@ export class AddressBook {
     const root = el("div", { className: "contacts-page" });
     if (entry) {
       root.append(button("← Back to contacts", () => { this.selected = null; this.redraw(); }, { className: "back" }),
-        heading(entry.draft.name || "New contact", "Save changes here, separately from radio programming.", [
+        heading(entry.draft.name || "New contact", "", [
           el("span", { id: "contact-edit-state", className: "draft-state", role: "status" }),
           button("Save contact", () => this.save(), { className: "primary", "data-contact-save": true }),
         ]));

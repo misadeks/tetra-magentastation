@@ -18,20 +18,28 @@
       <img src="/magentastation.svg" width="38" height="38" alt="">
       <span>MagentaStation</span>
     </a>
-    <nav id="main-nav" class="area-nav" aria-label="Product areas">
-      <a href="#overview">Status &amp; health</a>
-      <a href="#history">Messages &amp; calls</a>
-      <a href="#maintenance">Maintenance</a>
-    </nav>
+    <div id="program-actions" class="program-actions" aria-label="Programming actions" hidden>
+      <span class="draft-state" data-draft-state role="status"></span>
+      <button id="undo" class="quiet" type="button" data-undo>Undo</button>
+      <button id="write" class="primary" type="button" data-write>Write to station</button>
+    </div>
     <div class="connection-tools">
       <span id="connection" class="connection" role="status">Not connected</span>
       <button id="disconnect" class="quiet" type="button" hidden>Lock</button>
     </div>
   </header>
   <div class="workspace" data-area="locked">
-    <aside id="section-sidebar" class="section-sidebar" aria-label="Codeplug navigation" hidden>
-      <h2>Codeplug</h2>
-      <nav id="module-list" class="section-links" aria-label="Codeplug sections"></nav>
+    <aside id="section-sidebar" class="section-sidebar" aria-label="Navigation" hidden>
+      <div id="section-menu" class="section-menu">
+        <h2>Station</h2>
+        <nav id="main-nav" class="area-nav" aria-label="Station">
+          <a href="#overview">Status &amp; health</a>
+          <a href="#history">Messages &amp; calls</a>
+          <a href="#maintenance">Maintenance</a>
+        </nav>
+        <h2>Codeplug</h2>
+        <nav id="module-list" class="section-links" aria-label="Codeplug sections"></nav>
+      </div>
     </aside>
     <main id="main" tabindex="-1">
       <noscript><div class="notice error">JavaScript is required for the device editor. No configuration has been changed.</div></noscript>
@@ -61,7 +69,7 @@
   </div>
   <dialog id="section-drawer" class="section-drawer" aria-labelledby="section-drawer-title">
     <div class="dialog-heading">
-      <h2 id="section-drawer-title">Codeplug</h2>
+      <h2 id="section-drawer-title">Navigation</h2>
       <button id="section-close" class="quiet" type="button">Close</button>
     </div>
     <div id="section-drawer-content"></div>
