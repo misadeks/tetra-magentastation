@@ -41,6 +41,8 @@ WebSocket at `/ms`. The host stays available when its radio child restarts.
 Host/device setup lives in TOML. Codeplug versions, shared contacts, messages,
 call history and operator choices live in SQLite. An editor does not take
 control away from the native radio client.
+SQLite stores these records in typed columns and related rows, not JSON
+document bodies. See the [complete database schema](docs/SQLITE_SCHEMA.md).
 
 The offline converter separates old radio TOML into codeplug, hardware and
 address-book files. It opens no radio or database:
@@ -89,6 +91,7 @@ codeplug validation and SQLite storage. Portable cores do not depend on it.
 
 - [Setup: radio, MMI and audio](docs/MS_GETTING_STARTED.md)
 - [Radio configuration reference](docs/MS_CONFIG.md)
+- [Full SQLite schema, relationships and migrations](docs/SQLITE_SCHEMA.md)
 - [MS architecture and limitations](docs/MS_MODE.md)
 - [Control, telemetry, provisioning and speech interface](examples/ms-interface/README.md)
 - [Persistent host API and native-client contract](bins/magentastation/HOST_API.md)

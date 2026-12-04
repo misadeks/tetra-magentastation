@@ -25,7 +25,9 @@ the next start, and actually running are separate states.
 
 Host TOML holds device/service setup. SQLite holds codeplug versions and
 shared user data. Database writes, parsing, backups and migrations stay off
-the radio-processing path. See [Settings](MS_CONFIG.md).
+the radio-processing path. Stored settings and shared records use typed SQL
+columns and relations, not JSON record bodies. See [Settings](MS_CONFIG.md)
+and the [full SQLite schema](SQLITE_SCHEMA.md).
 
 The portable libraries contain the protocol state machines. Host adapters
 connect them to devices, sockets and files. `tetra-ms-types` does not need

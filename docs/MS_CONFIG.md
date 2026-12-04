@@ -12,6 +12,11 @@ Each setting has one owner. A codeplug import cannot change the listener,
 credentials or physical device setup. The MMI and browser use the MS API;
 they never open the database file.
 
+SQLite stores settings and shared records in typed columns and related rows.
+JSON is the API and import/export format, not a second stored codeplug.
+The [full schema reference](SQLITE_SCHEMA.md) lists every table, column,
+relationship, constraint and index, with migration instructions.
+
 ## Host TOML
 
 Start with [`example_config/host.toml`](../example_config/host.toml).
@@ -56,6 +61,7 @@ filesystem permissions. SQLite does not encrypt them.
 format. It is currently version `2`.
 [`example_config/codeplug.json`](../example_config/codeplug.json) is a
 validated example, not a profile to use unchanged on a real network.
+This document version is separate from the SQLite storage format.
 
 | Part | Purpose |
 | --- | --- |
@@ -138,7 +144,8 @@ copy a live database as though it were a normal text file. Restore changes
 the database's recovery ID, so clients reload their saved views. Pending
 sends that might already have happened become unknown.
 
-Version-1 databases need explicit offline `--migrate-store <host.toml>`.
+Version-1 and version-2 databases need explicit offline
+`--migrate-store <host.toml>` before use with relational storage format `3`.
 Migration keeps a protected original backup and a receipt. It never picks
 hardware from old database values. Older software must not open a newer
 schema; rollback needs compatible software and data. A backup may predate

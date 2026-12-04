@@ -6,6 +6,8 @@ radio stops or restarts.
 
 Host setup belongs in TOML. Codeplug and user data belong in SQLite.
 See [Settings](MS_CONFIG.md) for the split.
+The database uses typed columns and related rows; JSON files are for the API
+and import/export. See the [full schema reference](SQLITE_SCHEMA.md).
 
 ## Build
 
@@ -148,6 +150,8 @@ Stop the host before an explicit older-store migration:
 magentastation --migrate-store config.toml
 ```
 
+Storage formats `1` and `2` require this step before opening them with
+relational format `3`. This is separate from codeplug JSON version `2`.
 Migration makes a protected backup and keeps a receipt. It does not choose
 hardware from old database values. Failed migration keeps recoverable data
 and reports the error.
