@@ -331,11 +331,11 @@ cargo run -p tetra-ms-core --features std --example desktop
 
 The [embedded example](../crates/tetra-ms-core/examples/embedded.rs) is a
 `#![no_std]` library with initialization, input/feedback, ticks and action
-polling. It does not impose a board runtime or panic handler:
+polling. It does not impose a board runtime or panic handler.
+Replace `YOUR_RUST_TARGET` with the target supplied by your toolchain:
 
 ```sh
-rustup target add thumbv8m.main-none-eabihf
-cargo build -p tetra-ms-core --no-default-features --example embedded --target thumbv8m.main-none-eabihf
+cargo build -p tetra-ms-core --no-default-features --example embedded --target YOUR_RUST_TARGET
 ```
 
 Give `init_in_place` exclusive, aligned `MaybeUninit` storage in task-owned or
@@ -546,7 +546,7 @@ The optional `standalone` feature supplies a halting handler for a freestanding
 archive; do not combine it with the firmware's own handler:
 
 ```sh
-cargo rustc -p tetra-ms-ffi --lib --release --target thumbv8m.main-none-eabihf --features standalone --crate-type staticlib -- -C panic=abort
+cargo rustc -p tetra-ms-ffi --lib --release --target YOUR_RUST_TARGET --features standalone --crate-type staticlib -- -C panic=abort
 ```
 
 The protocol/types/PHY rlibs supply no panic handler. The final application
@@ -576,71 +576,15 @@ private Rust size.
 
 ## Native memory and coding scratch
 
-The following compiler-IR measurements use `nightly-2026-11-22`
-(`bdf712ee8`, LLVM 23.1.6), release opt-level 2, codegen-units 1 and panic abort.
-CK803S uses abiv2/little-endian/soft-float/no-high-registers and the target JSON
-SHA-256 `48cbb294b0721185f30569846a8b3027e8a81597bc64267a380e4e35578fc814`.
-M33 uses `thumbv8m.main-none-eabihf`; i686 uses `i686-unknown-linux-gnu`.
-The defaults were rebuilt from `7610b0d3f88aef9528fbb77bf884ba084ca45463`
-before storage changes and are unchanged in the new build. Rust private padding
-is not stable ABI; other compiler/target layouts require measurement.
+Choose the default or smaller handset capacity profile, then measure the
+actual build. `DEFAULT_COMPONENT_STATE_BYTES`, `MEMORY_FOOTPRINT` and the
+`memory_layout` example report component sizes and queue storage.
+Private Rust padding depends on the compiler and target; it is not a stable ABI.
 
-| Component | CK803S / i686 default | CK803S / i686 handset | M33 default | M33 handset |
-| --- | ---: | ---: | ---: | ---: |
-| LLC | 14920 / 4 | 3760 / 4 | 14920 / 4 | 3760 / 4 |
-| MAC | 14316 / 4 | 5964 / 4 | 14316 / 4 | 5964 / 4 |
-| Random access | 24 / 4 | 24 / 4 | 24 / 4 | 24 / 4 |
-| Access parameters | 104 / 4 | 104 / 4 | 104 / 4 | 104 / 4 |
-| Four fragment chains | 2208 / 4 | 2208 / 4 | 2208 / 4 | 2208 / 4 |
-| MLE | 6416 / 4 | 2352 / 4 | 6416 / 4 | 2352 / 4 |
-| MM | 4524 / 4 | 2952 / 4 | 4524 / 4 | 2952 / 4 |
-| CMCE | 19548 / 4 | 2020 / 4 | 19548 / 4 | 2020 / 4 |
-| SDS | 3464 / 4 | 776 / 4 | 3472 / 8 | 784 / 8 |
-| **Component sum** | **65524** | **20160** | **65532** | **20168** |
-| Grouped `repr(C)` storage / alignment | 65524 / 4 | 20160 / 4 | 65536 / 8 | 20168 / 8 |
-| Grouped padding beyond sum | 0 | 0 | 4 | 0 |
-
-Sizes are bytes / alignment. The grouped probe uses LLC, MAC, RA, access
-parameters, reassembly, MLE, MM, CMCE, SDS in that order. The handset saves
-**45364 component bytes** on all three targets (about 69.2%), with 4416 bytes
-remaining below the exact CK803S component ceiling. No pool storage is hidden
-or excluded to achieve this number.
-
-Queue/filter storage includes its counters and padding, not just payload arrays:
-
-| Storage | CK803S / i686 default -> handset | M33 default -> handset |
-| --- | ---: | ---: |
-| LLC pending / unitdata | 3012 / 2852 -> 756 / 716 | same |
-| LLC ACKs / links / actions | 100 / 100 / 8836 -> 28 / 28 / 2212 | same |
-| MAC transfers / stolen / speech | 9348 / 772 / 180 -> 2340 / 196 / 180 | same |
-| MAC group filter | 1028 -> 260 | same |
-| MLE actions / scan / survey | 4292 / 1024 / 1024 -> 2148 / 64 / 64 | same |
-| MM actions | 4196 -> 2624 | same |
-| CMCE calls / originations / actions | 1348 / 260 / 17924 -> 172 / 36 / 1796 | same |
-| SDS references / actions | 2048 / 1412 -> 64 / 708 | 2048 / 1416 -> 64 / 712 |
-
-These queues/filters align to 4 except M33 SDS actions, which align to 8.
-MAC's complete 256-entry usage-marker map remains 2048 bytes in both profiles.
-Payload buffers are still inline, immutable in a retained handoff, and unchanged
-in size; report references use a checked bounded sparse table, not payload handles.
-
-| Object | CK803S bytes / alignment | M33 bytes / alignment |
-| --- | ---: | ---: |
-| LLC event / action | 28 / 4; 368 / 4 | 28 / 4; 368 / 4 |
-| Packed bits / fragment bits | 340 / 4; 516 / 4 | 340 / 4; 516 / 4 |
-| Coding workspace / SB1 workspace | 2880 / 4; 1728 / 4 | 2880 / 4; 1728 / 4 |
-
-`tetra_ms_core::DEFAULT_COMPONENT_STATE_BYTES` measures **65524 bytes** on
-CK803S and **65532 bytes** on M33. The 64 KiB aggregate ceiling, LLC ceilings,
-fixed buffer checks and fixed-width pointer-free C layout/storage budgets
-remain enforced on every target. Private reference equalities are not
-pointer-width portability requirements. Before these API changes the same
-compiler measured M33's component sum as 65476. The old architecture-specific
-reference checks have already been replaced with ceilings. Both sums exclude
-inter-object alignment, caller config/events/actions, coding workspace,
-physical handoffs/block tracking, audio/DMA buffers and task stacks.
-On both measured targets, a caller-owned `Handoff<u32>` is 120 bytes and a
-`BlockTracker` is 20 bytes, each aligned to 4; neither is included in the sum.
+A component sum is not the application's RAM budget. Also count alignment,
+caller settings/events, coding workspaces, retained physical blocks, audio/DMA
+buffers and task stacks. The fixed C storage budgets above are separate from
+private Rust sizes. Keep both within their checked limits.
 
 Initialize `tetra_phy_core::errorcontrol::Workspace` and
 `tetra_phy_core::viterbi::Sb1Workspace` in caller-owned storage with their
@@ -648,29 +592,12 @@ in-place `initialize` functions. Host adapters own boxed workspaces outside
 the portable crate. Viterbi converts hard bits during metric accumulation
 without a separate soft-bit array.
 
-Fresh `.stack_sizes` records for the handset probe's initializer wrappers
-are below. They show individual static frames, **not** transitive call-chain,
-ISR or task-watermark bounds; runtime helpers and platform callers are additional.
-No wrapper constructs a complete second component:
+Initializer frame records cover individual functions, not complete call
+chains or interrupts. Measure stack high-water use in the real application.
+Do not put large C storage/status objects on a small task stack.
 
-| Function | CK803S | M33 | i686 |
-| --- | ---: | ---: | ---: |
-| `initialize_llc`, `initialize_cmce`, `initialize_sds` | 0 | 0 | 0 |
-| `initialize_mac` | 8 | 16 | 12 |
-| MAC's out-of-line `initialize` helper | 16 | 24 | 12 |
-| `initialize_mle` | 12 | 16 | 12 |
-| `initialize_mm` | 288 | 296 | 284 |
-
-A **16 KiB stack** is a working full-protocol/C-boundary estimate, not a proven
-worst case or hardware watermark. Include runtime helpers, callers and nested
-interrupts, and remeasure for your compiler/settings. Large C storage/status
-objects should not be automatic variables on a small task stack.
-
-The all-component freestanding M33 smoke link with Clang/LLD has measured
-144677 bytes text, zero data and 48540 bytes BSS with no undefined symbols.
-It is a link fixture, not bootable firmware; some caller objects are automatic,
-so BSS is not its whole RAM budget. This is not a CK803S C/codec/runtime link
-or a current firmware flash/RAM/stack fit proof.
+A successful freestanding link proves that symbols resolve. It does not
+prove that a complete firmware image fits or meets radio timing.
 
 The packed-bit implementation has a bit-at-a-time reference and byte-chunk
 implementation. Run its host microbenchmark with:
@@ -691,7 +618,7 @@ cargo test -p tetra-phy-core
 cargo test -p tetra-ms-ffi --features c-smoke
 cargo test -p tetra-ms-ffi --features std,c-smoke
 cargo clippy -p tetra-ms-types -p tetra-ms-core -p tetra-ms-ffi -p tetra-phy-core --all-targets --all-features -- -D warnings
-cargo build -p tetra-ms-core -p tetra-ms-ffi -p tetra-phy-core --no-default-features --target thumbv8m.main-none-eabihf
+cargo build -p tetra-ms-core -p tetra-ms-ffi -p tetra-phy-core --no-default-features
 cargo fmt --all -- --check
 ```
 
@@ -699,25 +626,17 @@ Focused profile and layout compilation:
 
 ```sh
 cargo test -p tetra-ms-core --test handset --test llc --test cmce_entity --locked
-cargo rustc -p tetra-ms-core --example memory_layout --release --target thumbv8m.main-none-eabihf -- --emit=llvm-ir
-cargo rustc -p tetra-ms-core --example memory_layout --release --target i686-unknown-linux-gnu -- --emit=llvm-ir
+cargo rustc -p tetra-ms-core --example memory_layout --release -- --emit=llvm-ir
 ```
 
-Read the `DEFAULT_LAYOUT`, `HANDSET_LAYOUT`, `DEFAULT_QUEUES` and
-`HANDSET_QUEUES` constants from the emitted IR. No target executable is run.
-For the exact supplied CK803S JSON, use the pinned compiler, its matching
-`rust-src`, opt-level 2, codegen-units 1, panic abort and:
+Add `--target` with the intended Rust target and matching toolchain when
+cross-compiling. Keep toolchain-specific setup in the deployment project.
+Read `DEFAULT_LAYOUT`, `HANDSET_LAYOUT`, `DEFAULT_QUEUES` and `HANDSET_QUEUES`
+from the emitted IR; the probe does not run on a device.
 
-```sh
-RUSTFLAGS="-C force-unwind-tables=no -Z emit-stack-sizes" cargo +nightly-2026-11-22 rustc --locked --release -Zjson-target-spec -Zbuild-std=core,compiler_builtins --target ck803s.json -p tetra-ms-core --example memory_layout -- --emit=llvm-ir
-```
-
-Use a separate target/build directory for each measurement. On Windows set
-the flags with PowerShell environment assignments and pass the JSON's actual
-absolute path. Do not infer stack high-water marks from static frame records:
-call-chain/ISR/runtime/codec/platform costs and real firmware integration remain
-unmeasured by this probe. The smaller component sum alone is not a firmware-fit
-claim, and no consumer memory regions, HAL, RF or flashing are involved.
+Use separate build directories for different measurements. Static frame sizes
+do not include complete call stacks, interrupts, the codec or device code.
+They do not prove that the full application fits or meets radio timing.
 
 The inspect-then-apply Rust example above is checked as a Markdown doctest:
 
@@ -725,8 +644,8 @@ The inspect-then-apply Rust example above is checked as a Markdown doctest:
 cargo test -p tetra-ms-core --doc --locked
 ```
 
-Application tests require native SoapySDR linkage, but the offline fixtures use no
-device. Windows child-process tests also need its DLL directory on `PATH`:
+Application tests need matching SoapySDR libraries on the runtime search path.
+Their offline fixtures open no device:
 
 ```sh
 cargo test --workspace --locked
@@ -737,19 +656,17 @@ cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 ```
 
-After building the standalone archive, a freestanding C link can be checked
-with Clang, LLD and LLVM tools:
+Use the target's freestanding C compiler/linker to link the standalone archive
+with `tests/all_smoke_main.c` and the component smoke callers. Inspect the result:
 
 ```sh
-clang --target=arm-none-eabihf -mcpu=cortex-m33 -mthumb -mfloat-abi=hard -mfpu=fpv5-sp-d16 -Os -ffunction-sections -fdata-sections -ffreestanding -std=c11 -Icrates/tetra-ms-ffi/include -nostdlib -fuse-ld=lld -Wl,-e,main -Wl,--gc-sections crates/tetra-ms-ffi/tests/all_smoke_main.c crates/tetra-ms-ffi/tests/*smoke.c target/thumbv8m.main-none-eabihf/release/libtetra_ms_ffi.a -o portable-ms-smoke.elf
 llvm-size portable-ms-smoke.elf
 llvm-nm --undefined-only portable-ms-smoke.elf
 ```
 
 The [portable workflow](../.github/workflows/portable-ms.yml) includes C11 and
-C++11 header-layout checks for every component. On Windows, use native path
-separators and explicitly expand the smoke-source glob. Additional targets,
-such as `x86_64-pc-windows-msvc`, need their Rust target and linker installed.
+C++11 header-layout checks for every component. Use the same checks with the
+intended target, its headers and its linker.
 
 Firmware must supply HAL/sample transport, scheduling, audio and panic policy.
 The portable components consume logical-channel data; building/linking them
