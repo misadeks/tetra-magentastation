@@ -377,7 +377,7 @@ function scheduleRefresh(event) {
         setNotice(`Apply failed: ${state.status.engine.reason || "engine initialization failed"}. Management and the saved revision remain available.`, "error");
       }
     }
-    if (state.area === "overview" || state.area === "maintenance") render();
+    if (state.area === "overview") render();
     else {
       updateActions();
       if (draft.conflict && state.area === "programming") {
@@ -828,7 +828,7 @@ function renderFolderNavigator() {
   const populate = () => {
     const query = state.folderSearch.trim().toLocaleLowerCase();
     const matches = ordered(cp.folders).filter((folder) => folder.name.toLocaleLowerCase().includes(query));
-    count.textContent = query ? `${matches.length} of ${cp.folders.length} folders` : `${cp.folders.length} folders`;
+    count.textContent = `${query ? `${matches.length} of ` : ""}${cp.folders.length} ${cp.folders.length === 1 ? "folder" : "folders"}`;
     const selectedVisible = matches.some((folder) => folder.id === state.folderId);
     list.replaceChildren(...matches.map((folder, index) => button("", () => chooseFolder(folder.id, true), {
       className: `folder-result ${state.folderId === folder.id ? "selected" : ""}`, title: folder.name,
@@ -901,7 +901,8 @@ function renderTalkgroups() {
       button("Rename folder", renameFolder), button("Delete folder…", deleteFolder, { className: "danger" }))) : null;
   content.append(file, el("div", { className: "folder-content-heading" },
     el("div", {}, el("h2", { id: "folder-title", tabindex: "-1" }, folderTitle()),
-      el("p", {}, `${rows.length} talkgroups${state.folderId === undefined ? " · complete catalog" : " · ordered as they appear on the radio"}`)),
+      el("p", {}, `${rows.length} ${rows.length === 1 ? "talkgroup" : "talkgroups"}`,
+        el("span", { className: "folder-order-note" }, state.folderId === undefined ? " · complete catalog" : " · ordered as they appear on the radio"))),
     el("div", { className: "folder-actions" }, files, folderActions)));
   const search = el("input", { id: "find-groups", type: "search", placeholder: "Find a talkgroup in this folder", "aria-label": "Find talkgroups" });
   search.value = state.groupSearch;
@@ -932,11 +933,11 @@ function renderTalkgroups() {
       const name = recordFields("talkgroups", group).find((field) => field.path === "name");
       const gssi = recordFields("talkgroups", group).find((field) => field.path === "gssi");
       return el("div", { className: `talkgroup-row ${modified ? "modified" : ""}`, "data-group-id": group.id },
-        el("input", { type: "checkbox", checked: state.groupSelection.has(group.id), "aria-label": `Select ${group.name || group.id}`,
+        el("label", { className: "talkgroup-select" }, el("input", { type: "checkbox", checked: state.groupSelection.has(group.id), "aria-label": `Select ${group.name || group.id}`,
           onChange: (event) => {
             if (event.target.checked) state.groupSelection.add(group.id); else state.groupSelection.delete(group.id);
             populateBulk();
-          } }),
+          } }), el("span", { className: "sr-only" }, `Select ${group.name || group.id}`)),
         el("span", { className: "drag-handle", draggable: true, "aria-hidden": true, title: "Drag to a folder, or use Move",
           onDragstart: (event) => {
             if (state.busy) { event.preventDefault(); return; }
@@ -1667,6 +1668,8 @@ function renderRecovery() {
 }
 
 function render() {
+  const openMaintenancePanels = state.area === "maintenance" ? new Set(
+    [...$("#content").querySelectorAll("details[open]")].map((panel) => panel.querySelector("summary")?.textContent)) : null;
   $(".workspace").dataset.area = state.locked ? "locked" : state.area;
   syncSectionNavigation();
   if (!state.locked) {
@@ -1694,6 +1697,9 @@ function render() {
   $("#content").setAttribute("aria-busy", String(state.loading));
   const pages = { overview: renderOverview, programming: renderProgramming, history: renderHistory, maintenance: renderMaintenance };
   $("#content").replaceChildren(pages[state.area]());
+  if (openMaintenancePanels) for (const panel of $("#content").querySelectorAll("details")) {
+    if (openMaintenancePanels.has(panel.querySelector("summary")?.textContent)) panel.open = true;
+  }
   for (const item of $("#main-nav").querySelectorAll("a")) {
     if (item.hash === `#${state.area}`) item.setAttribute("aria-current", "page");
     else item.removeAttribute("aria-current");

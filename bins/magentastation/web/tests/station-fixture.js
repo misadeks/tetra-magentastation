@@ -89,7 +89,7 @@ export async function installStationFixture(page, name) {
     storageFault: false, engineWarnings: [],
     allowInitialize: false, engineStopped: false,
     contacts: new Map(fixtureContacts().map((record) => [record.contact.id, record])),
-    contactTombstones: new Map(),
+    contactVersion: 100, // Gaps catch clients that guess the next row version.
     contactScope: { store_id: "test-store", recovery_epoch: "test-epoch" },
     documents: new Map([[token(1).revision_id, structuredClone(document)]]),
     operator: fixtureOperator(),
@@ -176,23 +176,23 @@ export async function installStationFixture(page, name) {
         case "contacts.save": {
           const { contact, expected_version: expected } = request.args;
           const record = fixture.contacts.get(contact.id);
-          const currentVersion = record?.version || fixture.contactTombstones.get(contact.id) || 0;
+          const currentVersion = record?.version || 0;
           if (!currentScope(request.args.scope) || currentVersion !== expected) { error("conflict", "Contact version changed."); return; }
           const route = contactRoute(contact);
           if (route) { error(route.code, route.message); return; }
-          result = { contact: structuredClone(contact), version: currentVersion + 1, route_error: null };
-          fixture.contactTombstones.delete(contact.id);
+          fixture.contactVersion += 7;
+          result = { contact: structuredClone(contact), version: fixture.contactVersion, route_error: null };
           fixture.contacts.set(contact.id, structuredClone(result)); break;
         }
         case "contacts.delete": {
           const record = fixture.contacts.get(request.args.id);
           if (!currentScope(request.args.scope) || !record || record.version !== request.args.expected_version) { error("conflict", "Contact version changed."); return; }
           fixture.contacts.delete(record.contact.id);
-          fixture.contactTombstones.set(record.contact.id, record.version + 1);
+          fixture.contactVersion += 7;
           if (fixture.operator.state.selected_contact === record.contact.id) {
             fixture.operator.state.selected_contact = null; fixture.operator.version++;
           }
-          result = { scope: fixture.contactScope, id: record.contact.id, version: record.version + 1, deleted: true }; break;
+          result = { scope: fixture.contactScope, id: record.contact.id, version: fixture.contactVersion, deleted: true }; break;
         }
         case "history.page": {
           const rows = request.args.entity === "message" ? fixture.messages : fixture.calls;

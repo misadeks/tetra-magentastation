@@ -172,6 +172,7 @@ export class AddressBook {
     entry.original = null;
     if (!copy) entry.raw.set("target.issi", "");
     this.edits.set(contact.id, entry); this.selected = contact.id; this.redraw();
+    document.querySelector("#contact-name")?.focus({ preventScroll: true });
   }
   validate(entry) {
     entry.errors.clear();
@@ -319,7 +320,7 @@ export class AddressBook {
         const query = this.search.trim().toLocaleLowerCase();
         const matching = [...all.values()].filter((contact) => `${contact.name} ${contact.callsign || ""} ${contact.target.issi || contact.target.number || ""}`.toLocaleLowerCase().includes(query))
           .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
-        count.textContent = `${this.records.size} contacts loaded${this.next ? " · more available; search covers loaded contacts" : ""}`;
+        count.textContent = `${this.records.size} ${this.records.size === 1 ? "contact" : "contacts"} loaded${this.next ? " · more available; search covers loaded contacts" : ""}`;
         list.replaceChildren(...matching.map((contact) => {
           const record = this.records.get(contact.id);
           const draft = this.edits.get(contact.id);
@@ -329,7 +330,9 @@ export class AddressBook {
             record?.route_error ? el("span", { className: "badge warning" }, "Gateway unavailable")
               : draft && this.dirty(draft) ? el("span", { className: "badge" }, "Unsaved") : null);
         }));
-        if (!matching.length) list.append(empty(this.loading ? "Loading contacts…" : "No contacts shown", this.next ? "Load more contacts or clear the search." : "Create a contact or import contacts from a file."));
+        if (!matching.length) list.append(empty(this.loading ? "Loading contacts…" : query ? "No matching contacts" : "No contacts yet",
+          this.next ? "Load more contacts or clear the search." : query ? "Try another name or address." : "Create a contact, or open an older settings file in Maintenance to import its contacts.",
+          !query ? [el("a", { href: "#maintenance" }, "Open settings import")] : []));
       };
       populate();
       root.append(el("div", { className: "contact-list-tools" }, search,

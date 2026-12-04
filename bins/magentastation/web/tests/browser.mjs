@@ -59,6 +59,14 @@ try {
       });
     }
     const capture = async (label) => {
+      if (name === "desktop" && await page.locator(".organize-shell").isVisible()) {
+        const height = await page.evaluate(() => ({
+          document: document.documentElement.scrollHeight,
+          content: Math.ceil(document.querySelector("main").getBoundingClientRect().bottom + scrollY),
+          viewport: innerHeight,
+        }));
+        assert.ok(height.document <= Math.max(height.content, height.viewport) + 2, `Folder rows escaped their scroll pane: ${JSON.stringify(height)}`);
+      }
       if (screenshots) {
         await page.evaluate(() => window.scrollTo(0, 0));
         const drawer = await page.locator("#section-drawer").evaluate((dialog) => dialog.open);
@@ -118,6 +126,13 @@ try {
     if (fixture) {
       assert.equal(await page.locator(".folder-result").count(), 200);
       assert.equal(await page.locator(".module-menu").count(), 0, "section navigation must not be a top dropdown");
+      if (name === "mobile") {
+        assert.equal(await page.locator("[data-draft-state]").isVisible(), true);
+        const row = await firstName().boundingBox();
+        assert.ok(row.y < viewport.height - 180, `First editable row starts too low: ${row.y}`);
+        const hit = await page.locator(".talkgroup-select").first().boundingBox();
+        assert.ok(hit.width >= 44 && hit.height >= 44);
+      }
       if (name === "desktop") {
         await page.setViewportSize({ width: 1014, height: 985 });
         const bounds = await page.evaluate(() => {
@@ -247,8 +262,9 @@ try {
       await capture("contact-editor");
       await page.getByLabel("Name", { exact: true }).fill("Local contact draft");
       fixture.contacts.get("contact").contact.name = "Remote contact change";
-      fixture.contacts.get("contact").version++;
-      fixture.notify("contacts.changed", { scope: fixture.contactScope, id: "contact", version: 3, deleted: false });
+      fixture.contactVersion += 7;
+      fixture.contacts.get("contact").version = fixture.contactVersion;
+      fixture.notify("contacts.changed", { scope: fixture.contactScope, id: "contact", version: fixture.contactVersion, deleted: false });
       await page.getByText("This contact or the station data changed.", { exact: false }).waitFor();
       assert.equal(await page.getByLabel("Name", { exact: true }).inputValue(), "Local contact draft");
       assert.equal(await page.getByRole("button", { name: "Save contact", exact: true }).isEnabled(), false);
@@ -257,7 +273,10 @@ try {
       await page.getByRole("heading", { name: "Remote contact change", exact: true }).waitFor();
       await page.getByRole("button", { name: "← Back to contacts", exact: true }).click();
       await page.getByRole("button", { name: "New contact", exact: true }).click();
+      assert.equal(await page.evaluate(() => document.activeElement.id), "contact-name");
       await page.getByLabel("Name", { exact: true }).fill("Temporary contact");
+      assert.equal(await page.locator("#contact-edit-state").isVisible(), true);
+      assert.equal(await page.locator("#contact-edit-state").textContent(), "Unsaved contact");
       await page.getByLabel("Individual ISSI", { exact: true }).fill("100005");
       await page.getByRole("button", { name: "Save contact", exact: true }).click();
       await page.getByText("Contact saved.", { exact: true }).waitFor();
@@ -315,7 +334,7 @@ try {
       await page.getByRole("button", { name: "Add new contacts", exact: true }).click();
       await page.getByText("1 contact added. 1 still need attention.", { exact: true }).waitFor();
       assert.equal(fixture.contacts.get("contact").contact.name, "Remote contact change");
-      assert.equal(fixture.contacts.get("imported-contact").version, 1);
+      assert.ok(fixture.contacts.get("imported-contact").version > 0);
       assert.ok(fixture.requests.filter((r) => r.op === "contacts.save").slice(-2).every((request) => request.args.expected_version === 0));
       await page.getByRole("button", { name: "Clear import list", exact: true }).click();
       await domain("Talkgroups");
@@ -562,6 +581,20 @@ try {
     await page.keyboard.press("Enter");
     assert.equal(new URL(page.url()).hash, maintenanceHash, "Skip to content must not change the active workspace");
     if (fixture) {
+      await page.getByText("Station status and capabilities", { exact: true }).click();
+      await page.locator("#aggregate-import").setInputFiles({
+        name: "pending-maintenance.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(fixtureDocument())),
+      });
+      const maintenanceReads = fixture.requests.filter((r) => r.op === "host.status").length;
+      fixture.notify("engine");
+      for (let attempt = 0; attempt < 75 && fixture.requests.filter((r) => r.op === "host.status").length <= maintenanceReads; attempt++) await page.waitForTimeout(20);
+      assert.ok(fixture.requests.filter((r) => r.op === "host.status").length > maintenanceReads);
+      assert.equal(await page.locator("#aggregate-import").evaluate((input) => input.files[0]?.name), "pending-maintenance.json", "background status must not replace selected setup/import files");
+      assert.equal(await page.getByText("Station status and capabilities", { exact: true }).evaluate((summary) => summary.parentElement.open), true);
+      await page.locator("#aggregate-import").setInputFiles([]);
+      await page.getByRole("button", { name: "Refresh diagnostics", exact: true }).click();
+      assert.equal(await page.getByText("Station status and capabilities", { exact: true }).evaluate((summary) => summary.parentElement.open), true, "explicit refresh must keep the reading disclosure open");
+      await page.getByText("Station status and capabilities", { exact: true }).click();
       await page.getByRole("button", { name: "Create device backup", exact: true }).click();
       await page.getByRole("button", { name: "Restore this backup", exact: true }).waitFor();
       assert.equal(fixture.backups.length, 1);
