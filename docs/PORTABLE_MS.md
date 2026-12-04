@@ -1,8 +1,8 @@
 # Portable MS libraries
 
-The portable libraries provide allocator-free `no_std` protocol components
-and logical-channel coding. The caller supplies time, entropy, transport
-completion, configuration and action routing.
+These libraries run protocol and channel-coding code without an OS or heap.
+The caller supplies time, random choices, settings, device results and I/O.
+Choose only the components you need; none starts a thread or opens a device.
 
 | Crate | Contents |
 | --- | --- |
@@ -11,11 +11,10 @@ completion, configuration and action routing.
 | `tetra-phy-core` | CRC, scrambling, interleaving, convolutional/Viterbi, RM coding and traffic reorder |
 | `tetra-ms-ffi` | Optional C ABI for seven independently owned components |
 
-Default portable builds use neither `std` nor `alloc`, sockets, filesystem,
-audio, a logger, locks or an OS scheduler. Optional `desktop-codecs` on types
-enables serde/bitcode representations; `std` enables host conveniences/examples.
-Application adapters own SAP/BitBuffer conversion, logging, RNG, reporter sidecars,
-speech FIFOs, TOML and platform I/O. See the [source map](MS_MODE.md#source-map).
+Default builds need neither `std` nor `alloc`. Optional `desktop-codecs`
+adds serde/bitcode encoding; `std` adds host helpers and examples.
+The application adapter handles buffers, logs, randomness, speech queues,
+settings and I/O. See the [source map](MS_MODE.md#source-map).
 
 ## Dependencies
 
@@ -43,19 +42,17 @@ tetra-core   -> tetra-ms-types [desktop-codecs]
 | `tetra-saps`, `tetra-pdus`, `tetra-config` | Application SAP/PDU representations and TOML/codeplug support; they depend on `tetra-core` and other `std`-based libraries |
 | `tetra-entities` and `magentastation` | Host/platform integration: entity routing, sockets, threads, persistence and SoapySDR sample I/O |
 
-`std`-based does not mean graphical-desktop-only. These crates support headless
-and embedded-Linux processes as well as workstation applications. Some wire
-vocabulary is shared, but its allocating application representation is distinct
-from the bounded core representation.
+Using `std` does not require a graphical desktop. The same adapters can run
+in a headless service. Their application buffers are separate from the
+fixed-size buffers used by the portable cores.
 
 The existing feature name `desktop-codecs` is retained for compatibility. It
 adds serialization through the workspace's serde/bitcode dependencies; it is
 not the default allocator-free build and does not add a GUI or another protocol
 implementation. The `desktop` Rust example name is also retained.
 
-On an OS-less target, depend on the portable libraries and provide HAL/sample
-transport, scheduling, entropy and other platform services outside them.
-Using `no_std` libraries does not by itself supply a device driver.
+Without an OS, supply your own device I/O, scheduling and random source.
+`no_std` does not provide a device driver.
 
 ## Rust components
 

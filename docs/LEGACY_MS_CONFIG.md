@@ -1,9 +1,8 @@
 # Legacy radio TOML reference
 
-This describes the 0.6/0.7 import and compatibility format, not the persistent
-host configuration. Use the [current configuration reference](MS_CONFIG.md)
-for host TOML and SQLite programming. Import this format explicitly; normal
-product operation does not rewrite it.
+This is the old 0.6/0.7 format, kept for import and legacy operation.
+Use [Settings](MS_CONFIG.md) for the current host and database setup.
+The normal host does not rewrite this file.
 
 Pass the radio's TOML file as its only positional argument:
 
@@ -18,8 +17,8 @@ display and storage settings do not belong in this file.
 
 The parser lives in
 [`tetra-config/src/magentastation`](../crates/tetra-config/src/magentastation/mod.rs).
-Settings below describe the current implementation, including stored codeplug
-hints that are not consumed by the radio.
+Some old fields are kept only to preserve imports. Their descriptions say
+when the radio does not use them.
 
 ## Global settings
 

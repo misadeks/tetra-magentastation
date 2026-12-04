@@ -8,8 +8,8 @@ Host TOML version 1 holds the database paths, listener, access rules, logging,
 and SDR settings. Relative paths start at the TOML file's directory. SDR
 settings belong in `[device]` and `[device.soapysdr]`.
 
-The database holds version-2 `StationDocument` radio programming, operator
-choices, and history. Programming does not contain SDR settings or passwords.
+The database holds version-2 `StationDocument` programming, shared contacts,
+operator choices and history. Programming does not contain SDR settings or passwords.
 If the database cannot be opened, management stays available and the radio
 stays off. Missing hardware settings also keep the radio off; the host never
 picks a default device.
@@ -220,7 +220,8 @@ A record is `{contact,version,route_error}`. Contact data is
 `{id,name,callsign,target}` with no display-order field.
 `target` is `{kind:"issi",issi}` or
 `{kind:"external",gateway,number}`. Use version `0` to create a new ID and
-the current row version to update or delete it.
+the current row version to update or delete it. Send that value back unchanged.
+Versions can jump; they do not restart at `1` when an imported ID is recreated.
 
 Keep the returned `scope:{store_id,recovery_epoch}` and send it back on
 writes and later pages. It prevents an old client from writing into a restored

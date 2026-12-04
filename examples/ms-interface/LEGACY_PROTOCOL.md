@@ -6,8 +6,8 @@ uses the [current host interface](README.md) instead.
 
 The application payload schema is **`bluestation-ms-interface-6`**.
 The unified session protocol is **`magentastation-ms-v1`**, version **1**.
-These are independent versions: the existing SAP payload catalog is reused
-inside a new, explicitly implementation-defined session envelope.
+The payload and connection have separate versions. This connection wrapper
+is defined by the project, not ETSI.
 
 ## Connection direction and encoding
 
@@ -23,8 +23,8 @@ The listener is loopback-only. No native WSS/non-loopback mode is claimed.
 For remote access use a configured token plus an authenticated encrypted
 tunnel/TLS terminator to loopback. Native clients omit `Origin`; browser origins
 must exactly match `[interface] allowed_origins`, which defaults to empty.
-Optional token authentication is performed in the first application frame,
-before registering ownership or dispatching anything. Never put tokens in URLs
+The first application frame checks the configured token before giving control
+or accepting commands. Never put tokens in URLs
 or logs. See [legacy configuration](../../docs/LEGACY_MS_CONFIG.md#unified-ms-interface).
 
 Only explicit `[interface] mode = "Legacy"` retains the old outbound
