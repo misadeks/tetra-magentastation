@@ -29,7 +29,7 @@
 - The MS owns its database and API. Browser and native MMI clients read and change data through that API, not by opening the SQLite file.
 - Store codeplug settings and shared records in typed SQLite columns and related rows. Do not use JSON documents or generic property tables as the normal database layout.
 - Use foreign keys, checks and indexes for relationships, valid values and common queries. Keep binary payloads as bytes.
-- Keep the full schema documented, including columns, relationships, constraints, indexes and supported migrations. Update that documentation with every schema change.
+- Keep the full schema and relationship graphs documented, including columns, relationships, constraints, indexes and supported migrations. Update that documentation with every schema change.
 - Keep JSON for public API messages and import/export. Do not store a second authoritative JSON or compiled copy of relational settings.
 - Keep save and activation bookkeeping as small as possible while preserving conflict checks, safe retries and recovery.
 - Keep frequently changed contacts in the shared address book, separate from codeplug versions and radio restart.
@@ -67,3 +67,14 @@
 - Test failed commits, full/read-only storage, competing edits and interrupted migrations where relevant.
 - Software crash tests do not prove physical power-loss safety or hardware timing.
 - Keep internal plans, reviews, prototypes and screenshots outside Git. Finished user documentation belongs in the repository.
+
+## Release versions and CI
+
+- CI validation and binary builds run only for pushed stable release tags named `vMAJOR.MINOR.PATCH`, such as `v0.5.10`. Do not add branch, pull-request or manual triggers unless the user asks.
+- Create or publish a release, version tag or prerelease only when the user explicitly requests it. Do not create a tag just to trigger CI.
+- Choose an unused version using semantic versioning. Update `[workspace.package].version` in `Cargo.toml` and let Cargo update the workspace package entries in `Cargo.lock`; do not hand-edit the lockfile.
+- Keep the application release version separate from database, host-file, codeplug and protocol versions. Change those format versions only when their formats require it, with matching compatibility and migration documentation.
+- Before tagging, run the workspace tests, schema-documentation checks, strict Clippy, formatting, browser tests and reference-client tests locally. Resolve failures and review the exact release commit.
+- Record user-visible changes, compatibility limits and required database migration or rollback steps in the release notes.
+- Create an annotated tag matching the workspace version on the committed release source, then push that exact tag only when publishing the requested release. The tag push runs the existing validation and binary-build workflows.
+- Never move, overwrite, force-push or reuse a published release tag. The workflows build release artifacts; they do not by themselves publish a GitHub Release or deploy a device.
