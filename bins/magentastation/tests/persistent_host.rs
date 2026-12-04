@@ -487,7 +487,7 @@ fn shared_contacts_have_own_versions_notifications_and_survive_programming_rollb
         "contacts.save",
         json!({"scope":first["scope"],"expected_version":0,"contact":contact}),
     );
-    assert_eq!(saved["version"], 1);
+    assert!(saved["version"].as_u64().unwrap() > 0);
     assert!(saved["route_error"].is_null());
     let event = loop {
         let frame = Client::read(&mut observer.socket);
@@ -497,7 +497,7 @@ fn shared_contacts_have_own_versions_notifications_and_survive_programming_rollb
     };
     assert_eq!(event["payload"]["scope"], first["scope"]);
     assert_eq!(event["payload"]["id"], "dispatch");
-    assert_eq!(event["payload"]["version"], 1);
+    assert_eq!(event["payload"]["version"], saved["version"]);
     assert_eq!(editor.ok("config.read", json!({}))["revision"], original["revision"]);
     assert_eq!(
         editor.ok("host.status", json!({}))["engine"]["generation"],
@@ -506,20 +506,23 @@ fn shared_contacts_have_own_versions_notifications_and_survive_programming_rollb
     contact["name"] = json!("Renamed dispatch");
     let updated = observer.ok(
         "contacts.save",
-        json!({"scope":first["scope"],"expected_version":1,"contact":contact}),
+        json!({"scope":first["scope"],"expected_version":saved["version"],"contact":contact}),
     );
-    assert_eq!(updated["version"], 2);
+    assert!(updated["version"].as_u64().unwrap() > saved["version"].as_u64().unwrap());
     assert_eq!(
         editor.call(
             "contacts.save",
-            json!({"scope":first["scope"],"expected_version":1,"contact":contact})
+            json!({"scope":first["scope"],"expected_version":saved["version"],"contact":contact})
         )["error"]["code"],
         "conflict"
     );
     let mut stale = first["scope"].clone();
     stale["recovery_epoch"] = json!("old-restore");
     assert_eq!(
-        editor.call("contacts.delete", json!({"scope":stale,"id":"dispatch","expected_version":2}))["error"]["code"],
+        editor.call(
+            "contacts.delete",
+            json!({"scope":stale,"id":"dispatch","expected_version":updated["version"]})
+        )["error"]["code"],
         "resync_required"
     );
     let mut programming = original["document"].clone();
@@ -543,18 +546,25 @@ fn shared_contacts_have_own_versions_notifications_and_survive_programming_rollb
     let selected = editor.ok("operator.update", json!({"expected_version":operator["version"],"state":selection}));
     let deleted = editor.ok(
         "contacts.delete",
-        json!({"scope":first["scope"],"id":"dispatch","expected_version":2}),
+        json!({"scope":first["scope"],"id":"dispatch","expected_version":updated["version"]}),
     );
-    assert_eq!(deleted["version"], 3);
+    assert!(deleted["version"].as_u64().unwrap() > updated["version"].as_u64().unwrap());
     assert_eq!(deleted["deleted"], true);
     let cleared = editor.ok("operator.read", json!({}));
     assert!(cleared["state"]["selected_contact"].is_null());
     assert!(cleared["version"].as_u64().unwrap() > selected["version"].as_u64().unwrap());
     assert_eq!(editor.call("contacts.get", json!({"id":"dispatch"}))["error"]["code"], "not_found");
+    let recreated = editor.ok(
+        "contacts.save",
+        json!({"scope":first["scope"],"expected_version":0,"contact":contact}),
+    );
+    assert!(recreated["version"].as_u64().unwrap() > deleted["version"].as_u64().unwrap());
     assert_eq!(
         editor.call(
             "contacts.save",
-            json!({"scope":first["scope"],"expected_version":0,"contact":contact})
+            json!({
+                "scope":first["scope"],"expected_version":updated["version"],"contact":contact
+            })
         )["error"]["code"],
         "conflict"
     );
@@ -578,7 +588,7 @@ fn external_contact_keeps_its_gateway_reference_when_programming_changes() {
     let scope = editor.ok("contacts.list", json!({}))["scope"].clone();
     let contact = json!({"id":"phone","name":"Phone contact","callsign":null,
         "target":{"kind":"external","gateway":"phone-gateway","number":"12345"}});
-    editor.ok("contacts.save", json!({"scope":scope,"expected_version":0,"contact":contact}));
+    let contact_saved = editor.ok("contacts.save", json!({"scope":scope,"expected_version":0,"contact":contact}));
     let operator = editor.ok("operator.read", json!({}));
     let mut selected = operator["state"].clone();
     selected["selected_contact"] = json!("phone");
@@ -593,11 +603,14 @@ fn external_contact_keeps_its_gateway_reference_when_programming_changes() {
     editor.ok("config.apply", json!({"revision":saved["revision"]}));
     editor.ready();
     let unavailable = editor.ok("contacts.get", json!({"id":"phone"}));
-    assert_eq!(unavailable["version"], 1);
+    assert_eq!(unavailable["version"], contact_saved["version"]);
     assert_eq!(unavailable["contact"]["target"]["gateway"], "phone-gateway");
     assert_eq!(unavailable["route_error"]["code"], "route_unavailable");
     assert_eq!(
-        editor.call("contacts.save", json!({"scope":scope,"expected_version":1,"contact":contact}))["error"]["code"],
+        editor.call(
+            "contacts.save",
+            json!({"scope":scope,"expected_version":contact_saved["version"],"contact":contact})
+        )["error"]["code"],
         "validation_failed"
     );
     let unchanged = editor.ok("operator.read", json!({}));
@@ -608,7 +621,10 @@ fn external_contact_keeps_its_gateway_reference_when_programming_changes() {
     editor.ok("config.apply", json!({"revision":original["revision"]}));
     editor.ready();
     assert!(editor.ok("contacts.get", json!({"id":"phone"}))["route_error"].is_null());
-    assert_eq!(editor.ok("contacts.get", json!({"id":"phone"}))["version"], 1);
+    assert_eq!(
+        editor.ok("contacts.get", json!({"id":"phone"}))["version"],
+        contact_saved["version"]
+    );
 }
 
 #[test]

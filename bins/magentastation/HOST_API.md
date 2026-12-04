@@ -220,8 +220,11 @@ A record is `{contact,version,route_error}`. Contact data is
 `{id,name,callsign,target}` with no display-order field.
 `target` is `{kind:"issi",issi}` or
 `{kind:"external",gateway,number}`. Use version `0` to create a new ID and
-the current row version to update or delete it. Send that value back unchanged.
-Versions can jump; they do not restart at `1` when an imported ID is recreated.
+the current row version to update or delete it.
+Treat versions as opaque returned numbers, not row counters. Do not assume a
+new contact has version `1` or calculate the next version. Deleting frees the
+row; a later explicit create may reuse its ID with a new version. An old
+update version still fails rather than overwriting that new contact.
 
 Keep the returned `scope:{store_id,recovery_epoch}` and send it back on
 writes and later pages. It prevents an old client from writing into a restored
