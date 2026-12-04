@@ -86,7 +86,9 @@ if sent, it must be in the configured origin allowlist. It must still provide
 the normal WebSocket upgrade headers and negotiate
 `Sec-WebSocket-Protocol: magentastation-host-v1`.
 Discovery can be disabled or unavailable; management stays available. A
-loopback-only listener is not advertised.
+loopback-only listener is not advertised. See [MS_DISCOVERY.md](MS_DISCOVERY.md)
+for host configuration and interface behavior; it does not change this
+authentication or radio contract.
 
 ## 3. Sign in and bootstrap
 

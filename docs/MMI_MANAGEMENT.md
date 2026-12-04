@@ -121,9 +121,12 @@ test proves RF timing.
 `reason:string?`, and `service_type:"_magentastation._tcp.local."`.
 For an enabled reachable configuration it also has `name:string`,
 `authority:string`, `port:u16`, and `tls:boolean`.
-Do not require those additional fields when disabled or configuration failed.
+Do not require those additional fields when disabled or endpoint selection failed.
 `running` means the daemon/registration is active, not that every network
-interface can reach the station. A discovery error does not shut down the API.
+interface can reach the station. `name` is the configured display name, not
+necessarily the collision-renamed DNS-SD instance. A runtime discovery error
+does not shut down the API. Invalid host configuration is still rejected at
+startup; it is not silently repaired.
 
 ## Programming operations
 
