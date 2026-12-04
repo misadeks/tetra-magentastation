@@ -35,6 +35,7 @@ Paths are relative to that file. Unknown settings are rejected.
 | `management.allowed_origins` | Allowed browser origins |
 | `management.token_file` | Protected credential file |
 | `management.tls` | Certificate and private-key file paths |
+| `management.discovery` | mDNS enabled/name and optional advertised authority; loopback is not advertised |
 | `logging.filter`, `directory` | Log level/filter and optional file directory |
 | `recovery.backup_directory` | Backup directory |
 | `recovery.allow_last_good_fallback` | Whether startup may try the last successful version |
@@ -49,6 +50,10 @@ Those are configured limits, not a claim that hardware has been measured.
 The listener defaults to loopback. Non-loopback access needs real TLS,
 credentials, and matching authority/origin settings. Clients must verify the
 certificate. Never disable verification to make a connection work.
+
+The host can advertise `_magentastation._tcp.local.` for Android/PC discovery.
+It publishes endpoint metadata only; existing TLS, token, authority and role
+checks still apply. See [mDNS discovery](MS_DISCOVERY.md).
 
 Credentials may grant management access, controller access, or both. See the
 [API reference](../bins/magentastation/HOST_API.md#connect-and-sign-in).

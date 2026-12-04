@@ -109,6 +109,7 @@ pub struct Service {
     pub lifetime: String,
     pub supervisor: Supervisor,
     pub storage: Arc<Mutex<Value>>,
+    pub discovery: Arc<Mutex<Value>>,
     pub requests: Sender<ApiRequest>,
     hub: Arc<Mutex<Hub>>,
     started: Instant,
@@ -128,6 +129,7 @@ impl Service {
             supervisor,
             requests,
             storage: Arc::new(Mutex::new(json!({"state":"unavailable","reason":"storage opening","heads":null}))),
+            discovery: Arc::new(Mutex::new(json!({"state":"disabled","reason":"listener not initialized"}))),
             hub: Arc::new(Mutex::new(Hub::default())),
             started: Instant::now(),
             recording_dropped: Arc::default(),
@@ -204,6 +206,7 @@ impl Service {
     fn status_with_engine(&self, engine: super::supervisor::EngineState, held: bool) -> Value {
         json!({
             "host_lifetime":self.lifetime,"storage":*self.storage.lock().unwrap(),
+            "discovery":*self.discovery.lock().unwrap(),
             "engine":engine,"controller":{"held":held},
             "hardware":self.bootstrap["hardware"],
             "capabilities":self.capabilities()
@@ -225,6 +228,7 @@ impl Service {
             .unwrap_or(Value::Null);
         json!({
             "version":1,"host_lifetime":self.lifetime,
+            "discovery":*self.discovery.lock().unwrap(),
             "host":{"state":"running","uptime_ms":self.started.elapsed().as_millis() as u64},
             "storage":*self.storage.lock().unwrap(),"engine":engine,
             "measurements":{

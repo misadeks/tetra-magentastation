@@ -214,6 +214,7 @@ pub struct Server {
     config: Arc<ManagementConfig>,
     credentials: Arc<Vec<Credential>>,
     tls: Option<Arc<rustls::ServerConfig>>,
+    discovery: super::discovery::Discovery,
     service: Service,
     running: Arc<AtomicBool>,
 }
@@ -225,20 +226,28 @@ impl Server {
         let listener =
             TcpListener::bind((config.management.bind, config.management.port)).map_err(|e| format!("management bind failed: {e}"))?;
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let discovery = super::discovery::Discovery::start(
+            &config.management,
+            listener.local_addr().map_err(|e| e.to_string())?,
+            &service.lifetime,
+            service.discovery.clone(),
+        );
         Ok(Self {
             listener,
             config: Arc::new(config.management.clone()),
             credentials: Arc::new(credentials),
             tls,
+            discovery,
             service,
             running,
         })
     }
 
-    pub fn run(self) -> Result<(), String> {
+    pub fn run(mut self) -> Result<(), String> {
         let count = Arc::new(AtomicUsize::new(0));
         let mut threads = Vec::new();
         while self.running.load(Ordering::Acquire) {
+            self.discovery.poll();
             for _ in 0..MAX_CONNECTIONS {
                 let (tcp, _) = match self.listener.accept() {
                     Ok(pair) => pair,

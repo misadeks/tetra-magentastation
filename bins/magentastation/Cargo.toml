@@ -29,6 +29,7 @@ crossbeam-channel = { workspace = true }
 uuid = { workspace = true }
 tungstenite = { workspace = true }
 rustls-pemfile = "2"
+mdns-sd = { version = "0.22.1", default-features = false, features = ["logging"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

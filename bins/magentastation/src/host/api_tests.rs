@@ -151,6 +151,7 @@ issi = 1000002
             served_authorities: vec!["127.0.0.1:9100".into()],
             token_file: None,
             tls: None,
+            discovery: Default::default(),
         },
         logging: Default::default(),
         recovery: Default::default(),

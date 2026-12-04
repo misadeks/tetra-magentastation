@@ -47,6 +47,26 @@ pub struct ManagementConfig {
     pub served_authorities: Vec<String>,
     pub token_file: Option<PathBuf>,
     pub tls: Option<TlsConfig>,
+    #[serde(default)]
+    pub discovery: DiscoveryConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DiscoveryConfig {
+    pub enabled: bool,
+    pub name: String,
+    pub authority: Option<String>,
+}
+
+impl Default for DiscoveryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            name: "MagentaStation".into(),
+            authority: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -175,6 +195,14 @@ impl HostConfig {
                 return Err(invalid("served authorities must be exact host[:port] values"));
             }
         }
+        if m.discovery.name.trim().is_empty() || m.discovery.name.len() > 63 || m.discovery.name.chars().any(char::is_control) {
+            return Err(invalid("discovery name must be 1..63 bytes without control characters"));
+        }
+        if let Some(authority) = &m.discovery.authority
+            && !m.served_authorities.iter().any(|allowed| allowed.eq_ignore_ascii_case(authority))
+        {
+            return Err(invalid("discovery authority must be one of the served authorities"));
+        }
         for origin in &m.allowed_origins {
             if !(origin.starts_with("https://") || origin.starts_with("http://"))
                 || origin.contains(['*', '\r', '\n', '@', '?', '#'])
@@ -202,5 +230,38 @@ impl HostConfig {
             authentication_configured: self.management.token_file.is_some(),
             tls_configured: self.management.tls.is_some(),
         }
+    }
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+
+    fn config() -> HostConfig {
+        toml::from_str(include_str!("../../../example_config/host.toml")).unwrap()
+    }
+
+    #[test]
+    fn existing_host_files_get_compatible_discovery_defaults() {
+        let config = config();
+        assert!(config.management.discovery.enabled);
+        assert_eq!(config.management.discovery.name, "MagentaStation");
+        assert!(config.management.discovery.authority.is_none());
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn discovery_name_and_authority_are_bounded_and_explicit() {
+        let mut config = config();
+        for name in ["".into(), " ".into(), "bad\nname".into(), "x".repeat(64), "\u{e9}".repeat(32)] {
+            config.management.discovery.name = name;
+            assert!(config.validate().is_err());
+        }
+        config.management.discovery.name = "x".repeat(63);
+        config.validate().unwrap();
+        config.management.discovery.authority = Some("unlisted.local:9100".into());
+        assert!(config.validate().is_err());
+        config.management.discovery.authority = Some("127.0.0.1:9100".into());
+        config.validate().unwrap();
     }
 }

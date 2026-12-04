@@ -96,6 +96,7 @@ codeplug validation and SQLite storage. Portable cores do not depend on it.
 - [MS architecture and limitations](docs/MS_MODE.md)
 - [Control, telemetry, provisioning and speech interface](examples/ms-interface/README.md)
 - [Persistent host API and native-client contract](bins/magentastation/HOST_API.md)
+- [mDNS discovery for Android and PC clients](docs/MS_DISCOVERY.md)
 - [ETSI user-SAP catalog and implementation coverage](docs/MS_USER_SAP.md)
 - [Portable Rust/C integration and memory budgets](docs/PORTABLE_MS.md)
 - [Portable MLE component](docs/PORTABLE_MLE.md)

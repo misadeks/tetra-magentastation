@@ -1,4 +1,5 @@
 mod api;
+mod discovery;
 pub mod engine;
 mod history;
 mod ipc;

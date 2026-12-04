@@ -65,6 +65,10 @@ The sample address is loopback-only. A different device needs a reachable
 secured listener or a separately secured tunnel. Never expose an unprotected
 plaintext listener just to make the address reachable.
 
+On a configured USB/local-network listener, apps can find the host using
+[mDNS/DNS-SD](MS_DISCOVERY.md). Loopback-only hosts are not advertised.
+Discovery does not configure USB networking or replace TLS/token authentication.
+
 ## Create a new station
 
 A missing database is not proof of first installation. It might be lost

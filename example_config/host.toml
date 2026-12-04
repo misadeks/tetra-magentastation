@@ -19,6 +19,12 @@ served_authorities = ["127.0.0.1:9100", "localhost:9100"]
 allowed_origins = ["http://127.0.0.1:9100", "http://localhost:9100"]
 token_file = "station-data/management.token"
 
+# Discovery defaults to enabled; a loopback-only listener is not advertised.
+# [management.discovery]
+# enabled = true
+# name = "MagentaStation"
+# authority must already be present in management.served_authorities.
+
 # Non-loopback access requires actual TLS and an explicitly trusted authority.
 # [management.tls]
 # certificate_file = "station-data/server.crt"
