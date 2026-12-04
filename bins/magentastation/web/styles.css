@@ -99,10 +99,23 @@ main { padding: 24px 28px 44px; margin: 0 auto; min-width: 0; max-width: 1780px;
 .actions > input { flex: 1 1 140px; min-width: 0; }
 .history-toolbar { margin: 0 0 20px; }
 .observation-age { margin: -10px 0 22px; }
-.auth-panel { max-width: 630px; margin: 34px auto; padding: 32px; border: 1px solid var(--line); background: #fff; border-radius: 7px; }
-.auth-panel form { margin-top: 28px; }
-.auth-panel button[type="submit"] { margin-top: 22px; }
-.setup-help { margin-top: 28px; border-top: 1px solid var(--line); padding-top: 20px; }
+.workspace[data-area="locked"] main { padding: 32px 24px; }
+.auth-panel { width: 100%; max-width: 448px; flex-shrink: 0; margin: auto; padding: 36px; border: 1px solid var(--line); background: var(--surface); border-radius: 8px; }
+.auth-brand { display: flex; align-items: center; gap: 12px; font-size: 1.125rem; font-weight: 700; margin-bottom: 32px; }
+.auth-brand img { display: block; flex-shrink: 0; }
+.auth-heading h1 { font-size: 1.75rem; }
+.auth-heading p { color: var(--muted); font-size: .875rem; margin-top: 8px; }
+.auth-address { margin-top: 24px; font-size: .8125rem; }
+.auth-address span { display: block; color: var(--muted); margin-bottom: 3px; }
+.auth-address strong { display: block; overflow-wrap: anywhere; font-weight: 600; }
+.auth-transport { padding: 12px; border: 1px solid #dec691; border-radius: 5px; background: #fff8e9; color: #75500e; font-size: .8125rem; line-height: 1.55; }
+.auth-address + .auth-transport { margin-top: 16px; }
+.auth-panel form { margin-top: 24px; }
+.auth-panel input { min-height: 48px; font-size: 1rem; }
+.auth-panel button[type="submit"] { width: 100%; min-height: 48px; margin-top: 20px; }
+.setup-help { margin-top: 24px; border-top: 1px solid var(--line); padding-top: 8px; }
+.setup-help summary { display: list-item; padding: 12px 0; font-weight: 500; color: var(--muted); }
+.setup-help > p { font-size: .8125rem; margin-top: 0; padding-bottom: 12px; }
 summary { cursor: pointer; font-size: .875rem; font-weight: 600; }
 details > p { font-size: .875rem; color: var(--muted); margin-top: 12px; }
 .notice { padding: 14px 16px; border: 1px solid #b6cce3; border-radius: 5px; color: #214463; background: #edf5fd; margin-bottom: 22px; font-size: .875rem; overflow-wrap: anywhere; }
@@ -241,7 +254,7 @@ dialog p { margin-top: 14px; }
   .connection-tools button { padding: 8px; font-size: .75rem; }
   .section-heading { flex-wrap: wrap; gap: 16px; margin-bottom: 22px; }
   h1 { font-size: 1.5rem; }
-  .auth-panel { margin: 12px 0; padding: 24px; }
+  .auth-panel { padding: 24px; }
   .domain-nav { display: block; }
   .domain-nav > h2, .domain-nav details { display: none; }
   .mobile-domain { display: block; }

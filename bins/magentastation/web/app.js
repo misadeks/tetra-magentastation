@@ -1695,6 +1695,7 @@ function render() {
   const openMaintenancePanels = state.area === "maintenance" ? new Set(
     [...$("#content").querySelectorAll("details[open]")].map((panel) => panel.querySelector("summary")?.textContent)) : null;
   $(".workspace").dataset.area = state.locked ? "locked" : state.area;
+  $(".topbar").hidden = state.locked;
   syncSectionNavigation();
   if (!state.locked) {
     const menu = $("#module-list");
@@ -1779,9 +1780,14 @@ api.addEventListener("fault", ({ detail }) => {
 });
 $("#auth-form").addEventListener("submit", async (event) => {
   event.preventDefault();
+  if ($("#connect").disabled) return;
   const credential = $("#credential").value;
   $("#credential").value = "";
+  $("#credential").disabled = true;
+  $("#credential").removeAttribute("aria-invalid");
   $("#connect").disabled = true;
+  $("#connect").textContent = "Connecting...";
+  $("#auth-form").setAttribute("aria-busy", "true");
   $("#auth-error").hidden = true;
   try {
     await api.connect(credential);
@@ -1798,14 +1804,21 @@ $("#auth-form").addEventListener("submit", async (event) => {
     $("#connection").textContent = "Not connected";
     $("#connection").setAttribute("aria-label", "Not connected"); $("#connection").title = "Not connected";
     $("#auth-error").textContent = explainError(error); $("#auth-error").hidden = false;
-    $("#credential").focus();
-  } finally { $("#connect").disabled = false; }
+    if (error.code === "unauthorized") $("#credential").setAttribute("aria-invalid", "true");
+  } finally {
+    $("#credential").disabled = false; $("#connect").disabled = false;
+    $("#connect").textContent = "Unlock station";
+    $("#auth-form").setAttribute("aria-busy", "false");
+    if (state.locked) $("#credential").focus();
+  }
 });
+$("#credential").addEventListener("input", () => $("#credential").removeAttribute("aria-invalid"));
 $("#disconnect").addEventListener("click", () => {
   api.close(); state.connected = false; state.locked = true; draft.stage = null;
   $("#auth").hidden = false; $("#station").hidden = true; $("#disconnect").hidden = true;
   $("#connection").textContent = "Locked"; $("#connection").dataset.state = "offline";
   $("#connection").setAttribute("aria-label", "Locked"); $("#connection").title = "Locked";
+  $("#auth-error").hidden = true; $("#credential").removeAttribute("aria-invalid");
   render();
   $("#credential").focus();
 });
@@ -1855,4 +1868,8 @@ setInterval(() => {
   const age = $("#snapshot-age");
   if (age && state.statusObservedAt) age.textContent = `Status snapshot received ${Math.max(0, Math.floor((Date.now() - state.statusObservedAt) / 1000))} seconds ago. ${state.connected ? "Refresh for a new observation." : "Offline; this is not current health."}`;
 }, 1000);
+$("#auth-address").textContent = location.host;
+$("#auth-transport").hidden = location.protocol !== "http:";
+$("#auth-tls-help").hidden = location.protocol !== "https:";
+$("#connect").disabled = false;
 route();

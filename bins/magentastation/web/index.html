@@ -12,7 +12,7 @@
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
-  <header class="topbar">
+  <header class="topbar" hidden>
     <button id="section-toggle" class="section-toggle" type="button" aria-controls="section-drawer" aria-haspopup="dialog" aria-expanded="false" hidden>Sections</button>
     <a class="brand" href="#talkgroups" aria-label="MagentaStation talkgroups">
       <img src="/magentastation.svg" width="38" height="38" alt="">
@@ -44,21 +44,27 @@
     <main id="main" tabindex="-1">
       <noscript><div class="notice error">JavaScript is required for the device editor. No configuration has been changed.</div></noscript>
       <section id="auth" class="auth-panel" aria-labelledby="auth-title">
-        <div class="section-heading">
-          <div><h1 id="auth-title">Connect to this station</h1>
-          <p>Authenticate before viewing programming, shared messages, or diagnostics.</p></div>
+        <div class="auth-brand">
+          <img src="/magentastation.svg" width="40" height="40" alt="">
+          <span>MagentaStation</span>
         </div>
-        <form id="auth-form">
+        <div class="auth-heading">
+          <h1 id="auth-title">Unlock station</h1>
+          <p>Enter your credential to manage this station.</p>
+        </div>
+        <p class="auth-address"><span>Station address</span><strong id="auth-address"></strong></p>
+        <p id="auth-transport" class="auth-transport" hidden><strong>Unencrypted connection.</strong> HTTP does not encrypt your credential or traffic. Only continue on a network you trust.</p>
+        <form id="auth-form" method="post" aria-busy="false">
           <label for="credential">Management credential</label>
-          <input id="credential" name="credential" type="password" autocomplete="off" spellcheck="false" aria-describedby="credential-help" required>
-          <p id="credential-help" class="help">Use the credential provisioned on this MagentaStation. It stays in this page's memory and is cleared when you lock or reload.</p>
-          <button id="connect" class="primary" type="submit">Unlock station</button>
+          <input id="credential" name="credential" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="credential-help auth-error" required>
+          <p id="credential-help" class="help">Not saved by this page. Lock or reload to end the session.</p>
+          <div id="auth-error" class="notice error" role="alert" hidden></div>
+          <button id="connect" class="primary" type="submit" disabled>Unlock station</button>
         </form>
-        <div id="auth-error" class="notice error" role="alert" hidden></div>
         <details class="setup-help">
-          <summary>First connection or certificate problem?</summary>
-          <p>Use the address and credential supplied by the device administrator. If your browser does not trust the device certificate, install the administrator-provided certificate through your operating system or browser. This page cannot bypass certificate trust.</p>
-          <p>Management access does not claim the native app's radio-control lease. Host listener, authentication, and database-location settings are managed separately in the host configuration.</p>
+          <summary>Connection help</summary>
+          <p>Ask the station administrator for its address and a management credential.</p>
+          <p id="auth-tls-help" hidden>Certificate warning? Ask the administrator for the correct address and trusted certificate. This page cannot bypass browser certificate checks.</p>
         </details>
       </section>
       <div id="station" hidden>

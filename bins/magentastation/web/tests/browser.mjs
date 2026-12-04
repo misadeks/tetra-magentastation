@@ -104,14 +104,57 @@ try {
       assert.deepEqual(await page.evaluate(() => [isSecureContext, typeof crypto.randomUUID, typeof crypto.getRandomValues]),
         [false, "undefined", "function"]);
     }
-    await page.getByRole("heading", { name: "Connect to this station", exact: true }).waitFor();
+    await page.getByRole("heading", { name: "Unlock station", exact: true }).waitFor();
+    assert.equal(await page.locator(".topbar").isVisible(), false, "locked screens must not show editor chrome");
+    assert.equal(await page.getByRole("navigation").count(), 0);
+    assert.equal(await page.locator("#auth-address").textContent(), new URL(baseUrl).host);
+    assert.equal(await page.locator("#auth-transport").isVisible(), new URL(baseUrl).protocol === "http:");
+    assert.equal(await page.locator("#auth-tls-help").isVisible(), false);
+    assert.equal(await page.locator(".setup-help").evaluate((help) => help.open), false);
+    const loginBounds = await page.locator("#auth").boundingBox();
+    assert.ok(loginBounds.width <= 448 && loginBounds.x >= 0 && loginBounds.y >= 0, JSON.stringify(loginBounds));
+    assert.ok(loginBounds.y + loginBounds.height <= viewport.height, `Login should fit the viewport: ${JSON.stringify(loginBounds)}`);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+    await page.getByText("Connection help", { exact: true }).click();
+    assert.equal(await page.locator("#auth-tls-help").isVisible(), new URL(baseUrl).protocol === "https:",
+      "certificate help belongs only to HTTPS connections");
+    await page.getByText("Connection help", { exact: true }).click();
     await capture("authentication");
+    if (name === "desktop") {
+      await page.setViewportSize({ width: 320, height: 500 });
+      await page.getByText("Connection help", { exact: true }).click();
+      await page.locator("#connect").scrollIntoViewIfNeeded();
+      assert.equal(await page.locator("#connect").evaluate((button) => {
+        const bounds = button.getBoundingClientRect();
+        return bounds.top >= 0 && bounds.bottom <= innerHeight;
+      }), true);
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+      await page.getByText("Connection help", { exact: true }).click();
+      await page.setViewportSize(viewport);
+    }
     if (fixture && name === "desktop") {
       await login("wrong-fixture-credential");
       await page.locator("#auth-error").waitFor({ state: "visible" });
       assert.match(await page.locator("#auth-error").textContent(), /Authentication failed/);
+      assert.equal(await page.locator("#credential").getAttribute("aria-invalid"), "true");
+      assert.equal(await page.evaluate(() => document.activeElement.id), "credential");
+      assert.equal(await page.locator("#credential").inputValue(), "");
+      assert.equal(await page.locator("#auth-form").getAttribute("aria-busy"), "false");
+      await capture("authentication-error");
     }
+    if (fixture) fixture.pauseHello = true;
     await login();
+    if (fixture) {
+      await page.getByRole("button", { name: "Connecting...", exact: true }).waitFor();
+      assert.equal(await page.locator("#connect").isEnabled(), false);
+      assert.equal(await page.locator("#credential").isEnabled(), false);
+      assert.equal(await page.locator("#credential").inputValue(), "");
+      assert.equal(await page.locator("#auth-form").getAttribute("aria-busy"), "true");
+      assert.equal(await page.locator("#auth-error").isVisible(), false);
+      assert.equal(await page.locator(".topbar").isVisible(), false);
+      fixture.pauseHello = false;
+      fixture.resumeHello();
+    }
     await page.getByRole("heading", { name: "Talkgroups", exact: true }).waitFor();
     await page.locator('#content[aria-busy="false"]').waitFor();
     await page.locator(".organize-shell").waitFor();
@@ -544,6 +587,9 @@ try {
       await page.getByRole("button", { name: "Reconnect", exact: true }).waitFor();
       assert.equal(await firstName().inputValue(), "Preserved offline draft");
       await page.getByRole("button", { name: "Reconnect", exact: true }).click();
+      await page.getByRole("heading", { name: "Unlock station", exact: true }).waitFor();
+      assert.equal(await page.locator(".topbar").isVisible(), false);
+      assert.equal(await page.evaluate(() => document.activeElement.id), "credential");
       await login();
       await firstName().waitFor();
       assert.equal(await firstName().inputValue(), "Preserved offline draft");
@@ -689,6 +735,27 @@ try {
     assert.deepEqual(errors, [], `${name} browser runtime errors`);
     console.log(`${name}: ${fixture ? "200-folder organization, inline edits, one Write/CAS, pinned Apply retry, restart cancellation, draft reconnect/conflict, history and maintenance" : "actual offline host domains/status/history"}`);
     await context.close();
+  }
+  if (!realUrl) {
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    await page.route("https://station-login.test/**", async (route) => {
+      const asset = assets.get(new URL(route.request().url()).pathname);
+      if (!asset) { await route.abort(); return; }
+      await route.fulfill({ status: 200, contentType: asset[1], body: await readFile(join(root, asset[0])) });
+    });
+    await page.goto("https://station-login.test/");
+    await page.waitForFunction(() => !document.querySelector("#connect").disabled);
+    assert.equal(await page.locator("#auth-transport").isVisible(), false, "HTTPS must not show a plaintext warning");
+    await page.getByText("Connection help", { exact: true }).click();
+    assert.equal(await page.locator("#auth-tls-help").isVisible(), true);
+    await context.close();
+    const noScript = await browser.newContext({ javaScriptEnabled: false });
+    const locked = await noScript.newPage();
+    await locked.goto(baseUrl);
+    assert.equal(await locked.locator("#connect").isEnabled(), false, "do not submit credentials without the JS handshake");
+    assert.equal(await locked.locator(".topbar").isVisible(), false);
+    await noScript.close();
   }
 } finally {
   if (browser) await browser.close();

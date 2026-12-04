@@ -119,8 +119,13 @@ export async function installStationFixture(page, name) {
       };
       if (request.type === "hello") {
         if (request.token !== "fixture-only-credential") { send({ type: "error", code: "unauthorized", message: "Synthetic rejected credential" }); return; }
-        send({ type: "welcome", version: 1, session: `fixture-${name}`, host_lifetime: "TEST_FIXTURE_NOT_RADIO", roles: ["management"], capabilities: {}, max_message_bytes: 1048576, heartbeat_seconds: 5, timeout_seconds: 15 });
-        send({ type: "snapshot", sequence: 0, status: status(), health: fixtureHealth() }); return;
+        const welcome = () => {
+          send({ type: "welcome", version: 1, session: `fixture-${name}`, host_lifetime: "TEST_FIXTURE_NOT_RADIO", roles: ["management"], capabilities: {}, max_message_bytes: 1048576, heartbeat_seconds: 5, timeout_seconds: 15 });
+          send({ type: "snapshot", sequence: 0, status: status(), health: fixtureHealth() });
+        };
+        if (fixture.pauseHello) fixture.resumeHello = welcome;
+        else welcome();
+        return;
       }
       let result;
       const error = (code, message, details) => send({ type: "response", id: request.id, error: { code, message, details } });
