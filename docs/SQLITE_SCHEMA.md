@@ -25,6 +25,9 @@ data. An older reader must refuse a newer format.
 
 ## How the data is organized
 
+The [relationship graphs](SQLITE_SCHEMA_GRAPH.md) show every application table
+and declared foreign key, with actual programming and shared-record columns.
+
 Programming belongs to a saved version. Subscriber settings, networks, duplex
 overrides, folders, talkgroups, acquisition lists, scanlists and startup choices
 are ordinary rows related to that version. List membership and order have

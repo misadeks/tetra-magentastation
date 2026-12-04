@@ -92,6 +92,7 @@ codeplug validation and SQLite storage. Portable cores do not depend on it.
 - [Setup: radio, MMI and audio](docs/MS_GETTING_STARTED.md)
 - [Radio configuration reference](docs/MS_CONFIG.md)
 - [Full SQLite schema, relationships and migrations](docs/SQLITE_SCHEMA.md)
+- [SQLite relationship graphs](docs/SQLITE_SCHEMA_GRAPH.md)
 - [MS architecture and limitations](docs/MS_MODE.md)
 - [Control, telemetry, provisioning and speech interface](examples/ms-interface/README.md)
 - [Persistent host API and native-client contract](bins/magentastation/HOST_API.md)
