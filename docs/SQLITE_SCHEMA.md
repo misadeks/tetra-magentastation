@@ -8,6 +8,8 @@ Codeplug settings and shared records use typed columns and related rows.
 There is no authoritative JSON codeplug, contact body, history body or compiled
 configuration stored beside them. JSON remains the public API and import/export
 format. Message bytes are binary data, not a JSON array.
+The small external station-ID binding file and migration receipt retain
+their file formats; they are not JSON records inside SQLite.
 
 ## Format versions
 
@@ -138,6 +140,11 @@ Migration from supported format `1` or `2` requires a protected original backup
 and records the conversion result. It preserves programming and shared data;
 it does not choose hardware from an old codeplug or silently create a new
 station identity. A failed migration must leave recoverable original data.
+
+Historical validation profiles stay with their saved versions. Migration
+preserves old programming even when today's radio has narrower limits.
+Loading or applying it still checks the current host hardware and limits;
+successful storage migration is not permission to transmit with old settings.
 
 Use the management backup operation for a consistent live SQLite copy.
 Back up host TOML, binding files and secrets separately. Do not copy a live
