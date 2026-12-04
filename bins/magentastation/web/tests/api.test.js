@@ -41,6 +41,14 @@ test("authentication stays in hello; browser requests management only on same-or
   api.close();
 });
 
+test("explicit HTTP origins use same-origin WS with credentials only in hello", async () => {
+  const { api, socket } = await connectedApi({ location: { href: "http://192.168.7.2:9100/" } });
+  assert.equal(socket.url, "ws://192.168.7.2:9100/ms");
+  assert.equal(socket.url.includes("test-secret"), false);
+  assert.deepEqual(socket.sent[0], { type: "hello", version: 1, token: "test-secret", roles: ["management"] });
+  api.close();
+});
+
 test("disconnect rejects uncertain writes and never replays requests on a new session", async () => {
   const { api, socket } = await connectedApi();
   const pending = api.request("config.commit", { stage_id: "stage", expected_revision: {} });

@@ -1,5 +1,16 @@
 export const clone = (value) => structuredClone(value);
 export const DOCUMENT_VERSION = 2;
+export function randomUuid(crypto = globalThis.crypto) {
+  if (typeof crypto?.randomUUID === "function") return crypto.randomUUID();
+  if (typeof crypto?.getRandomValues !== "function") {
+    throw new Error("Secure random number generation is unavailable in this browser.");
+  }
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
 const canonical = (value) => JSON.stringify(value, (_key, item) => item && typeof item === "object" && !Array.isArray(item)
   ? Object.fromEntries(Object.keys(item).sort().map((key) => [key, item[key]])) : item);
 export const sameDocument = (a, b) => canonical(a) === canonical(b);
@@ -144,7 +155,7 @@ export function newRecord(domain, document, variant = null) {
   const rows = document.codeplug[domain];
   if (!Array.isArray(rows)) throw new Error("This is not a versioned codeplug record.");
   const order = rows.reduce((max, row) => Math.max(max, row.order), 0);
-  const id = `${domain.replaceAll("_", "-")}-${crypto.randomUUID()}`;
+  const id = `${domain.replaceAll("_", "-")}-${randomUuid()}`;
   const base = { id, name: "", order: Math.min(4294967295, order + 10) };
   switch (domain) {
     case "networks": return { ...base, name: null, mcc: 0, mnc: 0, priority_hint: 0, duplex: {} };

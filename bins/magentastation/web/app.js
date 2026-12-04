@@ -4,7 +4,7 @@ import {
   Draft, clone, domains, getPath, setPath, recordFields, singletonFields,
   newRecord, ordered, referencesTo, parseField, sameRevision, revisionLabel, revisionDetail,
   sameDocument, folderMembers, moveTalkgroups, placeTalkgroups, reorderTalkgroups, removeFolderKeepingTalkgroups,
-  DOCUMENT_VERSION, startupHome, setStartupMode, referenceOptions,
+  DOCUMENT_VERSION, startupHome, setStartupMode, referenceOptions, randomUuid,
 } from "./model.js";
 
 const $ = (selector) => document.querySelector(selector);
@@ -1051,7 +1051,7 @@ function renderRecords(domain) {
           button("Duplicate", () => {
             remember();
             const copy = clone(row);
-            copy.id = `${domain.id.replaceAll("_", "-")}-${crypto.randomUUID()}`;
+            copy.id = `${domain.id.replaceAll("_", "-")}-${randomUuid()}`;
             copy.name = `${row.name || domain.singular} copy`;
             copy.order = Math.min(4294967295, sorted.at(-1).order + 10);
             rows.push(copy); state.selections.set(domain.id, copy.id); state.filters.delete(domain.id);

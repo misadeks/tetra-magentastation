@@ -64,6 +64,75 @@ directory="logs"
 }
 
 #[test]
+fn private_http_requires_explicit_opt_in_a_specific_local_bind_and_authentication() {
+    let mut config: HostConfig = toml::from_str(include_str!("../../../example_config/host.toml")).unwrap();
+    assert!(!config.management.allow_insecure_http);
+    for bind in [
+        "10.0.0.2",
+        "172.16.0.2",
+        "172.31.255.254",
+        "192.168.7.2",
+        "169.254.10.2",
+        "fc00::2",
+        "fd12::2",
+        "fe80::2",
+    ] {
+        config.management.bind = bind.parse().unwrap();
+        config.management.allow_insecure_http = false;
+        assert!(config.validate().is_err(), "plaintext {bind} must not be a default");
+        config.management.allow_insecure_http = true;
+        config.validate().unwrap();
+        let token = config.management.token_file.take();
+        assert!(config.validate().is_err(), "plaintext {bind} must still require credentials");
+        config.management.token_file = token;
+    }
+    for bind in [
+        "0.0.0.0",
+        "::",
+        "8.8.8.8",
+        "100.64.0.2",
+        "172.15.0.2",
+        "172.32.0.2",
+        "192.0.2.2",
+        "224.0.0.1",
+        "255.255.255.255",
+        "2001:4860::2",
+        "ff02::1",
+        "::ffff:192.168.7.2",
+    ] {
+        config.management.bind = bind.parse().unwrap();
+        assert!(config.validate().is_err(), "opt-in must not allow plaintext {bind}");
+    }
+    config.management.allow_insecure_http = false;
+    for bind in ["127.0.0.1", "::1"] {
+        config.management.bind = bind.parse().unwrap();
+        config.validate().unwrap();
+    }
+    config.management.bind = "0.0.0.0".parse().unwrap();
+    config.management.tls = Some(tetra_station::bootstrap::TlsConfig {
+        certificate_file: "certificate".into(),
+        private_key_file: "private-key".into(),
+    });
+    config.validate().unwrap();
+    config.management.bind = "8.8.8.8".parse().unwrap();
+    config.validate().unwrap();
+}
+
+#[test]
+fn private_http_does_not_relax_authority_or_origin_validation() {
+    let mut config: HostConfig = toml::from_str(include_str!("../../../example_config/host.toml")).unwrap();
+    config.management.bind = "192.168.7.2".parse().unwrap();
+    config.management.allow_insecure_http = true;
+    config.management.served_authorities = vec!["*".into()];
+    assert!(config.validate().is_err());
+    config.management.served_authorities = vec!["192.168.7.2:9100".into()];
+    config.management.allowed_origins = vec!["http://*".into()];
+    assert!(config.validate().is_err());
+    config.management.allowed_origins = vec!["http://192.168.7.2:9100".into()];
+    config.validate().unwrap();
+}
+
+#[test]
 fn host_radio_limits_load_without_hiding_semantic_errors_from_management() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("host.toml");

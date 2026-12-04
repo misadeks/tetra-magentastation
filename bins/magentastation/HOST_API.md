@@ -41,9 +41,15 @@ One listener serves `/`, `/index.html`, `/styles.css`, `/app.js`, `/api.js`,
 
 Configure exact `served_authorities` and `allowed_origins`. The host checks
 the requested authority before checking Origin, including for static files.
-Non-loopback access requires TLS certificate/key files and configured
-credentials. Do not expose a plaintext loopback listener through an
-unprotected forwarding service.
+Non-loopback access requires configured credentials and, by default, TLS
+certificate/key files. An explicit `management.allow_insecure_http=true`
+permits plaintext only on a concrete private or link-local bind, not a
+wildcard or public address. This exposes the token and all session data to
+anyone who can observe or alter the link; use it only on an isolated trusted
+link. See the [host settings example](../../crates/tetra-station/README.md)
+for the exact configuration. Host/Origin checks and controller authorization
+are unchanged. Do not expose a plaintext listener through an unprotected
+forwarding service.
 
 The browser or native client must trust the server certificate. Use a
 certificate trusted by the platform, install the deployment CA explicitly,

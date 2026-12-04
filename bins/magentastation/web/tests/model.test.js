@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {
   Draft, clone, sameRevision, newRecord, referencesTo, parseField, ordered, sameDocument,
   folderMembers, moveTalkgroups, placeTalkgroups, reorderTalkgroups, removeFolderKeepingTalkgroups, recordFields,
-  DOCUMENT_VERSION, singletonFields, startupHome, setStartupMode, referenceOptions,
+  DOCUMENT_VERSION, singletonFields, startupHome, setStartupMode, referenceOptions, randomUuid,
 } from "../model.js";
 import { fixtureDocument, token } from "./station-fixture.js";
 
@@ -38,6 +38,28 @@ test("revision identity includes store and recovery epoch, not just revision cou
   assert.equal(sameRevision(token(1), clone(token(1))), true);
   assert.equal(sameRevision(token(1), { ...token(1), store_id: "other" }), false);
   assert.equal(sameRevision(token(1), { ...token(1), recovery_epoch: "restored" }), false);
+});
+
+test("UUIDs use native crypto or correctly masked secure random bytes over HTTP", () => {
+  const native = { randomUUID() { assert.equal(this, native); return "native-uuid"; } };
+  assert.equal(randomUuid(native), "native-uuid");
+  let draws = 0;
+  const fallback = {
+    getRandomValues(bytes) {
+      assert.equal(this, fallback);
+      assert.ok(bytes instanceof Uint8Array);
+      assert.equal(bytes.length, 16);
+      bytes.forEach((_value, index) => { bytes[index] = index + draws; });
+      draws += 1;
+      return bytes;
+    },
+  };
+  const first = randomUuid(fallback);
+  assert.equal(first, "00010203-0405-4607-8809-0a0b0c0d0e0f");
+  assert.notEqual(randomUuid(fallback), first);
+  assert.equal(draws, 2);
+  assert.throws(() => randomUuid({}), /Secure random number generation is unavailable/);
+  assert.throws(() => randomUuid(null), /Secure random number generation is unavailable/);
 });
 
 test("reference checks prevent hidden cascade deletion and keep stable IDs independent of names", () => {

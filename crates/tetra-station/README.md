@@ -103,9 +103,34 @@ missing or invalid limits. Explicit offline hardware can use software-only limit
 
 The host file also sets management addresses, allowed origins and server names,
 credential file references, logging and recovery behavior. `status()` leaves out
-credentials and their file locations. A non-loopback listener needs token and
-TLS references. The host still has to check access, names and origins, serve TLS
-and support browser trust. File references alone do not provide that protection.
+credentials and their file locations. Non-loopback access requires a protected
+token file and normally requires TLS. Host and Origin checks still apply.
+
+An operator can explicitly allow plaintext HTTP on one concrete private or
+link-local IP address. This is disabled by default; wildcard and public binds
+cannot opt out of TLS. For an isolated, trusted private link, the settings are:
+
+```toml
+[management]
+bind = "192.168.7.2"
+port = 9100
+editor_enabled = true
+allow_insecure_http = true
+served_authorities = ["192.168.7.2:9100"]
+allowed_origins = ["http://192.168.7.2:9100"]
+token_file = "management.token"
+```
+
+Omit `[management.tls]` only for this deliberate opt-in. It permits RFC1918 IPv4,
+IPv4 link-local, IPv6 unique-local, or IPv6 link-local binds; it does not
+configure a network interface or prove that a private network is trustworthy.
+Existing loopback HTTP and TLS configurations are unchanged. Browsers select
+`ws://` for HTTP and `wss://` for HTTPS.
+
+**HTTP does not encrypt credentials, commands, or station data.** Anyone who
+can observe or alter that link may steal the token or control the authenticated
+session. Use TLS on shared or untrusted networks. This option does not waive
+authentication, authorize hardware operations, or make network traffic private.
 
 | API | Purpose |
 | --- | --- |

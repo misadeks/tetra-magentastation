@@ -10,6 +10,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const screenshots = process.env.MS_SCREENSHOT_DIR;
 const realUrl = process.env.MS_INTEGRATION_URL;
 const realCredential = process.env.MS_TEST_TOKEN;
+const insecureOrigin = !realUrl && process.env.MS_TEST_INSECURE_HTTP === "1";
 const assets = new Map([
   ["/", ["index.html", "text/html"]], ["/styles.css", ["styles.css", "text/css"]],
   ["/app.js", ["app.js", "text/javascript"]], ["/api.js", ["api.js", "text/javascript"]],
@@ -29,8 +30,11 @@ try {
   if (realUrl && !realCredential) throw new Error("MS_TEST_TOKEN is required for a real isolated offline host.");
   if (realUrl && !["127.0.0.1", "localhost", "[::1]"].includes(new URL(realUrl).hostname)) throw new Error("Offline browser integration only permits loopback.");
   if (screenshots) await mkdir(screenshots, { recursive: true });
-  browser = await chromium.launch({ headless: true });
-  const baseUrl = realUrl || `http://127.0.0.1:${server.address().port}/`;
+  browser = await chromium.launch({
+    headless: true,
+    ...(insecureOrigin ? { args: ["--host-resolver-rules=MAP station-http.test 127.0.0.1", "--no-proxy-server"] } : {}),
+  });
+  const baseUrl = realUrl || `http://${insecureOrigin ? "station-http.test" : "127.0.0.1"}:${server.address().port}/`;
   for (const [name, viewport] of [["desktop", { width: 1440, height: 1000 }], ["mobile", { width: 390, height: 844 }]]) {
     const context = await browser.newContext({ viewport, reducedMotion: "reduce" });
     const page = await context.newPage();
@@ -96,6 +100,10 @@ try {
       await page.getByLabel("Find folders", { exact: true }).press("Escape");
     };
     await page.goto(baseUrl);
+    if (insecureOrigin) {
+      assert.deepEqual(await page.evaluate(() => [isSecureContext, typeof crypto.randomUUID, typeof crypto.getRandomValues]),
+        [false, "undefined", "function"]);
+    }
     await page.getByRole("heading", { name: "Connect to this station", exact: true }).waitFor();
     await capture("authentication");
     if (fixture && name === "desktop") {

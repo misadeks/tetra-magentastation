@@ -248,6 +248,7 @@ mod tests {
             bind: "0.0.0.0".parse().unwrap(),
             port: 9100,
             editor_enabled: true,
+            allow_insecure_http: false,
             allowed_origins: vec!["https://station.local:9100".into()],
             served_authorities: vec!["station.local:9100".into()],
             token_file: Some("private-token".into()),

@@ -42,6 +42,9 @@ pub struct ManagementConfig {
     pub bind: IpAddr,
     pub port: u16,
     pub editor_enabled: bool,
+    /// Plaintext exposes credentials and station data. Only for an explicitly trusted private link.
+    #[serde(default)]
+    pub allow_insecure_http: bool,
     #[serde(default)]
     pub allowed_origins: Vec<String>,
     pub served_authorities: Vec<String>,
@@ -181,10 +184,19 @@ impl HostConfig {
         if self.storage.database.as_os_str().is_empty() || self.storage.binding.as_os_str().is_empty() {
             return Err(invalid("storage database/binding paths are required"));
         }
-        if !m.bind.is_loopback() && (m.tls.is_none() || m.token_file.is_none()) {
-            return Err(invalid(
-                "non-loopback management requires explicit TLS and protected authentication reference",
-            ));
+        if !m.bind.is_loopback() && m.token_file.is_none() {
+            return Err(invalid("non-loopback management requires a protected authentication reference"));
+        }
+        if !m.bind.is_loopback() && m.tls.is_none() {
+            let private = match m.bind {
+                IpAddr::V4(address) => address.is_private() || address.is_link_local(),
+                IpAddr::V6(address) => address.is_unique_local() || address.is_unicast_link_local(),
+            };
+            if !m.allow_insecure_http || !private {
+                return Err(invalid(
+                    "non-loopback management requires TLS unless allow_insecure_http is explicitly enabled on a concrete private or link-local bind",
+                ));
+            }
         }
         for authority in &m.served_authorities {
             if authority.is_empty()

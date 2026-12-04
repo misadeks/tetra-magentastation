@@ -1,4 +1,4 @@
-import { clone, sameDocument, sameRevision, getPath, setPath, parseField, recordFields } from "./model.js";
+import { clone, sameDocument, sameRevision, getPath, setPath, parseField, recordFields, randomUuid } from "./model.js";
 import { explainError } from "./api.js";
 
 const sameScope = (left, right) => !!left && !!right &&
@@ -89,7 +89,7 @@ export class AddressBook {
     }
   }
   queueImport(contacts, source = "Imported file") {
-    for (const contact of contacts || []) this.imports.push({ key: crypto.randomUUID(), contact: clone(contact), source, state: "pending", error: null });
+    for (const contact of contacts || []) this.imports.push({ key: randomUuid(), contact: clone(contact), source, state: "pending", error: null });
   }
   async load({ more = false, resetScope = false } = {}) {
     if (!this.api.connected || this.loading || this.importing || this.scopeChanged && !resetScope) return;
@@ -167,7 +167,7 @@ export class AddressBook {
       this.notify("Save or discard one of the open contact drafts first.", "error"); return;
     }
     const contact = copy ? clone(copy) : { name: "", callsign: null, target: { kind: "issi", issi: 0 } };
-    contact.id = `contact-${crypto.randomUUID()}`;
+    contact.id = `contact-${randomUuid()}`;
     const entry = this.makeEntry({ contact, version: 0 });
     entry.original = null;
     if (!copy) entry.raw.set("target.issi", "");
