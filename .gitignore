@@ -14,3 +14,6 @@ __pycache__/
 *.db-*
 *.binding.json
 *.token
+
+# Local ETSI reference documents and indexes.
+/standards/etsi/
