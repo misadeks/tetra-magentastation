@@ -438,6 +438,9 @@ Mark-read and receipt creation commit together. Duplicate reads or unread/read
 toggles cannot create another job. Interrupted handoffs become unknown and
 are not replayed. Restore retires old queued/in-flight receipts and suppresses
 automatic receipts for restored incoming contexts.
+A known admission rejection can be explicitly requeued with the current
+message version, whether that message is read or unread. Read state and
+requeue are one transaction; unknown custody cannot be retried this way.
 
 ### `sds_reference_guards`
 
@@ -484,7 +487,9 @@ Report references and their destination/protocol binding are saved before
 handoff. They survive body tombstones and engine restarts. Allocation does
 not reuse a reference while its attempt context is retained; ambiguous
 reports remain unmatched. A delivered message requesting a read report is
-unresolved until read/rejection evidence arrives.
+unresolved until read/rejection evidence for that same attempt arrives.
+Deletion and retention check all attempts: a resolved retry does not erase
+an earlier unknown handoff or an earlier attempt still awaiting read.
 
 Explicit retention can close the submission epoch to expire old retry keys
 and prune completed tombstones. This is not automatic and does not prune

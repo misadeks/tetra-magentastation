@@ -617,24 +617,12 @@ impl Store {
         if current.deleted {
             return Err(Error::NotFound);
         }
-        if current.is_read == read {
-            if read
-                && current
-                    .read_receipt
-                    .as_ref()
-                    .is_some_and(|receipt| receipt.state == OutboxState::AdmissionRejected)
-            {
-                if current.version != expected {
-                    return Err(Error::Conflict);
-                }
-                tx.execute(
-                    "UPDATE read_reports SET state='queued',engine_generation=NULL,local_handle=NULL,reason=NULL WHERE message_id=?",
-                    [id],
-                )?;
-                bump_message(&tx, id)?;
-                tx.commit()?;
-                return self.message(id);
-            }
+        let retry_receipt = read
+            && current
+                .read_receipt
+                .as_ref()
+                .is_some_and(|receipt| receipt.state == OutboxState::AdmissionRejected);
+        if current.is_read == read && !retry_receipt {
             drop(tx);
             return Ok(current);
         }
@@ -642,6 +630,12 @@ impl Store {
             return Err(Error::Conflict);
         }
         tx.execute("UPDATE messages SET is_read=? WHERE id=?", params![read, id])?;
+        if retry_receipt {
+            tx.execute(
+                "UPDATE read_reports SET state='queued',engine_generation=NULL,local_handle=NULL,reason=NULL WHERE message_id=?",
+                [id],
+            )?;
+        }
         if read
             && current.direction == Direction::Incoming
             && let Some(body) = &current.body
@@ -687,10 +681,7 @@ impl Store {
         }) {
             return Err(Error::TooLate);
         }
-        if current.outbox.as_ref().is_some_and(|o| o.state == OutboxState::LocalResult) && !local_result_resolved(&tx, id)? {
-            return Err(Error::TooLate);
-        }
-        if current.outbox.as_ref().is_some_and(|o| o.state == OutboxState::RemoteReport) && !remote_report_resolved(&tx, id)? {
+        if current.outbox.is_some() && !attempts_resolved(&tx, id)? {
             return Err(Error::TooLate);
         }
         tombstone_message(&tx, id, current.version)?;
@@ -1494,20 +1485,18 @@ fn validate_reason(reason: &str) -> Result<()> {
     }
     Ok(())
 }
-fn local_result_resolved(c: &Connection, id: &str) -> Result<bool> {
-    Ok(c.query_row(
-        "SELECT COALESCE((SELECT local_result IN ('success','failure')
-        FROM attempts WHERE message_id=? ORDER BY sequence DESC LIMIT 1),0)",
-        [id],
-        |r| r.get(0),
-    )?)
-}
+const UNRESOLVED_ATTEMPT: &str = "a.state IN ('queued','dispatching','admitted','unknown')
+     OR (a.state='local_result' AND (a.local_result IS NULL OR a.local_result IN ('delayed','unknown')
+         OR (a.local_result='success' AND COALESCE(m.delivery_report_request,0) IN (2,3) AND a.remote_report IS NULL)))
+     OR (a.remote_report='delivered' AND COALESCE(m.delivery_report_request,0) IN (2,3))";
 
-fn remote_report_resolved(c: &Connection, id: &str) -> Result<bool> {
+fn attempts_resolved(c: &Connection, id: &str) -> Result<bool> {
     Ok(c.query_row(
-        "SELECT COALESCE(delivery_report_request,0) NOT IN (2,3) OR EXISTS(
-            SELECT 1 FROM attempts WHERE message_id=messages.id AND remote_report IN ('read','rejected'))
-         FROM messages WHERE id=?",
+        &format!(
+            "SELECT NOT EXISTS(
+            SELECT 1 FROM attempts a JOIN messages m ON m.id=a.message_id
+            WHERE a.message_id=? AND ({UNRESOLVED_ATTEMPT}))"
+        ),
         [id],
         |row| row.get(0),
     )?)
@@ -1734,17 +1723,16 @@ impl Store {
             tx.execute("DELETE FROM sds_reference_guards", [])?;
         }
         let messages = tx
-            .prepare(
+            .prepare(&format!(
                 "SELECT m.id,m.version FROM messages m LEFT JOIN outbox o ON o.message_id=m.id
             WHERE m.deleted=0 AND m.is_read=1
                  AND NOT EXISTS(SELECT 1 FROM read_reports r WHERE r.message_id=m.id AND r.state IN ('queued','dispatching'))
-                 AND (o.state IS NULL OR o.state IN ('cancelled','admission_rejected')
-                 OR (o.state='remote_report' AND (COALESCE(m.delivery_report_request,0) NOT IN (2,3)
-                     OR EXISTS(SELECT 1 FROM attempts a WHERE a.message_id=m.id AND a.remote_report IN ('read','rejected'))))
+                 AND NOT EXISTS(SELECT 1 FROM attempts a WHERE a.message_id=m.id AND ({UNRESOLVED_ATTEMPT}))
+                 AND (o.state IS NULL OR o.state IN ('cancelled','admission_rejected','remote_report')
                 OR (o.state='local_result' AND (SELECT a.local_result IN ('success','failure')
                     FROM attempts a WHERE a.message_id=m.id ORDER BY a.sequence DESC LIMIT 1)))
-            ORDER BY m.sequence DESC LIMIT -1 OFFSET ?",
-            )?
+            ORDER BY m.sequence DESC LIMIT -1 OFFSET ?"
+            ))?
             .query_map([policy.keep_read_messages], |r| Ok((r.get::<_, String>(0)?, sql_version(r, 1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for (id, version) in &messages {

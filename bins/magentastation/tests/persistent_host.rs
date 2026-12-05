@@ -1112,6 +1112,55 @@ fn host_survives_apply_and_enforces_cas_separate_lease_and_metadata_fast_path() 
 }
 
 #[test]
+fn rejected_backups_preserve_live_storage_and_do_not_stop_the_engine() {
+    let fixture = Fixture::start(true);
+    let mut editor = fixture.connect(&["management"]);
+    let generation = editor.ready()["engine"]["generation"].clone();
+    let original = editor.ok("config.read", json!({}));
+    let backup = editor.ok("maintenance.backup", json!({}));
+    let path = fixture
+        .directory
+        .join("backups")
+        .join(format!("{}.sqlite", backup["id"].as_str().unwrap()));
+    let database = rusqlite::Connection::open(&path).unwrap();
+    database
+        .execute_batch(
+            "DROP INDEX read_report_queue; DROP INDEX attempt_report_reference;
+         DROP TABLE read_reports; DROP TABLE sds_reference_guards;
+         ALTER TABLE messages DROP COLUMN delivery_report_request;
+         ALTER TABLE attempts DROP COLUMN remote_peer;
+         ALTER TABLE attempts DROP COLUMN remote_protocol; PRAGMA user_version=3;",
+        )
+        .unwrap();
+    drop(database);
+    let corrupt = uuid::Uuid::new_v4().to_string();
+    fs::write(
+        fixture.directory.join("backups").join(format!("{corrupt}.sqlite")),
+        b"not a database",
+    )
+    .unwrap();
+    for id in [backup["id"].as_str().unwrap().to_owned(), corrupt, uuid::Uuid::new_v4().to_string()] {
+        let rejected = editor.call("maintenance.restore", json!({"id":id,"allow_disruption":true}));
+        assert_eq!(rejected["error"]["code"], "invalid_request", "{rejected}");
+        assert_eq!(editor.ok("config.read", json!({}))["revision"], original["revision"]);
+        let status = editor.ok("host.status", json!({}));
+        assert_eq!(status["storage"]["state"], "ready");
+        assert_eq!(status["engine"]["state"], "ready");
+        assert_eq!(status["engine"]["generation"], generation);
+    }
+    editor.ok("engine.stop", json!({"allow_disruption":false}));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while editor.ok("host.status", json!({}))["engine"]["state"] != "stopped" {
+        assert!(Instant::now() < deadline, "offline engine did not stop");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let rejected = editor.call("maintenance.restore", json!({"id":backup["id"],"allow_disruption":false}));
+    assert_eq!(rejected["error"]["code"], "invalid_request");
+    assert_eq!(editor.ok("config.read", json!({}))["revision"], original["revision"]);
+    assert_eq!(editor.ok("host.status", json!({}))["storage"]["state"], "ready");
+}
+
+#[test]
 fn durable_outbox_cancellation_history_and_backup_restore_use_station_custody() {
     let fixture = Fixture::start(true);
     let mut editor = fixture.connect(&["management"]);

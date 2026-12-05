@@ -239,26 +239,46 @@ fn read_does_not_send_unrequested_or_group_receipts() {
 
 #[test]
 fn failed_read_receipt_write_rolls_back_the_read_flag_and_version() {
-    let (dir, mut store) = setup();
-    let incoming = MessageBody {
-        peer: Some(777),
-        destination: None,
-        sds_reference: Some(9),
-        ..reported_body()
-    };
-    let received = store.append_incoming(&incoming).unwrap();
-    drop(store);
-    let connection = rusqlite::Connection::open(dir.path().join("station.db")).unwrap();
-    connection
-        .execute_batch("CREATE TRIGGER reject_receipt BEFORE INSERT ON read_reports BEGIN SELECT RAISE(ABORT,'receipt write failed'); END;")
-        .unwrap();
-    drop(connection);
-    let mut store = Store::open(&dir.path().join("station.db"), &dir.path().join("binding")).unwrap();
-    assert!(store.mark_message_read(&received.id, received.version, true).is_err());
-    let unchanged = store.message(&received.id).unwrap();
-    assert!(!unchanged.is_read);
-    assert_eq!(unchanged.version, received.version);
-    assert!(unchanged.read_receipt.is_none());
+    for retry in [false, true] {
+        let (dir, mut store) = setup();
+        let received = store
+            .append_incoming(&MessageBody {
+                peer: Some(777),
+                destination: None,
+                sds_reference: Some(9),
+                ..reported_body()
+            })
+            .unwrap();
+        let current = if retry {
+            let read = store.mark_message_read(&received.id, received.version, true).unwrap();
+            store.begin_read_report(&read.id, "engine").unwrap();
+            store
+                .complete_read_report(&read.id, "engine", Some(7), Some("not admitted"))
+                .unwrap();
+            let rejected = store.message(&read.id).unwrap();
+            store.mark_message_read(&read.id, rejected.version, false).unwrap()
+        } else {
+            received
+        };
+        drop(store);
+        let connection = rusqlite::Connection::open(dir.path().join("station.db")).unwrap();
+        let operation = if retry { "UPDATE" } else { "INSERT" };
+        connection
+            .execute_batch(&format!(
+                "CREATE TRIGGER reject_receipt BEFORE {operation} ON read_reports BEGIN SELECT RAISE(ABORT,'receipt write failed'); END;"
+            ))
+            .unwrap();
+        drop(connection);
+        let mut store = Store::open(&dir.path().join("station.db"), &dir.path().join("binding")).unwrap();
+        assert!(store.mark_message_read(&current.id, current.version, true).is_err());
+        let unchanged = store.message(&current.id).unwrap();
+        assert!(!unchanged.is_read);
+        assert_eq!(unchanged.version, current.version);
+        assert_eq!(
+            unchanged.read_receipt.map(|receipt| receipt.state),
+            if retry { Some(OutboxState::AdmissionRejected) } else { None }
+        );
+    }
 }
 
 #[test]
@@ -289,6 +309,112 @@ fn explicit_read_can_retry_known_rejection_but_not_unknown_custody() {
     let unknown = store.message(&retried.id).unwrap();
     store.mark_message_read(&unknown.id, unknown.version, true).unwrap();
     assert!(store.queued_read_reports(10).unwrap().is_empty());
+}
+
+#[test]
+fn receipt_retry_after_marking_unread_requeues_with_the_current_version() {
+    let (_dir, mut store) = setup();
+    let received = store
+        .append_incoming(&MessageBody {
+            peer: Some(777),
+            destination: None,
+            sds_reference: Some(9),
+            ..reported_body()
+        })
+        .unwrap();
+    let read = store.mark_message_read(&received.id, received.version, true).unwrap();
+    store.begin_read_report(&read.id, "engine").unwrap();
+    store
+        .complete_read_report(&read.id, "engine", Some(7), Some("not admitted"))
+        .unwrap();
+    let rejected = store.message(&read.id).unwrap();
+    let unread = store.mark_message_read(&read.id, rejected.version, false).unwrap();
+    assert!(matches!(
+        store.mark_message_read(&read.id, rejected.version, true),
+        Err(Error::Conflict)
+    ));
+    let retried = store.mark_message_read(&read.id, unread.version, true).unwrap();
+    assert!(retried.is_read);
+    assert_eq!(retried.read_receipt.unwrap().state, OutboxState::Queued);
+    assert_eq!(store.queued_read_reports(10).unwrap().len(), 1);
+    store.begin_read_report(&read.id, "engine").unwrap();
+    store.read_report_unknown(&read.id, "uncertain handoff").unwrap();
+    let unknown = store.message(&read.id).unwrap();
+    let unread = store.mark_message_read(&read.id, unknown.version, false).unwrap();
+    let read = store.mark_message_read(&read.id, unread.version, true).unwrap();
+    assert_eq!(read.read_receipt.unwrap().state, OutboxState::Unknown);
+    assert!(store.queued_read_reports(10).unwrap().is_empty());
+}
+
+#[test]
+fn retry_reports_do_not_settle_earlier_unresolved_attempts() {
+    for (request, earlier, latest) in [
+        (
+            ReportRequest::ReceivedAndConsumed,
+            Some(RemoteReport::Delivered),
+            RemoteReport::Rejected,
+        ),
+        (
+            ReportRequest::ReceivedAndConsumed,
+            Some(RemoteReport::Delivered),
+            RemoteReport::Read,
+        ),
+        (ReportRequest::ReceivedAndConsumed, None, RemoteReport::Read),
+        (ReportRequest::Received, Some(RemoteReport::Delivered), RemoteReport::Rejected),
+    ] {
+        let (_dir, mut store) = setup();
+        let message = store
+            .submit_outgoing(
+                &submission(&store),
+                &MessageBody {
+                    delivery_report_request: Some(request),
+                    ..reported_body()
+                },
+            )
+            .unwrap();
+        let first = store.begin_reported_dispatch(&message.id, &time(), "engine").unwrap();
+        store.record_admitted(&first.id, "engine", 1, None, &time()).unwrap();
+        let reference = first.evidence.remote_reference.unwrap();
+        if let Some(report) = earlier {
+            assert!(store.match_remote_report(123, reference, Some(130), report, &time()).unwrap());
+        } else {
+            store
+                .record_dispatch_unknown(&first.id, "uncertain first attempt", &time())
+                .unwrap();
+        }
+        store.queue_retry(&message.id, true, &time()).unwrap();
+        let retry = store.begin_reported_dispatch(&message.id, &time(), "engine").unwrap();
+        store.record_admitted(&retry.id, "engine", 2, None, &time()).unwrap();
+        assert!(
+            store
+                .match_remote_report(123, retry.evidence.remote_reference.unwrap(), Some(130), latest, &time())
+                .unwrap()
+        );
+        let current = store.message(&message.id).unwrap();
+        if request == ReportRequest::Received {
+            assert!(store.delete_message(&message.id, current.version).unwrap().deleted);
+            continue;
+        }
+        assert!(matches!(store.delete_message(&message.id, current.version), Err(Error::TooLate)));
+        let outcome = store
+            .retain(&RetentionPolicy {
+                keep_read_messages: 0,
+                keep_ended_calls: 0,
+                journal_entries: 1,
+                close_submission_epoch: true,
+            })
+            .unwrap();
+        assert_eq!(outcome.messages_tombstoned, 0);
+        assert!(store.message(&message.id).unwrap().body.is_some());
+        assert_eq!(store.attempts(&message.id).unwrap().len(), 2);
+        assert!(
+            store
+                .match_remote_report(123, reference, Some(130), RemoteReport::Read, &time())
+                .unwrap()
+        );
+        let resolved = store.message(&message.id).unwrap();
+        assert!(store.delete_message(&message.id, resolved.version).unwrap().deleted);
+    }
 }
 
 #[test]

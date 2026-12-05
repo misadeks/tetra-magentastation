@@ -678,6 +678,22 @@ try {
         await page.getByText(label, { exact: true }).waitFor();
         assert.equal(await rejectionNotice.isVisible(), true, "Background report updates must preserve admission errors");
       }
+      const unseen = structuredClone(fixture.messages[0]);
+      unseen.id = "fixture-unseen-message"; unseen.sequence = 6; unseen.body.peer = 100003; unseen.is_read = false; delete unseen.read_receipt;
+      fixture.messages.push(unseen);
+      fixture.historyEntries = [{ sequence: 6, entity: "message", id: unseen.id, version: unseen.version, deleted: false }];
+      fixture.notify("history", { head: { store_id: "test-store", recovery_epoch: "test-epoch", sequence: 6 } });
+      const unseenWarning = page.getByText("The station has new or changed history. Refresh to read the current shared records.", { exact: true });
+      for (let check = 0; check < 2; check++) {
+        await page.getByRole("button", { name: "Check durable updates", exact: true }).click();
+        await unseenWarning.waitFor();
+      }
+      assert.equal(fixture.requests.some((request) => request.op === "history.get" && request.args.id === unseen.id), false);
+      assert.equal(await page.getByRole("button", { name: "Load next page", exact: true }).count(), 0, "New records must not enter the old fixed paging boundary");
+      await page.getByRole("button", { name: "Refresh history", exact: true }).click();
+      await unseenWarning.waitFor({ state: "hidden" });
+      for (let next = 0; next < 3; next++) await page.getByRole("button", { name: "Load next page", exact: true }).click();
+      await page.getByText("Peer 100003", { exact: true }).waitFor();
       fixture.historyEntries = [];
       fixture.expiredCursor = true;
       await page.getByRole("button", { name: "Check durable updates", exact: true }).click();

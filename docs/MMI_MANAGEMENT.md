@@ -412,7 +412,8 @@ preserved. The receipt waits for registered service before dispatch.
 handle and reason. Admitted receipt state is not proof of transmission.
 Duplicate reads and unread/read toggles do not resend it. An explicitly
 rejected local admission can be retried with version-checked `history.read`
-and `is_read:true`; unknown handoffs are never retried this way.
+and `is_read:true`, including after marking the message unread. The read flag
+and requeue commit together. Unknown handoffs are never retried this way.
 
 There are 256 report-reference values per destination. Allocation fails
 explicitly when retained contexts occupy them all. Explicit
@@ -420,6 +421,9 @@ explicitly when retained contexts occupy them all. Explicit
 keys and can prune completed tombstones; unresolved work and messages still
 awaiting read reports remain protected. Only retire old contexts when late
 reports for them are no longer expected. The radio report has no host epoch.
+Deletion and retention check all attempts, not just the latest outcome.
+A read or rejection for one retry does not settle an earlier attempt that
+still has unknown custody or is waiting for its own read report.
 
 Cancel succeeds only while queued (or already cancelled). After dispatch it
 is too late. Retry requires true acknowledgement of duplicate risk and an
@@ -463,6 +467,10 @@ or explicit disruption approval, changes recovery/submission identity,
 clears stages, blocks uncertain sends from replaying, and does not start RF.
 Clients must refetch status/programming/book/history scope and not rewrite
 stale requests into the new recovery epoch.
+The host validates backup identity and schema before releasing the current
+store or stopping the radio. An invalid backup returns `invalid_request`
+without disabling a healthy store. Failure after restore has begun keeps
+the recovery fence; it is not permission to reopen an unrelated dataset.
 
 `RetentionPolicy.close_submission_epoch` defaults false. Closing it is an
 explicit maintenance choice, not an automatic retry or reset. Restore

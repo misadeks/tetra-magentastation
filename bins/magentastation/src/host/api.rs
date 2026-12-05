@@ -967,6 +967,13 @@ impl Worker {
                         "stop the engine or explicitly authorize disruption before restore",
                     ));
                 }
+                Store::validate_restore_backup(
+                    &self.config.storage.database,
+                    &self.config.storage.binding,
+                    &path,
+                    op == "store.resume_restore",
+                )
+                .map_err(|error| ApiError::new("invalid_request", format!("backup cannot be restored: {error}")))?;
                 self.service.revoke("station restore");
                 self.service.supervisor.stop().map_err(|e| ApiError::new("engine_unavailable", e))?;
                 let deadline = Instant::now() + Duration::from_secs(4);
@@ -976,15 +983,38 @@ impl Worker {
                     }
                     thread::sleep(Duration::from_millis(5));
                 }
+                let original_identity = self.store.as_ref().map(|store| store.identity().clone());
                 self.store = None;
-                self.store = Some(
-                    if op == "store.resume_restore" {
-                        Store::resume_restore(&self.config.storage.database, &self.config.storage.binding, &path)
-                    } else {
-                        Store::restore(&self.config.storage.database, &self.config.storage.binding, &path)
+                let restored = if op == "store.resume_restore" {
+                    Store::resume_restore(&self.config.storage.database, &self.config.storage.binding, &path)
+                } else {
+                    Store::restore(&self.config.storage.database, &self.config.storage.binding, &path)
+                };
+                self.store = Some(match restored {
+                    Ok(store) => store,
+                    Err(error) => {
+                        let error = storage_error(error);
+                        if let Some(original) = original_identity {
+                            match Store::open(&self.config.storage.database, &self.config.storage.binding) {
+                                Ok(store)
+                                    if store.identity().store_id == original.store_id
+                                        && store.identity().recovery_epoch == original.recovery_epoch =>
+                                {
+                                    self.store = Some(store);
+                                    self.refresh_storage();
+                                    return Err(ApiError::new(
+                                        "invalid_request",
+                                        format!("backup restore failed; original store preserved: {}", error.message),
+                                    ));
+                                }
+                                Ok(_) => tracing::error!("Restore failed after station identity changed; explicit recovery is required"),
+                                Err(reopen) => tracing::error!("Restore failed and original store could not be reopened: {reopen}"),
+                            }
+                        }
+                        self.unavailable(error.clone());
+                        return Err(error);
                     }
-                    .map_err(storage_error)?,
-                );
+                });
                 self.current_intent = None;
                 self.stages.clear();
                 self.refresh_storage();

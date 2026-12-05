@@ -15,7 +15,7 @@ const state = {
   status: null, health: null, saved: null, loading: false, busy: false,
   fieldErrors: new Map(), rawValues: new Map(), serverErrors: [],
   historyKind: "messages", history: null, historyCursor: null,
-  historyLoading: false, historyStale: false, historyInvalid: false, backups: null,
+  historyLoading: false, historyStale: false, historyNeedsSnapshot: false, historyInvalid: false, backups: null,
   operator: null,
   statusObservedAt: null, healthObservedAt: null,
   selections: new Map(), filters: new Map(),
@@ -1397,7 +1397,7 @@ function renderHistory() {
   result.append(el("div", { className: "tabs", "aria-label": "History type" },
     ["messages", "calls"].map((kind) => button(labelize(kind), () => {
       if (state.historyKind === kind) return;
-      state.historyKind = kind; state.history = null; state.historyCursor = null; state.historyInvalid = false; render();
+      state.historyKind = kind; state.history = null; state.historyCursor = null; state.historyNeedsSnapshot = false; state.historyInvalid = false; render();
       loadHistory(true);
     }, { "aria-pressed": state.historyKind === kind ? "true" : "false", disabled: state.historyLoading }))));
   if (state.historyStale) result.append(notice("The station has new or changed history. Refresh to read the current shared records.", "warning"));
@@ -1537,7 +1537,8 @@ async function loadHistory(reset = true) {
     if (reset) state.historyCursor = {
       store_id: page.boundary.store_id, recovery_epoch: page.boundary.recovery_epoch, sequence: page.boundary.journal_high_water,
     };
-    state.historyStale = false; state.historyInvalid = false;
+    if (reset) state.historyNeedsSnapshot = false;
+    state.historyStale = state.historyNeedsSnapshot; state.historyInvalid = false;
   } catch (error) {
     if (["resync_required", "cursor_expired", "cursor_reset"].includes(error.code)) state.historyInvalid = true;
     showError(error);
@@ -1560,7 +1561,8 @@ async function checkHistoryChanges(quiet = false) {
         replaceHistoryRecord(record);
       }
       state.historyCursor = changes.next;
-      state.historyStale = changes.has_more || changes.entries.some((entry) => entry.entity === entity && !loaded.has(entry.id));
+      state.historyNeedsSnapshot = state.historyNeedsSnapshot || changes.entries.some((entry) => entry.entity === entity && !loaded.has(entry.id));
+      state.historyStale = state.historyNeedsSnapshot || changes.has_more;
       render();
       if (!quiet && !changes.entries.length && !state.historyStale) setNotice("No durable history changes since this view's cursor.");
       if (quiet && changes.has_more) scheduleRefresh("history");

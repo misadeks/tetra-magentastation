@@ -866,7 +866,12 @@ impl Store {
         Self::restore_inner(database, binding_path, backup, true)
     }
 
-    fn restore_inner(database: &Path, binding_path: &Path, backup: &Path, resume: bool) -> Result<Self> {
+    /// Check a backup without dropping the live store or starting recovery.
+    pub fn validate_restore_backup(database: &Path, binding_path: &Path, backup: &Path, resume: bool) -> Result<()> {
+        Self::restore_backup_binding(database, binding_path, backup, resume).map(|_| ())
+    }
+
+    fn restore_backup_binding(database: &Path, binding_path: &Path, backup: &Path, resume: bool) -> Result<StoreBinding> {
         let old = read_binding(binding_path)?;
         if (old.state == BindingState::Pending) != resume {
             return Err(Error::ProvisioningPending);
@@ -887,7 +892,11 @@ impl Store {
             state: BindingState::Ready,
         };
         verify(&source, &backup_binding)?;
-        drop(source);
+        Ok(old)
+    }
+
+    fn restore_inner(database: &Path, binding_path: &Path, backup: &Path, resume: bool) -> Result<Self> {
+        let old = Self::restore_backup_binding(database, binding_path, backup, resume)?;
         let reference_guards = if resume {
             (0..=u8::MAX).map(|reference| (0, reference)).collect()
         } else {

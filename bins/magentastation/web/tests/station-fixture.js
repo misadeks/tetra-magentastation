@@ -204,10 +204,14 @@ export async function installStationFixture(page, name) {
           result = { scope: fixture.contactScope, id: record.contact.id, version: fixture.contactVersion, deleted: true }; break;
         }
         case "history.page": {
-          const rows = request.args.entity === "message" ? fixture.messages : fixture.calls;
+          const all = request.args.entity === "message" ? fixture.messages : fixture.calls;
+          const maxSequence = Math.max(0, ...all.map((row) => row.sequence));
+          const boundary = request.args.boundary || { store_id: "test-store", recovery_epoch: "test-epoch", entity: request.args.entity,
+            max_sequence: maxSequence, journal_high_water: Math.max(maxSequence, ...(fixture.historyEntries || []).map((entry) => entry.sequence)) };
+          const rows = all.filter((row) => row.sequence <= boundary.max_sequence);
           const start = request.args.after ? rows.findIndex((row) => row.id === request.args.after.id) + 1 : 0;
           const records = rows.slice(start, start + 1);
-          result = { records, boundary: { store_id: "test-store", recovery_epoch: "test-epoch", entity: request.args.entity, max_sequence: 3, journal_high_water: 3 },
+          result = { records, boundary,
             next: start + 1 < rows.length ? { sequence: records[0].sequence, id: records[0].id } : null }; break;
         }
         case "history.changes": {
