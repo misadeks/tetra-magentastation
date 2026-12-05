@@ -133,6 +133,43 @@ fn private_http_does_not_relax_authority_or_origin_validation() {
 }
 
 #[test]
+fn unauthenticated_management_is_explicit_private_and_cannot_hide_a_token_file() {
+    let mut config: HostConfig = toml::from_str(include_str!("../../../example_config/host.toml")).unwrap();
+    assert!(!config.management.allow_unauthenticated);
+    config.management.allow_unauthenticated = true;
+    assert!(config.validate().is_err(), "do not silently ignore a configured token");
+    config.management.token_file = None;
+    config.management.allow_insecure_http = true;
+    for bind in ["127.0.0.1", "::1", "192.168.7.2", "10.1.2.3", "169.254.1.2", "fd12::2", "fe80::2"] {
+        config.management.bind = bind.parse().unwrap();
+        config.validate().unwrap();
+    }
+    config.management.tls = Some(tetra_station::bootstrap::TlsConfig {
+        certificate_file: "certificate".into(),
+        private_key_file: "key".into(),
+    });
+    for bind in [
+        "0.0.0.0",
+        "::",
+        "8.8.8.8",
+        "100.64.0.2",
+        "224.0.0.1",
+        "ff02::1",
+        "::ffff:192.168.7.2",
+    ] {
+        config.management.bind = bind.parse().unwrap();
+        assert!(config.validate().is_err(), "open management must reject {bind}");
+    }
+    config.management.bind = "192.168.7.2".parse().unwrap();
+    config.management.tls = None;
+    config.management.allow_insecure_http = false;
+    assert!(config.validate().is_err(), "HTTP still needs its separate explicit opt-in");
+    config.management.allow_insecure_http = true;
+    config.management.served_authorities = vec!["*".into()];
+    assert!(config.validate().is_err());
+}
+
+#[test]
 fn host_radio_limits_load_without_hiding_semantic_errors_from_management() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("host.toml");

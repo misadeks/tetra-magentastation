@@ -132,6 +132,17 @@ can observe or alter that link may steal the token or control the authenticated
 session. Use TLS on shared or untrusted networks. This option does not waive
 authentication, authorize hardware operations, or make network traffic private.
 
+For an intentionally passwordless private deployment, additionally set
+`allow_unauthenticated = true` in `[management]` and omit `token_file`.
+Keep `allow_insecure_http = true` separately if using non-loopback HTTP.
+The open-access option defaults false and rejects wildcard/public binds
+even with TLS, as well as a simultaneously configured token file.
+Anyone who can reach the listener can manage data or request radio control.
+The browser connects without a token prompt; native hello accepts an omitted
+or null token. Existing Host/Origin, role, lease and call guards remain.
+Keep the old credential file privately for recovery if needed. No token is
+embedded or made public, and no database or protocol migration is required.
+
 | API | Purpose |
 | --- | --- |
 | `import_legacy` | Read checked 0.6/0.7 TOML and return programming, separate contacts and `ImportResult.host_device` settings |

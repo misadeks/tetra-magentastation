@@ -34,7 +34,8 @@ Paths are relative to that file. Unknown settings are rejected.
 | `management.served_authorities` | Exact allowed Host names/addresses, with ports where needed |
 | `management.allowed_origins` | Allowed browser origins |
 | `management.token_file` | Protected credential file |
-| `management.allow_insecure_http` | Default false; explicit plaintext opt-in on a concrete private/link-local bind, still with credentials |
+| `management.allow_insecure_http` | Default false; explicit plaintext opt-in on a concrete private/link-local bind |
+| `management.allow_unauthenticated` | Default false; explicit open management/control on a private/link-local or loopback bind; omit `token_file` |
 | `management.tls` | Certificate and private-key file paths |
 | `management.discovery` | mDNS enabled/name and optional advertised authority; loopback is not advertised |
 | `logging.filter`, `directory` | Log level/filter and optional file directory |
@@ -54,9 +55,23 @@ certificate, not disable verification to make a connection work.
 
 An isolated private deployment can explicitly set `allow_insecure_http = true`
 and omit TLS only with a concrete private or link-local bind. Wildcard and public
-plaintext binds remain rejected, and the token is still required. HTTP exposes
+plaintext binds remain rejected. Authentication is still required by default. HTTP exposes
 credentials and traffic; a private address alone does not establish a trusted
 link. See the [host API](../bins/magentastation/HOST_API.md) for the exact option.
+
+For a deliberately passwordless private deployment, also set
+`allow_unauthenticated = true` and omit `token_file`. The old credential file
+can remain stored privately for recovery, but must not remain referenced in
+this mode. Wildcard/public/multicast/mapped-address open binds are rejected,
+even with TLS. **Anyone who can reach this listener can read/change station
+data and request radio control.** Host/Origin checks, requested roles,
+controller leases and call-disruption guards still apply; they are not
+authentication. A private address does not prove an isolated link.
+
+The browser reads `authentication_required` from `GET /health` and connects
+without a credential only when it is explicitly false. Native clients can
+omit `hello.token` or send null in this mode. Normal token login is unchanged
+when the option is false. This does not change SSH authentication.
 
 The host can advertise `_magentastation._tcp.local.` for Android/PC discovery.
 It publishes endpoint metadata only; existing TLS, token, authority and role

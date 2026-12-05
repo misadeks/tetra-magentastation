@@ -24,6 +24,7 @@
       <button id="write" class="primary" type="button" data-write>Write to station</button>
     </div>
     <div class="connection-tools">
+      <span id="access-warning" class="badge warning" hidden>No authentication</span>
       <span id="connection" class="connection" role="status">Not connected</span>
       <button id="disconnect" class="quiet" type="button" hidden>Lock</button>
     </div>
@@ -54,10 +55,12 @@
         </div>
         <p class="auth-address"><span>Station address</span><strong id="auth-address"></strong></p>
         <p id="auth-transport" class="auth-transport" hidden><strong>Unencrypted connection.</strong> HTTP does not encrypt your credential or traffic. Only continue on a network you trust.</p>
-        <form id="auth-form" method="post" aria-busy="false">
+        <form id="auth-form" method="post" aria-busy="false" hidden>
+          <div id="credential-field">
           <label for="credential">Management credential</label>
           <input id="credential" name="credential" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="credential-help auth-error" required>
           <p id="credential-help" class="help">Not saved by this page. Lock or reload to end the session.</p>
+          </div>
           <div id="auth-error" class="notice error" role="alert" hidden></div>
           <button id="connect" class="primary" type="submit" disabled>Unlock station</button>
         </form>

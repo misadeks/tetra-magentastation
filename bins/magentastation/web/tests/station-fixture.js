@@ -100,6 +100,10 @@ export async function installStationFixture(page, name) {
       observed: fixtureTime, kind: "unmatched_tlsds_report", sds_reference: 7, report_status: 2 },
   });
   const same = (left, right) => left.store_id === right.store_id && left.recovery_epoch === right.recovery_epoch && left.revision_id === right.revision_id;
+  await page.route("**/health", (route) => route.fulfill({
+    status: 200, contentType: "application/json",
+    body: JSON.stringify({ service: "magentastation-host", alive: true, authentication_required: !fixture.openAccess }),
+  }));
   await page.routeWebSocket("**/ms", (socket) => {
     fixture.socket = socket;
     fixture.sequence = 0;
@@ -118,7 +122,7 @@ export async function installStationFixture(page, name) {
         return result;
       };
       if (request.type === "hello") {
-        if (request.token !== "fixture-only-credential") { send({ type: "error", code: "unauthorized", message: "Synthetic rejected credential" }); return; }
+        if (!fixture.openAccess && request.token !== "fixture-only-credential") { send({ type: "error", code: "unauthorized", message: "Synthetic rejected credential" }); return; }
         const welcome = () => {
           send({ type: "welcome", version: 1, session: `fixture-${name}`, host_lifetime: "TEST_FIXTURE_NOT_RADIO", roles: ["management"], capabilities: {}, max_message_bytes: 1048576, heartbeat_seconds: 5, timeout_seconds: 15 });
           send({ type: "snapshot", sequence: 0, status: status(), health: fixtureHealth() });

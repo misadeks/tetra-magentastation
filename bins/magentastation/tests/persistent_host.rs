@@ -203,6 +203,9 @@ struct Client {
 }
 impl Client {
     fn connect(port: u16, roles: &[&str], token: &str) -> Self {
+        Self::connect_hello(port, json!({"type":"hello","version":1,"token":token,"roles":roles}))
+    }
+    fn connect_hello(port: u16, hello: Value) -> Self {
         let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         stream.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
@@ -214,11 +217,7 @@ impl Client {
             .headers_mut()
             .insert("origin", format!("http://127.0.0.1:{port}").parse().unwrap());
         let (mut socket, _) = tungstenite::client(request, stream).unwrap();
-        socket
-            .send(Message::Text(
-                json!({"type":"hello","version":1,"token":token,"roles":roles}).to_string(),
-            ))
-            .unwrap();
+        socket.send(Message::Text(hello.to_string())).unwrap();
         let welcome = Self::read(&mut socket);
         assert_eq!(welcome["type"], "welcome");
         let session = welcome["session"].as_str().unwrap().to_owned();
@@ -270,6 +269,44 @@ impl Client {
             thread::sleep(Duration::from_millis(10));
         }
     }
+}
+
+#[test]
+fn explicit_unauthenticated_access_keeps_roles_leases_and_header_checks() {
+    let fixture = Fixture::start_prepared(
+        true,
+        false,
+        3000,
+        true,
+        |_| {},
+        |directory| {
+            let path = directory.join("config.toml");
+            let config = fs::read_to_string(&path).unwrap();
+            fs::write(path, config.replace("token_file = \"token\"", "allow_unauthenticated = true")).unwrap();
+        },
+    );
+    let authority = format!("127.0.0.1:{}", fixture.port);
+    let response = fixture.http("/health", &authority, None);
+    let health: Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(health["authentication_required"], false);
+    assert!(fixture.http("/health", "wrong.invalid", None).starts_with("HTTP/1.1 403"));
+    assert!(
+        fixture
+            .http("/health", &authority, Some("http://wrong.invalid"))
+            .starts_with("HTTP/1.1 403")
+    );
+    let mut editor = Client::connect_hello(fixture.port, json!({"type":"hello","version":1,"roles":["management"]}));
+    editor.ready();
+    editor.ok("config.read", json!({}));
+    assert_eq!(editor.call("radio.acquire", json!({}))["error"]["code"], "forbidden");
+    let mut controller = Client::connect_hello(
+        fixture.port,
+        json!({"type":"hello","version":1,"token":null,"roles":["controller"]}),
+    );
+    controller.ok("radio.acquire", json!({}));
+    assert_eq!(controller.call("config.read", json!({}))["error"]["code"], "forbidden");
+    let mut second = Client::connect_hello(fixture.port, json!({"type":"hello","version":1,"roles":["controller"]}));
+    assert_eq!(second.call("radio.acquire", json!({}))["error"]["code"], "busy");
 }
 
 #[test]
@@ -1527,7 +1564,7 @@ fn rejected_credentials_roles_and_oversized_hello_do_not_gain_authority() {
     let mut editor = fixture.connect(&["management"]);
     editor.ready();
     assert_eq!(editor.call("radio.acquire", json!({}))["error"]["code"], "forbidden");
-    for (token, oversized) in [("wrong-token", false), (fixture.token.as_str(), true)] {
+    for (token, oversized) in [(Some("wrong-token"), false), (None, false), (Some(fixture.token.as_str()), true)] {
         let stream = TcpStream::connect(("127.0.0.1", fixture.port)).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         stream.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
@@ -1536,7 +1573,11 @@ fn rejected_credentials_roles_and_oversized_hello_do_not_gain_authority() {
             .headers_mut()
             .insert("sec-websocket-protocol", "magentastation-host-v1".parse().unwrap());
         let (mut socket, _) = tungstenite::client(request, stream).unwrap();
-        let mut text = json!({"type":"hello","version":1,"token":token,"roles":["management"]}).to_string();
+        let mut hello = json!({"type":"hello","version":1,"roles":["management"]});
+        if let Some(token) = token {
+            hello["token"] = json!(token);
+        }
+        let mut text = hello.to_string();
         if oversized {
             text.push_str(&" ".repeat((1 << 20) + 1));
         }

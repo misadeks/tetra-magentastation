@@ -737,6 +737,47 @@ try {
     await context.close();
   }
   if (!realUrl) {
+    for (const viewport of [{ width: 1440, height: 1000 }, { width: 390, height: 844 }]) {
+      const context = await browser.newContext({ viewport });
+      const page = await context.newPage();
+      const fixture = await installStationFixture(page, "open-access");
+      fixture.openAccess = true;
+      await page.goto(baseUrl);
+      await page.getByRole("heading", { name: "Talkgroups", exact: true }).waitFor();
+      assert.equal(await page.locator("#credential").isVisible(), false);
+      assert.equal(await page.locator("#access-warning").isVisible(), true);
+      assert.equal(fixture.requests.find((request) => request.type === "hello").token, null);
+      assert.deepEqual(fixture.requests.find((request) => request.type === "hello").roles, ["management"]);
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+      await page.getByRole("button", { name: "Disconnect", exact: true }).click();
+      await page.getByRole("heading", { name: "Connect to station", exact: true }).waitFor();
+      assert.equal(await page.locator("#credential").isVisible(), false);
+      await page.getByRole("button", { name: "Connect", exact: true }).click();
+      await page.getByRole("heading", { name: "Talkgroups", exact: true }).waitFor();
+      assert.deepEqual(await page.evaluate(() => [Object.keys(localStorage), Object.keys(sessionStorage)]), [[], []]);
+      await page.getByRole("button", { name: "Disconnect", exact: true }).click();
+      fixture.openAccess = false;
+      await page.getByRole("button", { name: "Connect", exact: true }).click();
+      await page.getByRole("heading", { name: "Unlock station", exact: true }).waitFor();
+      assert.equal(await page.locator("#credential").isVisible(), true);
+      assert.equal(await page.locator("#access-warning").isVisible(), false);
+      await page.getByLabel("Management credential", { exact: true }).fill("fixture-only-credential");
+      await page.getByRole("button", { name: "Unlock station", exact: true }).click();
+      await page.getByRole("heading", { name: "Talkgroups", exact: true }).waitFor();
+      await context.close();
+    }
+    {
+      const context = await browser.newContext();
+      const page = await context.newPage();
+      await installStationFixture(page, "access-failure");
+      await page.route("**/health", (route) => route.fulfill({ status: 503, body: "unavailable" }));
+      await page.goto(baseUrl);
+      await page.locator("#auth-error").waitFor({ state: "visible" });
+      assert.match(await page.locator("#auth-error").textContent(), /Could not check station access mode/);
+      assert.equal(await page.locator("#credential").isVisible(), true);
+      assert.equal(await page.locator("#access-warning").isVisible(), false);
+      await context.close();
+    }
     const context = await browser.newContext();
     const page = await context.newPage();
     await page.route("https://station-login.test/**", async (route) => {

@@ -17,6 +17,9 @@ port = 9100
 editor_enabled = true
 # Keep false for encrypted remote access; private-link HTTP requires explicit opt-in.
 # allow_insecure_http = false
+# Passwordless private/link-local access only; omit token_file if enabled.
+# Anyone who reaches the listener can manage/control the station.
+# allow_unauthenticated = false
 served_authorities = ["127.0.0.1:9100", "localhost:9100"]
 allowed_origins = ["http://127.0.0.1:9100", "http://localhost:9100"]
 token_file = "station-data/management.token"

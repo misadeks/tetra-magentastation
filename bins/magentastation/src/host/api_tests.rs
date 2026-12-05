@@ -203,6 +203,7 @@ issi = 1000002
             port: 9100,
             editor_enabled: false,
             allow_insecure_http: false,
+            allow_unauthenticated: false,
             allowed_origins: Vec::new(),
             served_authorities: vec!["127.0.0.1:9100".into()],
             token_file: None,

@@ -11,7 +11,7 @@ const $ = (selector) => document.querySelector(selector);
 const api = new StationApi();
 const draft = new Draft();
 const state = {
-  area: "programming", domain: "talkgroups", connected: false, locked: true,
+  area: "programming", domain: "talkgroups", connected: false, locked: true, openAccess: false,
   status: null, health: null, saved: null, loading: false, busy: false,
   fieldErrors: new Map(), rawValues: new Map(), serverErrors: [],
   historyKind: "messages", history: null, historyCursor: null,
@@ -1778,10 +1778,8 @@ api.addEventListener("resync", () => {
 api.addEventListener("fault", ({ detail }) => {
   if (!state.locked) showError(detail);
 });
-$("#auth-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
+async function connectStation(credential) {
   if ($("#connect").disabled) return;
-  const credential = $("#credential").value;
   $("#credential").value = "";
   $("#credential").disabled = true;
   $("#credential").removeAttribute("aria-invalid");
@@ -1793,7 +1791,7 @@ $("#auth-form").addEventListener("submit", async (event) => {
     await api.connect(credential);
     state.locked = false; state.connected = true; state.loading = true;
     $("#auth").hidden = true; $("#station").hidden = false; $("#disconnect").hidden = false;
-    $("#disconnect").textContent = "Lock";
+    $("#disconnect").textContent = state.openAccess ? "Disconnect" : "Lock";
     setNotice(); route();
     await refreshStation();
     addressBook.onReconnect();
@@ -1807,10 +1805,15 @@ $("#auth-form").addEventListener("submit", async (event) => {
     if (error.code === "unauthorized") $("#credential").setAttribute("aria-invalid", "true");
   } finally {
     $("#credential").disabled = false; $("#connect").disabled = false;
-    $("#connect").textContent = "Unlock station";
+    $("#connect").textContent = state.openAccess ? "Connect" : "Unlock station";
     $("#auth-form").setAttribute("aria-busy", "false");
-    if (state.locked) $("#credential").focus();
+    if (state.locked) (state.openAccess ? $("#connect") : $("#credential")).focus();
   }
+}
+$("#auth-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  if (state.openAccess) checkAccess();
+  else connectStation($("#credential").value);
 });
 $("#credential").addEventListener("input", () => $("#credential").removeAttribute("aria-invalid"));
 $("#disconnect").addEventListener("click", () => {
@@ -1820,7 +1823,7 @@ $("#disconnect").addEventListener("click", () => {
   $("#connection").setAttribute("aria-label", "Locked"); $("#connection").title = "Locked";
   $("#auth-error").hidden = true; $("#credential").removeAttribute("aria-invalid");
   render();
-  $("#credential").focus();
+  (state.openAccess ? $("#connect") : $("#credential")).focus();
 });
 $(".skip-link").addEventListener("click", (event) => {
   event.preventDefault(); focusMainContent();
@@ -1871,5 +1874,43 @@ setInterval(() => {
 $("#auth-address").textContent = location.host;
 $("#auth-transport").hidden = location.protocol !== "http:";
 $("#auth-tls-help").hidden = location.protocol !== "https:";
-$("#connect").disabled = false;
 route();
+async function checkAccess() {
+  $("#connect").disabled = true;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 2000);
+  try {
+    const response = await fetch("/health", { cache: "no-store", signal: controller.signal });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const access = await response.json();
+    if (access.service !== "magentastation-host" || access.alive !== true) throw new Error("Invalid station access response");
+    if (access.authentication_required !== undefined && typeof access.authentication_required !== "boolean") {
+      throw new Error("Invalid station access mode");
+    }
+    state.openAccess = access.authentication_required === false;
+  } catch (error) {
+    state.openAccess = false;
+    $("#auth-error").textContent = `Could not check station access mode: ${error.message}. You can try connecting with a credential.`;
+    $("#auth-error").hidden = false;
+  } finally {
+    clearTimeout(timer);
+    $("#auth-form").hidden = false;
+    $("#access-warning").hidden = !state.openAccess;
+    $("#credential-field").hidden = state.openAccess;
+    $("#credential").required = !state.openAccess;
+    $("#auth-title").textContent = state.openAccess ? "Connect to station" : "Unlock station";
+    $(".auth-heading p").textContent = state.openAccess
+      ? "No credential required. Anyone with network access can manage and control this station."
+      : "Enter your credential to manage this station.";
+    $("#connect").textContent = state.openAccess ? "Connect" : "Unlock station";
+    $(".setup-help p").textContent = state.openAccess
+      ? "Use the station address supplied by its administrator. This station does not require a credential."
+      : "Ask the station administrator for its address and a management credential.";
+    if (location.protocol === "http:") $("#auth-transport").textContent = state.openAccess
+      ? "Unencrypted connection. HTTP does not encrypt station traffic."
+      : "Unencrypted connection. HTTP does not encrypt your credential or traffic. Only continue on a network you trust.";
+    $("#connect").disabled = false;
+  }
+  if (state.openAccess) await connectStation(null);
+}
+checkAccess();

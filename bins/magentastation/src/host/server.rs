@@ -171,7 +171,10 @@ fn tls_config(config: &ManagementConfig) -> Result<Option<Arc<rustls::ServerConf
     Ok(Some(Arc::new(tls)))
 }
 
-fn credentials(config: &ManagementConfig) -> Result<Vec<Credential>, String> {
+fn credentials(config: &ManagementConfig) -> Result<Option<Vec<Credential>>, String> {
+    if config.allow_unauthenticated {
+        return Ok(None);
+    }
     let Some(path) = &config.token_file else {
         return Err("management.token_file is required; provision a protected credential file explicitly".into());
     };
@@ -198,7 +201,7 @@ fn credentials(config: &ManagementConfig) -> Result<Vec<Credential>, String> {
     {
         return Err("host credentials require 24..512-byte tokens, explicit roles, and at most 16 entries".into());
     }
-    Ok(credentials)
+    Ok(Some(credentials))
 }
 
 fn same_secret(a: &str, b: &str) -> bool {
@@ -212,7 +215,7 @@ fn same_secret(a: &str, b: &str) -> bool {
 pub struct Server {
     listener: TcpListener,
     config: Arc<ManagementConfig>,
-    credentials: Arc<Vec<Credential>>,
+    credentials: Arc<Option<Vec<Credential>>>,
     tls: Option<Arc<rustls::ServerConfig>>,
     discovery: super::discovery::Discovery,
     service: Service,
@@ -221,6 +224,10 @@ pub struct Server {
 
 impl Server {
     pub fn bind(config: &HostConfig, service: Service, running: Arc<AtomicBool>) -> Result<Self, String> {
+        config.validate().map_err(|error| error.to_string())?;
+        if config.management.allow_unauthenticated {
+            tracing::warn!("Unauthenticated management enabled: anyone who can reach this listener can manage and control the station");
+        }
         let tls = tls_config(&config.management)?;
         let credentials = credentials(&config.management)?;
         let listener =
@@ -289,7 +296,7 @@ impl Server {
                         }
                     }
                     let _count = Count(count);
-                    if let Err(error) = connection(transport, &config, &credentials, service, running) {
+                    if let Err(error) = connection(transport, &config, credentials.as_deref(), service, running) {
                         tracing::debug!("management peer closed: {error}");
                     }
                 }));
@@ -380,7 +387,7 @@ fn asset(path: &str) -> Option<(&'static str, &'static [u8])> {
 fn connection(
     mut stream: Transport,
     config: &ManagementConfig,
-    credentials: &[Credential],
+    credentials: Option<&[Credential]>,
     service: Service,
     running: Arc<AtomicBool>,
 ) -> Result<(), String> {
@@ -418,12 +425,13 @@ fn connection(
         return http(&mut stream, "403 Forbidden", "text/plain", b"authority or origin rejected");
     }
     if path == "/health" {
-        return http(
-            &mut stream,
-            "200 OK",
-            "application/json",
-            br#"{"service":"magentastation-host","alive":true}"#,
-        );
+        let body = serde_json::to_vec(&json!({
+            "service":"magentastation-host",
+            "alive":true,
+            "authentication_required":credentials.is_some()
+        }))
+        .map_err(|error| error.to_string())?;
+        return http(&mut stream, "200 OK", "application/json", &body);
     }
     if path != "/ms" {
         if config.editor_enabled
@@ -469,17 +477,23 @@ fn connection(
                 let hello = serde_json::from_str::<ClientFrame>(&text).map_err(|_| "invalid hello")?;
                 let ClientFrame::Hello {
                     version: 1,
-                    token: Some(token),
+                    token,
                     roles: requested,
                 } = hello
                 else {
-                    return Err("versioned authenticated hello required".into());
+                    return Err("versioned hello required".into());
                 };
-                let entry = credentials
-                    .iter()
-                    .find(|entry| same_secret(&entry.token, &token))
-                    .ok_or("authentication rejected")?;
-                let roles = requested.intersection(&entry.roles).copied().collect::<HashSet<_>>();
+                let roles = match credentials {
+                    Some(credentials) => {
+                        let token = token.ok_or("authentication token required")?;
+                        let entry = credentials
+                            .iter()
+                            .find(|entry| same_secret(&entry.token, &token))
+                            .ok_or("authentication rejected")?;
+                        requested.intersection(&entry.roles).copied().collect::<HashSet<_>>()
+                    }
+                    None => requested.clone(),
+                };
                 if roles.is_empty() {
                     return Err("no authorized requested roles".into());
                 }

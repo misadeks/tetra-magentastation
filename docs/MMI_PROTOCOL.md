@@ -36,8 +36,9 @@ hello/command/session transport. Some nested radio event objects keep that
 catalog's field names, but they are payloads inside this host protocol.
 Private host/engine IPC is not an MMI API.
 
-This follow-up adds mDNS discovery only. Authentication remains existing
-TLS/server-certificate verification plus a provisioned token. There is no
+Authentication defaults remain TLS/server-certificate verification plus a
+provisioned token. Explicit private-link HTTP and unauthenticated options
+are described below. There is no
 mTLS enrollment, pairing, token issuance, or protocol-2 handshake.
 
 ## 2. Find an endpoint, then establish trust
@@ -76,7 +77,9 @@ certificate first. Preserve normal certificate/name checks, including when
 connecting through a resolved IP with a separate TLS hostname. Do not install
 a trust-all verifier. Plaintext is allowed on loopback or through the host's
 default-false `allow_insecure_http` option on a concrete private/link-local bind.
-The latter still requires a token, but exposes credentials and all traffic.
+The latter requires a token by default, but exposes credentials and all traffic.
+The separate explicit unauthenticated option below removes that requirement
+only for the selected private deployment.
 It is for an explicitly selected trusted private-link deployment, not an
 automatic fallback or an unprotected forwarding service.
 Reject plaintext advertisements unless the user has configured that exact
@@ -108,13 +111,28 @@ After the WebSocket upgrade, send:
 | --- | --- |
 | `type` | exact `"hello"` |
 | `version` | integer `1` |
-| `token` | string; nullable in the parser but required in a successful authenticated hello |
+| `token` | string required by default; omission/null allowed only on an explicitly unauthenticated host |
 | `roles` | array/set of `"management"` and/or `"controller"`; the granted intersection must not be empty |
 
 The token is provisioned out of band. Do not put it in a URL, query string,
 log, mDNS record, screenshot, or codeplug. Store it using platform-protected
 credential storage. The host does not provide an unauthenticated token
 retrieval endpoint.
+
+The default-false `management.allow_unauthenticated` host option permits
+open management/control only on a concrete private/link-local or loopback
+bind with no `token_file`. Anyone who reaches that listener can request the
+known roles; empty roles remain invalid, and role separation, controller
+leases and radio safety checks still apply. A native client may omit token
+or send null on an explicitly selected open deployment. Do not invent a
+dummy/public token, infer this permission from mDNS, or bypass normal token
+authentication on other hosts.
+
+`GET /health` reports `authentication_required:boolean` alongside `service`
+and `alive`. The browser uses an explicit false value to auto-connect without
+a credential prompt. Older hosts omit the flag and retain normal login.
+Host/Origin validation applies to this endpoint too. This flag is not radio
+readiness, a controller grant or proof of a trusted/isolated network.
 
 The server sends `welcome`, then `snapshot`:
 

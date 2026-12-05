@@ -4,7 +4,9 @@ The host advertises its existing API with DNS-SD. This works over an ordinary
 USB network interface or local network; it does not configure USB networking,
 DHCP or a raw USB/serial transport.
 
-TLS and token authentication are unchanged. Discovery does not pair clients,
+Discovery does not change authentication settings. TLS and token authentication
+remain the defaults; explicit private-link HTTP/open-access options are in
+[Settings](MS_CONFIG.md). Discovery does not pair clients,
 grant roles, start the radio or take the controller lease.
 
 ## Service and TXT records

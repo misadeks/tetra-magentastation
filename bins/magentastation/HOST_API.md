@@ -36,12 +36,14 @@ MMI writes cannot change them. Backend `None` is the explicit offline case.
 
 One listener serves `/`, `/index.html`, `/styles.css`, `/app.js`, `/api.js`,
 `/model.js`, `/contacts.js`, `/magentastation.svg`, and the `/ms` WebSocket connection.
-`GET /health` checks only that the listener is running. Use authenticated
-`host.health` for database and radio details.
+`GET /health` returns `service`, `alive` and `authentication_required`.
+It checks listener liveness and tells clients whether a token is required;
+it does not report radio readiness. Use `host.health` through a valid
+management session for database and radio details.
 
 Configure exact `served_authorities` and `allowed_origins`. The host checks
 the requested authority before checking Origin, including for static files.
-Non-loopback access requires configured credentials and, by default, TLS
+Non-loopback access requires configured credentials by default, and TLS
 certificate/key files. An explicit `management.allow_insecure_http=true`
 permits plaintext only on a concrete private or link-local bind, not a
 wildcard or public address. This exposes the token and all session data to
@@ -50,6 +52,16 @@ link. See the [host settings example](../../crates/tetra-station/README.md)
 for the exact configuration. Host/Origin checks and controller authorization
 are unchanged. Do not expose a plaintext listener through an unprotected
 forwarding service.
+
+An explicit `management.allow_unauthenticated=true`, with `token_file`
+omitted, permits passwordless access only on concrete private/link-local
+or loopback binds. It cannot be used on wildcard/public/multicast/mapped
+addresses, even with TLS. **Anyone who reaches the listener can request
+management or controller roles.** Host/Origin checks, role separation,
+single-controller leases and call-disruption checks remain unchanged.
+The browser auto-connects in this mode and displays "No authentication".
+Native hello may omit `token` or send null; no public or embedded token is
+created. A private bind does not prove the network is private.
 
 The browser or native client must trust the server certificate. Use a
 certificate trusted by the platform, install the deployment CA explicitly,
