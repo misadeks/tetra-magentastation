@@ -72,6 +72,8 @@ impl SharedData {
                         is_read: r.get(5)?,
                         deleted: r.get(6)?,
                         outbox: outbox.iter().find(|row| row.0 == id).map(|row| row.4.clone()),
+                        remote_report: None,
+                        read_receipt: None,
                     })
                 },
             )?

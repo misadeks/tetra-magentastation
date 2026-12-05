@@ -629,6 +629,28 @@
           }
         },
         {
+          "default": true,
+          "default_function": null,
+          "default_value": null,
+          "name": "remote_peer",
+          "output_omission": "Option::is_none",
+          "request_omission": "allowed",
+          "type": {
+            "nullable": "u32"
+          }
+        },
+        {
+          "default": true,
+          "default_function": null,
+          "default_value": null,
+          "name": "remote_protocol",
+          "output_omission": "Option::is_none",
+          "request_omission": "allowed",
+          "type": {
+            "nullable": "u8"
+          }
+        },
+        {
           "default": false,
           "default_function": null,
           "default_value": null,
@@ -5499,6 +5521,19 @@
           }
         },
         {
+          "default": true,
+          "default_function": null,
+          "default_value": null,
+          "name": "delivery_report_request",
+          "output_omission": "Option::is_none",
+          "request_omission": "allowed",
+          "type": {
+            "nullable": {
+              "ref": "ReportRequest"
+            }
+          }
+        },
+        {
           "default": false,
           "default_function": null,
           "default_value": null,
@@ -5649,6 +5684,32 @@
           "type": {
             "nullable": {
               "ref": "OutboxStatus"
+            }
+          }
+        },
+        {
+          "default": true,
+          "default_function": null,
+          "default_value": null,
+          "name": "remote_report",
+          "output_omission": "Option::is_none",
+          "request_omission": "allowed",
+          "type": {
+            "nullable": {
+              "ref": "RemoteReport"
+            }
+          }
+        },
+        {
+          "default": true,
+          "default_function": null,
+          "default_value": null,
+          "name": "read_receipt",
+          "output_omission": "Option::is_none",
+          "request_omission": "allowed",
+          "type": {
+            "nullable": {
+              "ref": "ReadReceipt"
             }
           }
         }
@@ -6484,6 +6545,58 @@
       "source": "crates/tetra-station/src/model.rs",
       "unknown_fields": "reject"
     },
+    "ReadReceipt": {
+      "fields": [
+        {
+          "default": false,
+          "default_function": null,
+          "default_value": null,
+          "name": "state",
+          "output_omission": null,
+          "request_omission": "required",
+          "type": {
+            "ref": "OutboxState"
+          }
+        },
+        {
+          "default": false,
+          "default_function": null,
+          "default_value": null,
+          "name": "engine_generation",
+          "output_omission": null,
+          "request_omission": "allowed",
+          "type": {
+            "nullable": "string"
+          }
+        },
+        {
+          "default": false,
+          "default_function": null,
+          "default_value": null,
+          "name": "local_handle",
+          "output_omission": null,
+          "request_omission": "allowed",
+          "type": {
+            "nullable": "u64"
+          }
+        },
+        {
+          "default": false,
+          "default_function": null,
+          "default_value": null,
+          "name": "reason",
+          "output_omission": null,
+          "request_omission": "allowed",
+          "type": {
+            "nullable": "string"
+          }
+        }
+      ],
+      "kind": "object",
+      "parameters": [],
+      "source": "crates/tetra-station/src/shared.rs",
+      "unknown_fields": "ignore"
+    },
     "RecordingGap": {
       "fields": [
         {
@@ -6745,6 +6858,34 @@
         }
       ]
     },
+    "ReportRequest": {
+      "kind": "enum",
+      "source": "crates/tetra-station/src/shared.rs",
+      "tag": null,
+      "unknown_fields": "ignore",
+      "variants": [
+        {
+          "fields": [],
+          "kind": "unit",
+          "name": "None"
+        },
+        {
+          "fields": [],
+          "kind": "unit",
+          "name": "Received"
+        },
+        {
+          "fields": [],
+          "kind": "unit",
+          "name": "Consumed"
+        },
+        {
+          "fields": [],
+          "kind": "unit",
+          "name": "ReceivedAndConsumed"
+        }
+      ]
+    },
     "RequestToTransmitSendData": {
       "kind": "enum",
       "source": "crates/tetra-saps/src/tncc/mod.rs",
@@ -6835,6 +6976,15 @@
           "output_omission": null,
           "request_omission": "required",
           "type": "u32"
+        },
+        {
+          "default": true,
+          "default_function": null,
+          "default_value": null,
+          "name": "close_submission_epoch",
+          "output_omission": null,
+          "request_omission": "allowed",
+          "type": "boolean"
         }
       ],
       "kind": "object",
@@ -12673,7 +12823,7 @@
           "request_omission": "allowed",
           "type": {
             "nullable": {
-              "ref": "DeliveryReportRequest"
+              "ref": "ReportRequest"
             }
           }
         }

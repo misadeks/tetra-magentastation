@@ -1,7 +1,7 @@
 # SQLite relationship graphs
 
-These graphs cover all 36 application tables and every declared foreign key
-in storage format 3. They are split into five panels so the actual programming
+These graphs cover all 38 application tables and every declared foreign key
+in storage format 4. They are split into five panels so the actual programming
 fields remain readable.
 
 An arrow points from the referencing table to its parent. Its label maps child
@@ -122,15 +122,18 @@ big-endian encoding, not JSON objects.
 <!-- sqlite-graph:history:start -->
 ```mermaid
 flowchart LR
-    attempts["attempts<br/>id : TEXT<br/>message_id : TEXT<br/>state : TEXT<br/>local_handle : BLOB<br/>local_admission : INTEGER<br/>local_result : TEXT<br/>remote_report : TEXT"]
+    attempts["attempts<br/>id : TEXT<br/>message_id : TEXT<br/>state : TEXT<br/>local_handle : BLOB<br/>local_admission : INTEGER<br/>remote_reference : INTEGER<br/>remote_peer : INTEGER<br/>remote_protocol : INTEGER<br/>local_result : TEXT<br/>remote_report : TEXT"]
     calls["calls<br/>id : TEXT<br/>kind : TEXT<br/>peer : INTEGER<br/>group_id : INTEGER<br/>started_utc_ms : INTEGER<br/>ended_utc_ms : INTEGER<br/>end_reason : TEXT"]
     identity["identity<br/>singleton : INTEGER<br/>store_id : TEXT<br/>recovery_epoch : TEXT<br/>journal_floor : INTEGER<br/>submission_epoch : TEXT"]
     journal["journal<br/>sequence : INTEGER<br/>entity : TEXT<br/>id : TEXT<br/>version : INTEGER<br/>mutation : TEXT"]
-    messages["messages<br/>id : TEXT<br/>sequence : INTEGER<br/>version : INTEGER<br/>kind : TEXT<br/>peer : INTEGER<br/>destination : INTEGER<br/>payload : BLOB<br/>bit_length : INTEGER<br/>is_read : INTEGER<br/>deleted : INTEGER"]
+    messages["messages<br/>id : TEXT<br/>sequence : INTEGER<br/>version : INTEGER<br/>kind : TEXT<br/>peer : INTEGER<br/>destination : INTEGER<br/>delivery_report_request : INTEGER<br/>payload : BLOB<br/>bit_length : INTEGER<br/>is_read : INTEGER<br/>deleted : INTEGER"]
     outbox["outbox<br/>message_id : TEXT<br/>submission_epoch : TEXT<br/>submission_key : TEXT<br/>state : TEXT<br/>updated_utc_ms : INTEGER"]
     recording_gaps["recording_gaps<br/>id : TEXT<br/>started_utc_ms : INTEGER<br/>ended_utc_ms : INTEGER<br/>known_dropped : BLOB<br/>unknown_tail : INTEGER<br/>reason : TEXT"]
+    read_reports["read_reports<br/>message_id : TEXT<br/>destination : INTEGER<br/>protocol_id : INTEGER<br/>reference : INTEGER<br/>state : TEXT<br/>engine_generation : TEXT<br/>local_handle : BLOB<br/>reason : TEXT"]
+    sds_reference_guards["sds_reference_guards<br/>peer : INTEGER<br/>reference : INTEGER"]
     attempts -->|"message_id -> message_id"| outbox
     outbox -->|"message_id -> id"| messages
+    read_reports -->|"message_id -> id"| messages
 ```
 <!-- sqlite-graph:history:end -->
 

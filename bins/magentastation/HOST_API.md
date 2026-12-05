@@ -355,9 +355,16 @@ accept the risk of a duplicate. Uncertain attempts are not retried
 automatically. Clients do not supply the observation time.
 
 This backend cannot match a lower-layer transfer result to a specific send.
-Local acceptance is not transmission or delivery. Delivery/read requests
-other than `None` are rejected. Received TLSDS reports remain unmatched:
-their eight-bit reference alone cannot identify a send across restarts.
+Local acceptance is not transmission or delivery. Individual SDS submissions
+can request `Received`, `Consumed` or `ReceivedAndConsumed`; omitted/null/None
+preserves the no-report default. Requests are saved, and references are bound
+to destination/protocol before handoff. Actual reports update the uniquely
+matched attempt, including delayed reports after a restart. Ambiguous reports
+stay unmatched, and SDS-ACK is not delivery evidence.
+`MessageRecord.remote_report` exposes actual delivered/read/rejected evidence.
+Incoming mark-read queues one consumed receipt when requested; duplicate reads
+do not resend it, and unknown handoffs are not replayed. `read_receipt` reports
+only local queue/admission state. Read receipts wait for registered service.
 History keeps `body.kind` (`sds_tl`, `unitdata`, `status`, or
 `unmatched_tlsds_report`) and optional `sds_reference`/`report_status`.
 
@@ -403,13 +410,13 @@ adopting that hardware. Interrupted work uses
 automatically. An unavailable database alone is not evidence of first use
 and must not be presented as an invitation to reset it.
 
-Database schema 3 is separate from document version 2 and host protocol
+Database schema 4 is separate from document version 2 and host protocol
 version 1. Normal startup refuses older or newer unsupported database schemas
 and keeps management available with the radio off. It never resets an old
 database to make it open.
 
-`--migrate-store HOST_TOML` explicitly migrates supported schema-1 and schema-2
-databases to schema 3. Stop the host first. The command refuses a live
+`--migrate-store HOST_TOML` explicitly migrates supported schema-1, schema-2 and schema-3
+databases to schema 4. Stop the host first. The command refuses a live
 configured listener and respects SQLite writer exclusion. It keeps a
 SQLite-aware backup in the source format and a new protected JSON receipt.
 The receipt identifies the destination schema and keeps any extracted old

@@ -10,6 +10,15 @@ use crate::net_telemetry::events::TelemetryEvent;
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RecordingEvent {
+    SdsReport {
+        peer: u32,
+        group: bool,
+        protocol_id: Option<u8>,
+        reference: u8,
+        status: u8,
+        short: bool,
+        acknowledgement: bool,
+    },
     Telemetry {
         payload: TelemetryEvent,
     },
@@ -57,6 +66,15 @@ impl TelemetrySink {
         if critical {
             self.record(RecordingEvent::Telemetry { payload: event.clone() });
         }
+        self.publish(event, critical);
+    }
+
+    pub(crate) fn send_recorded(&self, event: TelemetryEvent, recording: RecordingEvent) {
+        self.record(recording);
+        self.publish(event, true);
+    }
+
+    fn publish(&self, event: TelemetryEvent, critical: bool) {
         if self.tx.try_send((Instant::now(), event)).is_err() && critical {
             self.overflow.store(true, Ordering::Release);
             tracing::warn!("Critical telemetry overflow: controller must resnapshot");

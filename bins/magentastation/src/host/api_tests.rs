@@ -3,6 +3,167 @@ use tetra_station::bootstrap::*;
 use tetra_station::compile;
 
 #[test]
+fn durable_reports_use_recorded_context_and_read_receipts_commit_before_handoff() {
+    let directory = std::env::temp_dir().join(format!("station-report-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&directory).unwrap();
+    let mut config: HostConfig = toml::from_str(include_str!("../../../../example_config/host.toml")).unwrap();
+    config.storage.database = directory.join("station.sqlite");
+    config.storage.binding = directory.join("station.binding");
+    let document: StationDocument = serde_json::from_str(include_str!("../../../../example_config/codeplug.json")).unwrap();
+    let store = Store::initialize(
+        &config.storage.database,
+        &config.storage.binding,
+        &document,
+        &TargetProfile::default(),
+    )
+    .unwrap();
+    let running = Arc::new(AtomicBool::new(true));
+    let (supervisor, _, _, thread) =
+        super::super::supervisor::Supervisor::spawn("reports".into(), running.clone(), 0, 1, 1000, Default::default());
+    {
+        let mut state = supervisor.state.lock().unwrap();
+        state.state = "ready".into();
+        state.generation = 7;
+        state.runtime = Some(json!({"registration_state":"Registered","service_status":"InService"}));
+    }
+    let (requests, _) = crossbeam_channel::bounded(1);
+    let service = Service::new("reports".into(), supervisor, requests, &config.storage.database);
+    let mut worker = Worker {
+        config,
+        store: Some(store),
+        service,
+        stages: HashMap::new(),
+        target: TargetProfile::default(),
+        history: Default::default(),
+        current_intent: None,
+        initial_operator_pending: false,
+        minimum_engine_generation: 0,
+        fallback_attempted: false,
+        recording_generation_ready: Some(7),
+    };
+    let epoch = worker.store().unwrap().sync_status().unwrap().submission_epoch;
+    let sent = worker
+        .shared_request(
+            "messages.submit",
+            json!({
+                "submission_key":{"epoch":epoch,"key":"reported"},"destination":1000002,
+                "pid":130,"payload":[65],"bit_length":8,"delivery_report_request":"ReceivedAndConsumed"
+            }),
+        )
+        .unwrap();
+    let id = sent["id"].as_str().unwrap();
+    worker.history.dispatch(worker.store.as_mut().unwrap(), &worker.service).unwrap();
+    let attempt = worker.store().unwrap().attempts(id).unwrap().remove(0);
+    let reference = attempt.evidence.remote_reference.unwrap();
+    for acknowledgement in [true, false] {
+        worker.notice(Notice::Event {
+            generation: 7,
+            event: ipc::FromEngine::Record {
+                observed_ms: 100,
+                payload: tetra_entities::net_telemetry::channel::RecordingEvent::SdsReport {
+                    peer: 1000002,
+                    group: false,
+                    protocol_id: Some(130),
+                    reference,
+                    status: 2,
+                    short: false,
+                    acknowledgement,
+                },
+            },
+        });
+        assert_eq!(
+            worker.store().unwrap().message(id).unwrap().remote_report,
+            if acknowledgement {
+                None
+            } else {
+                Some(tetra_station::shared::RemoteReport::Read)
+            }
+        );
+    }
+    worker.notice(Notice::Event {
+        generation: 7,
+        event: ipc::FromEngine::Response {
+            id: attempt.id,
+            lease: tetra_entities::net_control::channel::STATION_SESSION,
+            payload: tetra_entities::net_control::ControlResponse::TnsdsAck {
+                handle: 1,
+                accepted: true,
+                detail: None,
+            },
+        },
+    });
+    assert_eq!(
+        worker.store().unwrap().message(id).unwrap().remote_report,
+        Some(tetra_station::shared::RemoteReport::Read)
+    );
+    worker.notice(Notice::Event {
+        generation: 7,
+        event: ipc::FromEngine::Record {
+            observed_ms: 101,
+            payload: tetra_entities::net_telemetry::channel::RecordingEvent::Telemetry {
+                payload: tetra_entities::net_telemetry::TelemetryEvent::TnsdsMessageIndication(tetra_saps::tnsds::TnsdsMessageIndication {
+                    calling_party_ssi: 777,
+                    called_party_is_group: false,
+                    protocol_id: 133,
+                    delivery_report_request: tetra_saps::tnsds::DeliveryReportRequest::ReceivedAndConsumed,
+                    message_reference: 9,
+                    user_data: vec![66],
+                    user_data_bits: 8,
+                }),
+            },
+        },
+    });
+    let page = worker
+        .shared_request("history.page", json!({"entity":"message","limit":100}))
+        .unwrap();
+    let received = page["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|record| record["body"]["peer"] == 777)
+        .unwrap();
+    let read = worker
+        .shared_request(
+            "history.read",
+            json!({
+                "id":received["id"],"expected_version":received["version"],"is_read":true
+            }),
+        )
+        .unwrap();
+    assert_eq!(read["read_receipt"]["state"], "queued");
+    let jobs = worker.store().unwrap().queued_read_reports(10).unwrap();
+    assert_eq!((jobs[0].destination, jobs[0].protocol_id, jobs[0].reference), (777, 133, 9));
+    worker.history.dispatch(worker.store.as_mut().unwrap(), &worker.service).unwrap();
+    worker.notice(Notice::Event {
+        generation: 7,
+        event: ipc::FromEngine::Response {
+            id: format!("read-report-{}", read["id"].as_str().unwrap()),
+            lease: tetra_entities::net_control::channel::STATION_SESSION,
+            payload: tetra_entities::net_control::ControlResponse::TnsdsAck {
+                handle: 2,
+                accepted: true,
+                detail: None,
+            },
+        },
+    });
+    assert_eq!(
+        worker
+            .store()
+            .unwrap()
+            .message(read["id"].as_str().unwrap())
+            .unwrap()
+            .read_receipt
+            .unwrap()
+            .state,
+        tetra_station::shared::OutboxState::Admitted
+    );
+    running.store(false, Ordering::Release);
+    thread.join().unwrap();
+    drop(worker);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn documented_async_radio_rejection_matches_the_actual_event() {
     let config: HostConfig = toml::from_str(include_str!("../../../../example_config/host.toml")).unwrap();
     let running = Arc::new(AtomicBool::new(true));

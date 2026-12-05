@@ -53,6 +53,36 @@ pub enum MessageKind {
     UnmatchedTlsdsReport,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReportRequest {
+    #[default]
+    None,
+    Received,
+    Consumed,
+    ReceivedAndConsumed,
+}
+
+impl ReportRequest {
+    pub fn bits(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::Received => 1,
+            Self::Consumed => 2,
+            Self::ReceivedAndConsumed => 3,
+        }
+    }
+
+    pub fn from_bits(value: u8) -> Result<Self> {
+        match value {
+            0 => Ok(Self::None),
+            1 => Ok(Self::Received),
+            2 => Ok(Self::Consumed),
+            3 => Ok(Self::ReceivedAndConsumed),
+            _ => Err(invalid("invalid SDS report request")),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MessageBody {
@@ -68,6 +98,8 @@ pub struct MessageBody {
     pub sds_reference: Option<u8>,
     #[serde(default)]
     pub report_status: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_report_request: Option<ReportRequest>,
     pub payload: Vec<u8>,
     pub bit_length: u32,
     pub observed: EventTime,
@@ -102,6 +134,25 @@ pub struct MessageRecord {
     pub is_read: bool,
     pub deleted: bool,
     pub outbox: Option<OutboxStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_report: Option<RemoteReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_receipt: Option<ReadReceipt>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadReceipt {
+    pub state: OutboxState,
+    pub engine_generation: Option<String>,
+    pub local_handle: Option<u64>,
+    pub reason: Option<String>,
+}
+
+pub struct ReadReportJob {
+    pub message_id: String,
+    pub destination: u32,
+    pub protocol_id: u8,
+    pub reference: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,6 +188,10 @@ pub struct AttemptEvidence {
     pub admission_reason: Option<String>,
     pub uncertainty_reason: Option<String>,
     pub remote_reference: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_peer: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_protocol: Option<u8>,
     pub local_result: Option<LocalTransferResult>,
     pub remote_report: Option<RemoteReport>,
 }
@@ -310,6 +365,8 @@ pub struct RetentionPolicy {
     pub keep_read_messages: u32,
     pub keep_ended_calls: u32,
     pub journal_entries: u32,
+    #[serde(default)]
+    pub close_submission_epoch: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -421,11 +478,13 @@ pub(crate) fn journal(c: &Connection, entity: &str, id: &str, version: u64, dele
 }
 
 fn bump_message(c: &Connection, id: &str) -> Result<()> {
-    if c.execute("UPDATE messages SET version=version+1 WHERE id=? AND deleted=0", [id])? != 1 {
+    if c.execute("UPDATE messages SET version=version+1 WHERE id=?", [id])? != 1 {
         return Err(Error::NotFound);
     }
-    let version = c.query_row("SELECT version FROM messages WHERE id=?", [id], |r| sql_version(r, 0))?;
-    journal(c, "message", id, version, false)
+    let (version, deleted) = c.query_row("SELECT version,deleted FROM messages WHERE id=?", [id], |r| {
+        Ok((sql_version(r, 0)?, r.get(1)?))
+    })?;
+    journal(c, "message", id, version, deleted)
 }
 
 fn check_message_quota(c: &Connection, bytes: usize) -> Result<()> {
@@ -455,6 +514,8 @@ impl Store {
                 is_read: false,
                 deleted: false,
                 outbox: None,
+                remote_report: None,
+                read_receipt: None,
             },
         )?;
         journal(&tx, "message", &id, 1, false)?;
@@ -466,6 +527,9 @@ impl Store {
     pub fn submit_outgoing(&mut self, key: &SubmissionKey, body: &MessageBody) -> Result<MessageRecord> {
         check_key(&key.key)?;
         validate_message(body)?;
+        if body.group && body.delivery_report_request.is_some_and(|request| request != ReportRequest::None) {
+            return Err(invalid("individual reports cannot be requested for group messages"));
+        }
         if body.kind == MessageKind::UnmatchedTlsdsReport {
             return Err(invalid(
                 "unmatched TLSDS reports are incoming observation evidence, not outgoing submissions",
@@ -482,7 +546,10 @@ impl Store {
             body.bit_length,
         );
         // Keep pre-kind unspecified receipts retryable without aliasing newly typed submissions.
-        let identity_bytes = if body.kind == MessageKind::Unspecified && body.sds_reference.is_none() && body.report_status.is_none() {
+        let report_request = body.delivery_report_request.filter(|request| *request != ReportRequest::None);
+        let identity_bytes = if report_request.is_some() {
+            serde_json::to_vec(&(payload_identity, body.kind, body.sds_reference, body.report_status, report_request))?
+        } else if body.kind == MessageKind::Unspecified && body.sds_reference.is_none() && body.report_status.is_none() {
             serde_json::to_vec(&payload_identity)?
         } else {
             serde_json::to_vec(&(payload_identity, body.kind, body.sds_reference, body.report_status))?
@@ -520,6 +587,8 @@ impl Store {
                 is_read: true,
                 deleted: false,
                 outbox: None,
+                remote_report: None,
+                read_receipt: None,
             },
         )?;
         sql::insert_outbox(
@@ -549,6 +618,23 @@ impl Store {
             return Err(Error::NotFound);
         }
         if current.is_read == read {
+            if read
+                && current
+                    .read_receipt
+                    .as_ref()
+                    .is_some_and(|receipt| receipt.state == OutboxState::AdmissionRejected)
+            {
+                if current.version != expected {
+                    return Err(Error::Conflict);
+                }
+                tx.execute(
+                    "UPDATE read_reports SET state='queued',engine_generation=NULL,local_handle=NULL,reason=NULL WHERE message_id=?",
+                    [id],
+                )?;
+                bump_message(&tx, id)?;
+                tx.commit()?;
+                return self.message(id);
+            }
             drop(tx);
             return Ok(current);
         }
@@ -556,6 +642,28 @@ impl Store {
             return Err(Error::Conflict);
         }
         tx.execute("UPDATE messages SET is_read=? WHERE id=?", params![read, id])?;
+        if read
+            && current.direction == Direction::Incoming
+            && let Some(body) = &current.body
+            && body.kind == MessageKind::SdsTl
+            && !body.group
+            && body.delivery_report_request.is_some_and(|request| request.bits() & 2 != 0)
+        {
+            let destination = body
+                .peer
+                .filter(|peer| *peer != 0)
+                .ok_or_else(|| invalid("read-report sender is missing"))?;
+            let protocol = body
+                .pid
+                .filter(|pid| *pid >= 128)
+                .ok_or_else(|| invalid("read-report protocol is missing"))?;
+            let reference = body.sds_reference.ok_or_else(|| invalid("read-report reference is missing"))?;
+            tx.execute(
+                "INSERT INTO read_reports(message_id,destination,protocol_id,reference,state) VALUES(?,?,?,?,'queued')
+                 ON CONFLICT(message_id) DO NOTHING",
+                params![id, destination, protocol, reference],
+            )?;
+        }
         bump_message(&tx, id)?;
         tx.commit()?;
         self.message(id)
@@ -580,6 +688,9 @@ impl Store {
             return Err(Error::TooLate);
         }
         if current.outbox.as_ref().is_some_and(|o| o.state == OutboxState::LocalResult) && !local_result_resolved(&tx, id)? {
+            return Err(Error::TooLate);
+        }
+        if current.outbox.as_ref().is_some_and(|o| o.state == OutboxState::RemoteReport) && !remote_report_resolved(&tx, id)? {
             return Err(Error::TooLate);
         }
         tombstone_message(&tx, id, current.version)?;
@@ -645,6 +756,14 @@ impl Store {
 
     /// Persist before any radio handoff. This operation never retries unknown custody.
     pub fn begin_dispatch(&mut self, id: &str, observed: &EventTime, engine_generation: &str) -> Result<AttemptRecord> {
+        self.begin_dispatch_inner(id, observed, engine_generation, false)
+    }
+
+    pub fn begin_reported_dispatch(&mut self, id: &str, observed: &EventTime, engine_generation: &str) -> Result<AttemptRecord> {
+        self.begin_dispatch_inner(id, observed, engine_generation, true)
+    }
+
+    fn begin_dispatch_inner(&mut self, id: &str, observed: &EventTime, engine_generation: &str, reported: bool) -> Result<AttemptRecord> {
         validate_time(observed)?;
         check_key(engine_generation)?;
         let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -652,6 +771,27 @@ impl Store {
         if count >= MAX_ATTEMPTS {
             return Err(Error::Quota("message attempts"));
         }
+        let (reference, remote_peer, remote_protocol) = if reported {
+            let body = read_message(&tx, id)?.body.ok_or(Error::NotFound)?;
+            let peer = body.destination.or(body.peer).ok_or_else(|| invalid("SDS destination missing"))?;
+            let used = tx
+                .prepare(
+                    "SELECT remote_reference FROM attempts
+                 WHERE (remote_peer=? OR remote_peer IS NULL) AND remote_reference IS NOT NULL
+                 UNION SELECT reference FROM sds_reference_guards WHERE peer=? OR peer=0",
+                )?
+                .query_map(params![peer, peer], |row| row.get::<_, u8>(0))?
+                .collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()?;
+            (
+                Some((0..=u8::MAX).find(|reference| !used.contains(reference)).ok_or(Error::Quota(
+                    "SDS report references exhausted or quarantined; explicitly retain completed records and close old submission keys",
+                ))?),
+                Some(peer),
+                body.pid,
+            )
+        } else {
+            (None, None, None)
+        };
         let evidence = AttemptEvidence {
             observed: observed.clone(),
             engine_generation: engine_generation.into(),
@@ -659,7 +799,9 @@ impl Store {
             local_admission: None,
             admission_reason: None,
             uncertainty_reason: None,
-            remote_reference: None,
+            remote_reference: reference,
+            remote_peer,
+            remote_protocol,
             local_result: None,
             remote_report: None,
         };
@@ -702,13 +844,37 @@ impl Store {
         observed: &EventTime,
     ) -> Result<AttemptRecord> {
         self.update_attempt(attempt_id, observed, |c, attempt| {
-            if attempt.evidence.engine_generation != engine_generation || attempt.state != OutboxState::Dispatching {
+            if attempt.evidence.engine_generation != engine_generation
+                || !matches!(
+                    attempt.state,
+                    OutboxState::Dispatching | OutboxState::Unknown | OutboxState::RemoteReport
+                )
+            {
                 return Err(Error::Conflict);
             }
-            if let Some(reference) = remote_reference {
+            if remote_reference.is_some()
+                && attempt.evidence.remote_reference.is_some()
+                && remote_reference != attempt.evidence.remote_reference
+            {
+                return Err(Error::Conflict);
+            }
+            let reference = remote_reference.or(attempt.evidence.remote_reference);
+            if reference.is_some()
+                && (attempt.evidence.remote_peer.is_none() || attempt.evidence.remote_protocol.is_none())
+                && let Some(body) = read_message(c, &attempt.message_id)?.body
+            {
+                attempt.evidence.remote_peer = attempt.evidence.remote_peer.or(body.destination.or(body.peer));
+                attempt.evidence.remote_protocol = attempt.evidence.remote_protocol.or(body.pid);
+            }
+            if let Some(reference) = reference {
+                let peer = attempt
+                    .evidence
+                    .remote_peer
+                    .ok_or_else(|| invalid("SDS report destination context is missing"))?;
                 let reused: i64 = c.query_row(
-                    "SELECT count(*) FROM attempts WHERE id<>? AND engine_generation=? AND remote_reference=?",
-                    params![attempt_id, engine_generation, reference],
+                    "SELECT count(*) FROM attempts a JOIN messages m ON m.id=a.message_id
+                     WHERE a.id<>? AND a.engine_generation=? AND a.remote_reference=? AND COALESCE(a.remote_peer,m.destination,m.peer)=?",
+                    params![attempt_id, engine_generation, reference, peer],
                     |r| r.get(0),
                 )?;
                 if reused != 0 {
@@ -717,10 +883,12 @@ impl Store {
                     ));
                 }
             }
-            attempt.state = OutboxState::Admitted;
+            if attempt.evidence.remote_report.is_none() {
+                attempt.state = OutboxState::Admitted;
+            }
             attempt.evidence.local_admission = Some(true);
             attempt.evidence.local_handle = Some(local_handle);
-            attempt.evidence.remote_reference = remote_reference;
+            attempt.evidence.remote_reference = reference;
             Ok(())
         })
     }
@@ -736,10 +904,21 @@ impl Store {
     ) -> Result<AttemptRecord> {
         validate_reason(reason)?;
         self.update_attempt(attempt_id, observed, |_, attempt| {
-            if attempt.evidence.engine_generation != engine_generation || attempt.state != OutboxState::Dispatching {
+            if attempt.evidence.engine_generation != engine_generation
+                || !matches!(
+                    attempt.state,
+                    OutboxState::Dispatching | OutboxState::Unknown | OutboxState::RemoteReport
+                )
+            {
                 return Err(Error::Conflict);
             }
-            attempt.state = OutboxState::AdmissionRejected;
+            if attempt.evidence.remote_report.is_some() {
+                attempt.evidence.remote_report = None;
+                attempt.evidence.uncertainty_reason = Some("remote report conflicts with rejected local admission".into());
+                attempt.state = OutboxState::Unknown;
+            } else {
+                attempt.state = OutboxState::AdmissionRejected;
+            }
             attempt.evidence.local_handle = Some(local_handle);
             attempt.evidence.local_admission = Some(false);
             attempt.evidence.admission_reason = Some(reason.into());
@@ -750,6 +929,10 @@ impl Store {
     pub fn record_dispatch_unknown(&mut self, attempt_id: &str, reason: &str, observed: &EventTime) -> Result<AttemptRecord> {
         validate_reason(reason)?;
         self.update_attempt(attempt_id, observed, |_, attempt| {
+            if attempt.state == OutboxState::RemoteReport {
+                attempt.evidence.uncertainty_reason = Some(reason.into());
+                return Ok(());
+            }
             if !(matches!(
                 attempt.state,
                 OutboxState::Dispatching | OutboxState::Admitted | OutboxState::Unknown
@@ -815,11 +998,7 @@ impl Store {
                 || attempt.evidence.remote_reference != Some(reference)
                 || matches!(
                     attempt.state,
-                    OutboxState::Queued
-                        | OutboxState::Dispatching
-                        | OutboxState::Cancelled
-                        | OutboxState::Unknown
-                        | OutboxState::AdmissionRejected
+                    OutboxState::Queued | OutboxState::Cancelled | OutboxState::AdmissionRejected
                 )
             {
                 return Err(Error::Conflict);
@@ -828,6 +1007,12 @@ impl Store {
             let body = message.body.ok_or(Error::NotFound)?;
             if body.group || body.destination.or(body.peer) != Some(peer) {
                 return Err(Error::Conflict);
+            }
+            if let Some(prior) = &attempt.evidence.remote_report
+                && *prior == RemoteReport::Read
+                && report == RemoteReport::Delivered
+            {
+                return Ok(());
             }
             if let Some(prior) = &attempt.evidence.remote_report
                 && prior != &report
@@ -839,6 +1024,116 @@ impl Store {
             attempt.state = OutboxState::RemoteReport;
             Ok(())
         })
+    }
+
+    /// Match only unique retained protocol evidence, never the current radio generation alone.
+    pub fn match_remote_report(
+        &mut self,
+        peer: u32,
+        reference: u8,
+        protocol_id: Option<u8>,
+        report: RemoteReport,
+        observed: &EventTime,
+    ) -> Result<bool> {
+        let candidates = self
+            .connection
+            .prepare(
+                "SELECT a.id,a.engine_generation FROM attempts a JOIN messages m ON m.id=a.message_id
+             WHERE m.deleted=0 AND m.kind='sds_tl' AND m.is_group=0
+             AND m.delivery_report_request IN (1,2,3) AND a.remote_peer=?
+             AND a.remote_reference=? AND (? IS NULL OR a.remote_protocol=?)
+             AND NOT EXISTS(SELECT 1 FROM sds_reference_guards g WHERE g.reference=a.remote_reference
+                 AND (g.peer=a.remote_peer OR g.peer=0))
+             AND a.local_admission IS NOT 0 AND a.state NOT IN ('queued','cancelled','admission_rejected') LIMIT 2",
+            )?
+            .query_map(params![peer, reference, protocol_id, protocol_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if candidates.len() != 1 {
+            return Ok(false);
+        }
+        let (attempt, generation) = &candidates[0];
+        match self.record_remote_report(attempt, generation, peer, reference, report, observed) {
+            Ok(_) => Ok(true),
+            Err(Error::Conflict) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn queued_read_reports(&self, limit: u16) -> Result<Vec<ReadReportJob>> {
+        check_limit(limit)?;
+        Ok(self
+            .connection
+            .prepare("SELECT message_id,destination,protocol_id,reference FROM read_reports WHERE state='queued' ORDER BY rowid LIMIT ?")?
+            .query_map([limit], |row| {
+                Ok(ReadReportJob {
+                    message_id: row.get(0)?,
+                    destination: row.get(1)?,
+                    protocol_id: row.get(2)?,
+                    reference: row.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn report_references_quarantined(&self) -> Result<bool> {
+        Ok(self
+            .connection
+            .query_row("SELECT count(*)=256 FROM sds_reference_guards WHERE peer=0", [], |row| row.get(0))?)
+    }
+
+    pub fn begin_read_report(&mut self, id: &str, generation: &str) -> Result<()> {
+        check_key(generation)?;
+        let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if tx.execute(
+            "UPDATE read_reports SET state='dispatching',engine_generation=? WHERE message_id=? AND state='queued'",
+            params![generation, id],
+        )? != 1
+        {
+            return Err(Error::TooLate);
+        }
+        bump_message(&tx, id)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn complete_read_report(&mut self, id: &str, generation: &str, handle: Option<u64>, rejection: Option<&str>) -> Result<()> {
+        if let Some(reason) = rejection {
+            validate_reason(reason)?;
+        }
+        let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if tx.execute(
+            "UPDATE read_reports SET state=?,local_handle=?,reason=? WHERE message_id=? AND engine_generation=?
+             AND state IN ('dispatching','unknown')",
+            params![
+                if rejection.is_some() { "admission_rejected" } else { "admitted" },
+                handle.map(|handle| handle.to_be_bytes().to_vec()),
+                rejection,
+                id,
+                generation
+            ],
+        )? != 1
+        {
+            return Err(Error::Conflict);
+        }
+        bump_message(&tx, id)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn read_report_unknown(&mut self, id: &str, reason: &str) -> Result<()> {
+        validate_reason(reason)?;
+        let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if tx.execute(
+            "UPDATE read_reports SET state='unknown',reason=? WHERE message_id=? AND state IN ('dispatching','admitted')",
+            params![reason, id],
+        )? != 0
+        {
+            bump_message(&tx, id)?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     fn update_attempt(
@@ -895,8 +1190,20 @@ impl Store {
             }
             bump_message(&tx, id)?;
         }
+        let receipts = tx
+            .prepare("SELECT message_id FROM read_reports WHERE state IN ('dispatching','admitted')")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        tx.execute(
+            "UPDATE read_reports SET state='unknown',reason='read-report handoff outcome unknown after interruption'
+             WHERE state IN ('dispatching','admitted')",
+            [],
+        )?;
+        for id in &receipts {
+            bump_message(&tx, id)?;
+        }
         tx.commit()?;
-        Ok(ids.len() as u64)
+        Ok((ids.len() + receipts.len()) as u64)
     }
 
     /// Explicit new custody after acknowledged duplicate-delivery risk, never an automatic retry.
@@ -1196,6 +1503,16 @@ fn local_result_resolved(c: &Connection, id: &str) -> Result<bool> {
     )?)
 }
 
+fn remote_report_resolved(c: &Connection, id: &str) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT COALESCE(delivery_report_request,0) NOT IN (2,3) OR EXISTS(
+            SELECT 1 FROM attempts WHERE message_id=messages.id AND remote_report IN ('read','rejected'))
+         FROM messages WHERE id=?",
+        [id],
+        |row| row.get(0),
+    )?)
+}
+
 impl Store {
     fn cursor(&self, sequence: i64) -> ChangeCursor {
         ChangeCursor {
@@ -1409,10 +1726,21 @@ impl Store {
             return Err(invalid("retention policy exceeds hard quotas or has zero journal horizon"));
         }
         let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if policy.close_submission_epoch {
+            tx.execute(
+                "UPDATE identity SET submission_epoch=? WHERE singleton=1",
+                [Uuid::new_v4().to_string()],
+            )?;
+            tx.execute("DELETE FROM sds_reference_guards", [])?;
+        }
         let messages = tx
             .prepare(
                 "SELECT m.id,m.version FROM messages m LEFT JOIN outbox o ON o.message_id=m.id
-            WHERE m.deleted=0 AND m.is_read=1 AND (o.state IS NULL OR o.state IN ('cancelled','remote_report','admission_rejected')
+            WHERE m.deleted=0 AND m.is_read=1
+                 AND NOT EXISTS(SELECT 1 FROM read_reports r WHERE r.message_id=m.id AND r.state IN ('queued','dispatching'))
+                 AND (o.state IS NULL OR o.state IN ('cancelled','admission_rejected')
+                 OR (o.state='remote_report' AND (COALESCE(m.delivery_report_request,0) NOT IN (2,3)
+                     OR EXISTS(SELECT 1 FROM attempts a WHERE a.message_id=m.id AND a.remote_report IN ('read','rejected'))))
                 OR (o.state='local_result' AND (SELECT a.local_result IN ('success','failure')
                     FROM attempts a WHERE a.message_id=m.id ORDER BY a.sequence DESC LIMIT 1)))
             ORDER BY m.sequence DESC LIMIT -1 OFFSET ?",
@@ -1452,6 +1780,7 @@ impl Store {
         }
         let mut pruned = tx.execute(
             "DELETE FROM messages WHERE deleted=1 AND NOT EXISTS(SELECT 1 FROM outbox o WHERE o.message_id=messages.id)
+            AND NOT EXISTS(SELECT 1 FROM read_reports r WHERE r.message_id=messages.id AND r.state IN ('queued','dispatching'))
             AND NOT EXISTS(SELECT 1 FROM journal j WHERE j.entity='message' AND j.id=messages.id)",
             [],
         )?;

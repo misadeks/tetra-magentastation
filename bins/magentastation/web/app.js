@@ -181,10 +181,10 @@ function confirmAction(title, body, accept = "Confirm", danger = false) {
     dialog.showModal();
   });
 }
-async function operation(work, { draftWrite = false } = {}) {
+async function operation(work, { draftWrite = false, preserveNotice = false } = {}) {
   if (state.busy) return;
   state.busy = true;
-  setNotice();
+  if (!preserveNotice) setNotice();
   updateActions();
   try { await work(); }
   catch (error) {
@@ -355,11 +355,11 @@ async function refreshStation({ config = true, operator = true } = {}) {
 }
 function scheduleRefresh(event) {
   if (event === "contacts.changed") return;
-  if (state.busy) { state.refreshQueued = true; return; }
   if (event === "history") {
     state.historyStale = true;
-    if (state.area === "history") render();
+    if (state.area === "history" && !state.busy) render();
   }
+  if (state.busy) { state.refreshQueued = true; return; }
   if (refreshTimer) return;
   refreshTimer = setTimeout(async () => {
     refreshTimer = null;
@@ -379,6 +379,9 @@ function scheduleRefresh(event) {
       }
     }
     if (state.area === "overview") render();
+    else if (state.area === "history" && state.historyCursor && !state.historyInvalid && !state.historyLoading && state.historyStale) {
+      await checkHistoryChanges(true);
+    }
     else {
       updateActions();
       if (draft.conflict && state.area === "programming") {
@@ -1463,15 +1466,36 @@ function renderMessage(record) {
           el("span", {}, `Destination ${body?.destination ?? "unknown"}`),
           el("span", {}, `Station order ${record.sequence}`))),
       el("span", { className: `badge ${record.outbox?.state === "unknown" ? "warning" : ""}` },
-        unmatchedReport ? "Unmatched · not delivery proof" : record.outbox ? outboxLabels[record.outbox.state] || `Unrecognized outcome: ${record.outbox.state}` : record.is_read ? "Read · shared" : "Unread · shared")),
+        unmatchedReport ? "Unmatched · not delivery proof" : record.remote_report === "read" ? "Read by recipient"
+          : record.remote_report === "delivered" ? "Delivered to recipient"
+          : record.remote_report === "rejected" ? "Recipient reported rejection"
+          : record.outbox ? outboxLabels[record.outbox.state] || `Unrecognized outcome: ${record.outbox.state}` : record.is_read ? "Read · shared" : "Unread · shared")),
     el("p", { className: "help" }, timeLabel(body?.observed)));
   if (body) {
+    if (body.delivery_report_request && body.delivery_report_request !== "None") {
+      const requests = { Received: "Delivery", Consumed: "Read", ReceivedAndConsumed: "Delivery and read" };
+      item.append(el("p", { className: "help" }, `Requested reports: ${requests[body.delivery_report_request] || "Unrecognized request"}`));
+    }
     if (unmatchedReport) item.append(el("p", { className: "help" }, `Received report evidence only. Reference ${body.sds_reference ?? "unknown"}; report status ${body.report_status ?? "unknown"}. No outgoing attempt has been matched, and no delivered/read state is inferred.`));
     item.append(el("p", { className: "help" }, `PID ${body.pid ?? "unknown"} · ${body.bit_length} valid bits · network ${body.mcc ?? "?"}/${body.mnc ?? "?"}`),
       el("details", {}, el("summary", {}, "Raw SDS payload"),
         el("pre", { className: "json-view" }, hex || "Empty payload"),
         payload.length > previewBytes.length ? el("p", { className: "help" }, "Preview limited to 2048 bytes. Export the record for the complete original bytes and valid bit length.") : null));
   } else item.append(el("p", { className: "help" }, "Message body unavailable; no text or addressing has been reconstructed."));
+  if (record.remote_report && record.outbox && record.outbox.state !== "remote_report") {
+    item.append(el("p", { className: "help" }, `Latest attempt: ${outboxLabels[record.outbox.state] || "Unrecognized outcome"}`));
+  }
+  if (record.read_receipt) {
+    const labels = { queued: "Read receipt queued", dispatching: "Read receipt dispatching",
+      admitted: "Read receipt handed to radio · transmission not proven", unknown: "Read receipt outcome unknown · not resent",
+      admission_rejected: "Read receipt rejected by radio" };
+    item.append(el("p", { className: "help" }, labels[record.read_receipt.state] || "Read receipt state unavailable"));
+    if (record.read_receipt.reason) item.append(el("p", { className: "help" }, record.read_receipt.reason));
+    if (record.read_receipt.state === "admission_rejected") item.append(button("Retry read receipt", () => operation(async () => {
+      const updated = await api.request("history.read", { id: record.id, expected_version: record.version, is_read: true });
+      replaceHistoryRecord(updated); render();
+    }), { "data-online": true, "data-history-mutation": true, disabled: state.historyInvalid }));
+  }
   item.append(recordActions(record, "message"));
   return item;
 }
@@ -1519,19 +1543,32 @@ async function loadHistory(reset = true) {
     showError(error);
   } finally { state.historyLoading = false; render(); }
 }
-async function checkHistoryChanges() {
+async function checkHistoryChanges(quiet = false) {
+  quiet = quiet === true;
   await operation(async () => {
     try {
+      const view = state.history;
+      const kind = state.historyKind;
       const changes = await api.request("history.changes", { cursor: clone(state.historyCursor), limit: 100 });
+      if (view !== state.history || kind !== state.historyKind) return;
+      const entity = kind === "messages" ? "message" : "call";
+      const loaded = new Set((state.history?.records || []).map((record) => record.id));
+      const changed = new Set(changes.entries.filter((entry) => entry.entity === entity && loaded.has(entry.id)).map((entry) => entry.id));
+      for (const id of changed) {
+        const record = await api.request("history.get", { entity, id });
+        if (view !== state.history || kind !== state.historyKind) return;
+        replaceHistoryRecord(record);
+      }
       state.historyCursor = changes.next;
-      state.historyStale = state.historyStale || changes.entries.length > 0 || changes.has_more;
+      state.historyStale = changes.has_more || changes.entries.some((entry) => entry.entity === entity && !loaded.has(entry.id));
       render();
-      if (!state.historyStale) setNotice("No durable history changes since this view's cursor.");
+      if (!quiet && !changes.entries.length && !state.historyStale) setNotice("No durable history changes since this view's cursor.");
+      if (quiet && changes.has_more) scheduleRefresh("history");
     } catch (error) {
       if (["resync_required", "cursor_expired", "cursor_reset"].includes(error.code)) { state.historyInvalid = true; render(); }
       throw error;
     }
-  });
+  }, { preserveNotice: quiet });
 }
 
 function renderMaintenance() {
@@ -1639,11 +1676,11 @@ function renderBackups() {
         el("p", { className: "help" }, readableBytes(backup.bytes)),
         el("div", { className: "actions" }, button("Restore this backup", () => operation(async () => {
           if (!await confirmAction("Restore station database backup?", `Restore backup ${backup.id}? Database radio configuration, messages, call history, outbox and preferences roll back to the backup point. Host TOML and hardware are not restored. Old cursors become invalid; pending sends require explicit resolution, not automatic retry. The engine must be safely stopped and will not start automatically.`, "Restore full backup", true)) return;
-          await api.request("maintenance.restore", { id: backup.id, allow_disruption: false });
+          const restored = await api.request("maintenance.restore", { id: backup.id, allow_disruption: false });
           draft.stage = null; draft.conflict = !!draft.document;
           state.historyInvalid = true; state.historyStale = true;
           await refreshStation(); render();
-          setNotice("Backup restored. Engine start is a separate operation. Reset history and deliberately reload programming before editing the recovered station.", "warning");
+          setNotice(`Backup restored. Engine start is a separate operation. Reset history and deliberately reload programming before editing the recovered station.${restored.report_references_quarantined ? " Report references are quarantined until explicit retirement of old correlation context." : ""}`, "warning");
         }), { className: "danger", "data-online": true }))));
     }
   }
@@ -1764,6 +1801,10 @@ api.addEventListener("snapshot", ({ detail }) => {
   state.statusObservedAt = Date.now(); state.healthObservedAt = Date.now();
 });
 api.addEventListener("event", ({ detail }) => {
+  if (detail.event === "messages.rejected") {
+    setNotice(`Message was saved but radio admission failed: ${detail.payload?.reason || "station rejected the queued message"}`, "error");
+    state.historyStale = true;
+  }
   if (detail.event === "contacts.changed") {
     addressBook.onChange(detail.payload);
     if (detail.payload?.deleted) scheduleRefresh("operator");

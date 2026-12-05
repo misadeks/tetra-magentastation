@@ -989,7 +989,14 @@ impl Worker {
                 self.stages.clear();
                 self.refresh_storage();
                 self.service.broadcast("configuration", self.service.status());
-                Ok(json!({"restored":true,"heads":self.store()?.heads().map_err(storage_error)?,"requires_engine_start":true}))
+                let reports_quarantined = self.store()?.report_references_quarantined().map_err(storage_error)?;
+                if reports_quarantined {
+                    tracing::warn!(
+                        "Restored report references are quarantined; explicit context retirement is required before report reuse"
+                    );
+                }
+                Ok(json!({"restored":true,"heads":self.store()?.heads().map_err(storage_error)?,
+                    "requires_engine_start":true,"report_references_quarantined":reports_quarantined}))
             }
             _ => self.shared_request(op, args),
         }
@@ -1274,16 +1281,13 @@ impl Worker {
                     pid: u8,
                     payload: Vec<u8>,
                     bit_length: u32,
-                    delivery_report_request: Option<tetra_saps::tnsds::DeliveryReportRequest>,
+                    delivery_report_request: Option<ReportRequest>,
                 }
                 let args: Args = decode(args)?;
-                if args
-                    .delivery_report_request
-                    .is_some_and(|request| request != tetra_saps::tnsds::DeliveryReportRequest::None)
-                {
+                if args.group && args.delivery_report_request.is_some_and(|request| request != ReportRequest::None) {
                     return Err(ApiError::new(
                         "unsupported",
-                        "this backend cannot safely correlate delivery/read reports across engine lifetimes; report requests are not supported",
+                        "individual delivery/read reporting is not supported for group submissions",
                     ));
                 }
                 if args.destination == 0 || args.destination > 0xff_ffff || args.bit_length > 2023 || args.pid < 128 {
@@ -1296,6 +1300,7 @@ impl Worker {
                     kind: MessageKind::SdsTl,
                     sds_reference: None,
                     report_status: None,
+                    delivery_report_request: args.delivery_report_request,
                     peer: None,
                     destination: Some(args.destination),
                     group: args.group,

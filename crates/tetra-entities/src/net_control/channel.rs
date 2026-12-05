@@ -52,6 +52,20 @@ pub struct CommandDispatcher {
 }
 
 impl CommandDispatcher {
+    /// Private host receipt submission; never a new public MMI command.
+    pub fn try_send_station_report(&self, command: ControlCommand, protocol_id: u8) -> Result<(), String> {
+        if !matches!(command, ControlCommand::TnsdsSendReport { .. }) || protocol_id < 128 {
+            return Err("invalid private read-report submission".into());
+        }
+        self.cmd_tx
+            .try_send(QueuedCommand {
+                command,
+                session: STATION_SESSION,
+                received: Instant::now(),
+                report_protocol: Some(protocol_id),
+            })
+            .map_err(|_| "read-report queue full or closed".into())
+    }
     /// Private host authority, deliberately not a ControlCommand wire variant.
     pub fn try_send_intent(&self, intent: HostOperatorIntent) -> Result<Receiver<Result<(), String>>, String> {
         let (response, receiver) = bounded(1);
@@ -88,6 +102,7 @@ impl CommandDispatcher {
                 command,
                 session,
                 received: Instant::now(),
+                report_protocol: None,
             })
             .map_err(|error| match error {
                 TrySendError::Full(queued) => TrySendError::Full(queued.command),
@@ -140,6 +155,7 @@ pub struct ControlEndpoint {
     resp_tx: Sender<(u64, ControlResponse)>,
     pub(crate) gate: Option<crate::ms_interface::SessionGate>,
     session: Cell<u64>,
+    report_protocol: Cell<Option<u8>>,
     intent_rx: Receiver<HostIntentRequest>,
 }
 
@@ -147,6 +163,7 @@ pub(crate) struct QueuedCommand {
     pub command: ControlCommand,
     pub session: u64,
     pub received: Instant,
+    pub report_protocol: Option<u8>,
 }
 
 impl ControlEndpoint {
@@ -164,6 +181,15 @@ impl ControlEndpoint {
 
     pub(crate) fn select_session(&self, session: u64) {
         self.session.set(session);
+        self.report_protocol.set(None);
+    }
+
+    pub(crate) fn select_report_protocol(&self, protocol_id: Option<u8>) {
+        self.report_protocol.set(protocol_id);
+    }
+
+    pub(crate) fn selected_report_protocol(&self) -> Option<u8> {
+        self.report_protocol.get()
     }
 
     pub(crate) fn selected_session(&self) -> u64 {
@@ -243,6 +269,7 @@ pub fn make_control_link() -> (CommandDispatcher, ControlEndpoint) {
             resp_tx,
             gate: None,
             session: Cell::new(0),
+            report_protocol: Cell::new(None),
             intent_rx,
         },
     )

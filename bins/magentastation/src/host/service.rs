@@ -181,7 +181,7 @@ impl Service {
             "configuration_cas":true,"durable_history":true,"durable_outbox":true,
             "shared_contacts":true,"address_book_schema":1,
             "standard_sds_transfer_result":false,
-            "sds_remote_report_correlation":false,
+            "sds_remote_report_correlation":true,
             "sds_transfer_result_reason":"backend has no handle-correlated lower-layer transfer evidence",
             "speech_max_age_ms":120,"speech_queue_frames":2,
             "history_recording":"bounded_nonblocking","radio_clock":"received_downlink_only",

@@ -161,6 +161,8 @@ Shape: object. Unknown fields: ignore.
 | `admission_reason` | `string or null` | yes; null | present |
 | `uncertainty_reason` | `string or null` | yes; null | present |
 | `remote_reference` | `u8 or null` | yes; null | present |
+| `remote_peer` | `u32 or null` | yes; type default | omitted when `Option::is_none` |
+| `remote_protocol` | `u8 or null` | yes; type default | omitted when `Option::is_none` |
 | `local_result` | `LocalTransferResult or null` | yes; null | present |
 | `remote_report` | `RemoteReport or null` | yes; null | present |
 
@@ -2128,6 +2130,7 @@ Shape: object. Unknown fields: reject.
 | `pid` | `u8 or null` | yes; null | present |
 | `sds_reference` | `u8 or null` | yes; type default | present |
 | `report_status` | `u8 or null` | yes; type default | present |
+| `delivery_report_request` | `ReportRequest or null` | yes; type default | omitted when `Option::is_none` |
 | `payload` | `array<u8>` | no | present |
 | `bit_length` | `u32` | no | present |
 | `observed` | `EventTime` | no | present |
@@ -2170,6 +2173,8 @@ Shape: object. Unknown fields: ignore.
 | `is_read` | `boolean` | no | present |
 | `deleted` | `boolean` | no | present |
 | `outbox` | `OutboxStatus or null` | yes; null | present |
+| `remote_report` | `RemoteReport or null` | yes; type default | omitted when `Option::is_none` |
+| `read_receipt` | `ReadReceipt or null` | yes; type default | omitted when `Option::is_none` |
 
 ## MsRuntimeState
 
@@ -2418,6 +2423,17 @@ Shape: object. Unknown fields: reject.
 | `schema_version` | `u32` | no | present |
 | `codeplug` | `Codeplug` | no | present |
 
+## ReadReceipt
+
+Shape: object. Unknown fields: ignore.
+
+| Field | JSON value | May omit in request | Output |
+| --- | --- | --- | --- |
+| `state` | `OutboxState` | no | present |
+| `engine_generation` | `string or null` | yes; null | present |
+| `local_handle` | `u64 or null` | yes; null | present |
+| `reason` | `string or null` | yes; null | present |
+
 ## RecordingGap
 
 Shape: object. Unknown fields: reject.
@@ -2578,6 +2594,26 @@ Shape: unit.
 
 Shape: unit.
 
+## ReportRequest
+
+Encoding: external variant name. Unknown object fields: ignore.
+
+### ReportRequest.None
+
+Shape: unit.
+
+### ReportRequest.Received
+
+Shape: unit.
+
+### ReportRequest.Consumed
+
+Shape: unit.
+
+### ReportRequest.ReceivedAndConsumed
+
+Shape: unit.
+
 ## RequestToTransmitSendData
 
 Encoding: external variant name. Unknown object fields: ignore.
@@ -2610,6 +2646,7 @@ Shape: object. Unknown fields: ignore.
 | `keep_read_messages` | `u32` | no | present |
 | `keep_ended_calls` | `u32` | no | present |
 | `journal_entries` | `u32` | no | present |
+| `close_submission_epoch` | `boolean` | yes; type default | present |
 
 ## RevisionArgs
 
@@ -4159,7 +4196,7 @@ Shape: object. Unknown fields: reject.
 | `pid` | `u8` | no | present |
 | `payload` | `array<u8>` | no | present |
 | `bit_length` | `u32` | no | present |
-| `delivery_report_request` | `DeliveryReportRequest or null` | yes; null | present |
+| `delivery_report_request` | `ReportRequest or null` | yes; null | present |
 
 ## operator.updateArgs
 

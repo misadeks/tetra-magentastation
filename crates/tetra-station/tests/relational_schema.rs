@@ -74,7 +74,7 @@ fn all_programming_fields_are_named_relations_and_roundtrip_in_authored_order() 
         .unwrap()
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap();
-    assert_eq!(names.len(), 36);
+    assert_eq!(names.len(), 38);
     assert!(!names.iter().any(|name| name == "commits" || name == "applies"));
     for table in names {
         let columns = c
@@ -201,6 +201,7 @@ fn unsigned_scalars_use_fixed_big_endian_blobs_and_payloads_are_real_bytes() {
             pid: None,
             sds_reference: None,
             report_status: None,
+            delivery_report_request: None,
             payload: vec![0x80],
             bit_length: 1,
             observed: time(value),

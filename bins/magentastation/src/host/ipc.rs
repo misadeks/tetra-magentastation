@@ -70,6 +70,8 @@ pub enum ToEngine {
     Submit {
         id: String,
         payload: ControlCommand,
+        #[serde(default)]
+        report_protocol: Option<u8>,
     },
     Snapshot,
     PrepareStop {

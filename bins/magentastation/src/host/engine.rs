@@ -229,7 +229,11 @@ fn bridge(
                         running.store(false, Ordering::Release);
                     }
                 }
-                ToEngine::Submit { id, mut payload } => {
+                ToEngine::Submit {
+                    id,
+                    mut payload,
+                    report_protocol,
+                } => {
                     use tetra_entities::net_control::channel::{STATION_SESSION, station_submission};
                     let Some(handle) = next_handle.checked_add(1) else {
                         running.store(false, Ordering::Release);
@@ -248,10 +252,10 @@ fn bridge(
                         continue;
                     }
                     let target = tetra_core::tetra_entities::TetraEntity::Cmce;
-                    if dispatchers
-                        .get(&target)
-                        .is_some_and(|dispatcher| dispatcher.try_send_session(payload, STATION_SESSION).is_ok())
-                    {
+                    if dispatchers.get(&target).is_some_and(|dispatcher| match report_protocol {
+                        Some(protocol_id) => dispatcher.try_send_station_report(payload, protocol_id).is_ok(),
+                        None => dispatcher.try_send_session(payload, STATION_SESSION).is_ok(),
+                    }) {
                         pending.insert(handle, (id, STATION_SESSION, Instant::now()));
                     } else {
                         queue(

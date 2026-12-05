@@ -257,6 +257,11 @@ pub unsafe extern "C" fn tetra_sds_push_event(storage: *mut c_void, input: *cons
             5 => core
                 .push_event(SdsEvent::Report {
                     destination: input.ssi,
+                    protocol_id: if input.protocol_id == 0 {
+                        tetra_ms_core::sds::TEXT_PROTOCOL_ID
+                    } else {
+                        input.protocol_id
+                    },
                     reference: input.reference,
                     status: input.delivery_status,
                 })
@@ -352,6 +357,7 @@ fn action(out: &mut Action, next: SdsAction) {
             reference,
             status,
             short,
+            ..
         } => {
             out.kind = 5;
             out.ssi = source;

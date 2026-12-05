@@ -86,7 +86,8 @@ information, not proof of network registration or permission to transmit.
 | `protocol`, `primitive_catalog` | `"magentastation-host-v1"`, `"bluestation-ms-interface-6"` |
 | `document_schema`, `address_book_schema` | `2`, `1` |
 | `management`, `controller_lease`, `configuration_cas`, `durable_history`, `durable_outbox`, `shared_contacts` | booleans, currently true |
-| `standard_sds_transfer_result`, `sds_remote_report_correlation` | booleans, currently false |
+| `standard_sds_transfer_result` | false; local admission is not a correlated bearer-transfer result |
+| `sds_remote_report_correlation` | true; delivery/read reports are matched against unique retained protocol context |
 | `sds_transfer_result_reason` | string explaining the missing lower-layer evidence |
 | `speech_max_age_ms`, `speech_queue_frames` | `120`, `2` |
 | `history_recording`, `radio_clock` | `"bounded_nonblocking"`, `"received_downlink_only"` |
@@ -368,13 +369,15 @@ has the stricter 2023-bit user-data limit below.
 
 `Submit={submission_key:SubmissionKey,destination:u32,group:boolean=false,
 pid:u8,payload:[u8],bit_length:u32,
-delivery_report_request:DeliveryReportRequest?}`.
+delivery_report_request:ReportRequest?}`.
 `SubmissionKey={epoch:string,key:string}`: obtain epoch from
 `history.sync.submission_epoch`, generate/persist a unique client key.
 Key is nonempty, no controls, at most 128 bytes. Destination is 1..16777215,
 PID 128..255, user data 0..2023 bits with the exact packed length/tail rule.
-Omit report request, use null, or use `"None"`; any request for delivery/read
-reporting is currently `unsupported`.
+Report request is `"None"`, `"Received"`, `"Consumed"` or
+`"ReceivedAndConsumed"`; omission/null defaults to none. It is saved with
+the message and included in submission identity. Reporting for group
+submissions is unsupported; no individual receipt is fabricated for a group.
 
 The host saves a submission before replying. Same epoch/key/content returns
 the same message. Same key with different content conflicts. Reconnecting
@@ -386,10 +389,37 @@ accepted job even after the MMI disconnects.
 `remote_report`, `unknown`, `cancelled`, `admission_rejected`.
 Only the existing backend's actual evidence changes state. `admitted`
 means local radio processing accepted the request, **not** transmitted or
-delivered. `local_result`/`remote_report` exist in stored DTOs but the current
-backend advertises no correlated local transfer result or remote reports.
-Received legacy-named `TnsdsReportIndication` is unmatched TLSDS evidence.
-Do not promote it into an outgoing message's delivered/read state.
+delivered. The backend still has no correlated local bearer-transfer result.
+Actual report observations are matched by destination/reference and, when
+present, protocol identifier. Assigned references are persisted before
+handoff and are not reused while their attempt context is retained, including
+across engine/host restarts. An actual late report can resolve an unknown
+attempt. Ambiguous, mismatched or unsupported observations stay unmatched;
+SDS-ACK frames are not delivery/read evidence.
+
+`MessageRecord.remote_report` is optional and derives the strongest recorded
+remote evidence across the message's attempts: read, delivered or rejected.
+It is separate from the current attempt's local outcome. A duplicate delivery
+report must not downgrade read. Do not infer delivered/read from a raw
+eight-bit reference in a radio event.
+
+Incoming `MessageBody.delivery_report_request` is optional; null/omitted
+means legacy intent was not retained. For a new individual message requesting
+consumed reporting, `history.read` atomically marks it read and queues one
+read receipt. The original protocol identifier/reference/destination are
+preserved. The receipt waits for registered service before dispatch.
+`MessageRecord.read_receipt` optionally reports its local state, generation,
+handle and reason. Admitted receipt state is not proof of transmission.
+Duplicate reads and unread/read toggles do not resend it. An explicitly
+rejected local admission can be retried with version-checked `history.read`
+and `is_read:true`; unknown handoffs are never retried this way.
+
+There are 256 report-reference values per destination. Allocation fails
+explicitly when retained contexts occupy them all. Explicit
+`maintenance.retain` with `close_submission_epoch:true` expires old retry
+keys and can prune completed tombstones; unresolved work and messages still
+awaiting read reports remain protected. Only retire old contexts when late
+reports for them are no longer expected. The radio report has no host epoch.
 
 Cancel succeeds only while queued (or already cancelled). After dispatch it
 is too late. Retry requires true acknowledgement of duplicate risk and an
@@ -406,7 +436,7 @@ report, reasons, generation string, and optional lower-layer handle.
 | `maintenance.import` | `{format:string,document:json,base_revision:RevisionToken}` | `Stage` plus `{contacts:[Contact],import_warnings:[string],host_device:DeviceConfig?}` |
 | `maintenance.backup` | `{}` | `{id:string,bytes:u64}` |
 | `maintenance.list_backups` | `{}` | `{backups:[{id:string,bytes:u64}]}` |
-| `maintenance.restore` | `{id:string,allow_disruption:boolean=false}` | `{restored:true,heads:Heads,requires_engine_start:true}` |
+| `maintenance.restore` | `{id:string,allow_disruption:boolean=false}` | `{restored:true,heads:Heads,requires_engine_start:true,report_references_quarantined:boolean}` |
 | `maintenance.retain` | `RetentionPolicy` | `RetentionOutcome` |
 | `store.initialize` | `{document:StationDocument}` | `{heads:Heads,requires_engine_start:true}` |
 | `store.initialize_legacy` | `{document:string}` | initialization result plus `{document:StationDocument,contacts:[Contact],warnings:[string],host_device:DeviceConfig?}` |
@@ -433,6 +463,17 @@ or explicit disruption approval, changes recovery/submission identity,
 clears stages, blocks uncertain sends from replaying, and does not start RF.
 Clients must refetch status/programming/book/history scope and not rewrite
 stale requests into the new recovery epoch.
+
+`RetentionPolicy.close_submission_epoch` defaults false. Closing it is an
+explicit maintenance choice, not an automatic retry or reset. Restore
+quarantines old receipt handoffs and does not generate new read receipts for
+restored incoming references. Retired reference guards prevent reuse and
+exclude restored attempts from new report matching for those slots. When
+`report_references_quarantined` is true, all report references are blocked;
+show this recovery warning instead of promising report-enabled sends.
+Database format 4 is required; migrate older
+formats offline with a protected backup. Historical rows without retained
+report intent remain unknown rather than generating guessed receipts.
 
 Retention policy fields: `keep_read_messages` and `keep_ended_calls` each
 0..10000, `journal_entries` 1..20000. It affects eligible read/resolved messages

@@ -148,12 +148,22 @@ impl SdsMsSubentity {
     /// read report (SDS-REPORT) for a received message — e.g. a "consumed" report
     /// once the user application reads the message.
     pub fn send_report(&mut self, queue: &mut MessageQueue, req: &TnsdsReportRequest) -> Result<(), SdsError> {
+        self.send_report_with_protocol(queue, req, tetra_ms_core::sds::TEXT_PROTOCOL_ID)
+    }
+
+    pub(crate) fn send_report_with_protocol(
+        &mut self,
+        queue: &mut MessageQueue,
+        req: &TnsdsReportRequest,
+        protocol_id: u8,
+    ) -> Result<(), SdsError> {
         adapter::dispatch(
             &mut self.core,
             self.telemetry.as_ref(),
             queue,
             SdsEvent::Report {
                 destination: req.called_party_ssi,
+                protocol_id,
                 reference: req.message_reference,
                 status: req.delivery_status,
             },

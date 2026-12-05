@@ -215,6 +215,10 @@ fn message_values(record: &MessageRecord) -> Result<Values> {
             ("pid", body.pid.into()),
             ("sds_reference", body.sds_reference.into()),
             ("report_status", body.report_status.into()),
+            (
+                "delivery_report_request",
+                body.delivery_report_request.map(|request| request.bits()).into(),
+            ),
             ("payload", body.payload.clone().into()),
             ("bit_length", body.bit_length.into()),
         ]);
@@ -231,6 +235,7 @@ fn message_values(record: &MessageRecord) -> Result<Values> {
                 "pid",
                 "sds_reference",
                 "report_status",
+                "delivery_report_request",
                 "payload",
                 "bit_length",
             ]
@@ -276,6 +281,11 @@ pub(crate) fn read_message(c: &Connection, id: &str) -> Result<MessageRecord> {
                     pid: row.get("pid")?,
                     sds_reference: row.get("sds_reference")?,
                     report_status: row.get("report_status")?,
+                    delivery_report_request: row
+                        .get::<_, Option<u8>>("delivery_report_request")?
+                        .map(crate::shared::ReportRequest::from_bits)
+                        .transpose()
+                        .map_err(|error| bad_enum("delivery_report_request", &error.to_string()))?,
                     payload: row.get("payload")?,
                     bit_length: row.get("bit_length")?,
                     observed: read_time(row, "observed")?,
@@ -290,6 +300,8 @@ pub(crate) fn read_message(c: &Connection, id: &str) -> Result<MessageRecord> {
                 is_read: row.get("is_read")?,
                 deleted,
                 outbox: None,
+                remote_report: None,
+                read_receipt: None,
             })
         })
         .optional()?
@@ -299,6 +311,32 @@ pub(crate) fn read_message(c: &Connection, id: &str) -> Result<MessageRecord> {
             Ok(OutboxStatus {
                 state: read_state(row)?,
                 updated: read_time(row, "updated")?,
+            })
+        })
+        .optional()?;
+    record.remote_report = c
+        .query_row(
+            "SELECT remote_report FROM attempts WHERE message_id=? AND remote_report IS NOT NULL
+         ORDER BY CASE remote_report WHEN 'read' THEN 0 WHEN 'delivered' THEN 1 ELSE 2 END,sequence DESC LIMIT 1",
+            [id],
+            |row| {
+                let value: String = row.get(0)?;
+                match value.as_str() {
+                    "read" => Ok(crate::shared::RemoteReport::Read),
+                    "delivered" => Ok(crate::shared::RemoteReport::Delivered),
+                    "rejected" => Ok(crate::shared::RemoteReport::Rejected),
+                    _ => Err(bad_enum("remote_report", &value)),
+                }
+            },
+        )
+        .optional()?;
+    record.read_receipt = c
+        .query_row("SELECT * FROM read_reports WHERE message_id=?", [id], |row| {
+            Ok(crate::shared::ReadReceipt {
+                state: read_state(row)?,
+                engine_generation: row.get("engine_generation")?,
+                local_handle: optional_u64(row, "local_handle")?,
+                reason: row.get("reason")?,
             })
         })
         .optional()?;
@@ -338,6 +376,8 @@ fn attempt_values(record: &AttemptRecord, sequence: Option<i64>) -> Values {
         ("state", state_name(&record.state).to_owned().into()),
         ("engine_generation", evidence.engine_generation.clone().into()),
         ("local_handle", evidence.local_handle.map(u64_blob).unwrap_or(Value::Null)),
+        ("remote_peer", evidence.remote_peer.into()),
+        ("remote_protocol", evidence.remote_protocol.into()),
         ("local_admission", evidence.local_admission.into()),
         ("admission_reason", evidence.admission_reason.clone().into()),
         ("uncertainty_reason", evidence.uncertainty_reason.clone().into()),
@@ -397,6 +437,8 @@ pub(crate) fn read_attempt(c: &Connection, id: &str) -> Result<AttemptRecord> {
                 observed: read_time(row, "observed")?,
                 engine_generation: row.get("engine_generation")?,
                 local_handle: optional_u64(row, "local_handle")?,
+                remote_peer: row.get("remote_peer")?,
+                remote_protocol: row.get("remote_protocol")?,
                 local_admission: row.get("local_admission")?,
                 admission_reason: row.get("admission_reason")?,
                 uncertainty_reason: row.get("uncertainty_reason")?,

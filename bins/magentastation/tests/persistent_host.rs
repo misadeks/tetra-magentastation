@@ -527,7 +527,7 @@ fn offline_migration_preserves_station_data_and_public_json_from_supported_old_s
             assert_eq!(fs::metadata(&receipt_paths[0]).unwrap().permissions().mode() & 0o777, 0o600);
         }
         let receipt: Value = serde_json::from_slice(&fs::read(&receipt_paths[0]).unwrap()).unwrap();
-        assert_eq!(receipt["schema_version"], 3);
+        assert_eq!(receipt["schema_version"], 4);
         assert!(!receipt["warnings"].as_array().unwrap().is_empty());
         let backup =
             rusqlite::Connection::open_with_flags(receipt["backup"].as_str().unwrap(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
@@ -1134,17 +1134,16 @@ fn durable_outbox_cancellation_history_and_backup_restore_use_station_custody() 
     let admitted = editor.ok("messages.submit", submission.clone());
     assert_eq!(admitted["outbox"]["state"], "queued");
     assert_eq!(editor.ok("messages.submit", submission)["id"], admitted["id"]);
-    assert_eq!(
-        editor.call(
-            "messages.submit",
-            json!({
-                "submission_key":{"epoch":sync["submission_epoch"],"key":"unsupported-report"},
-                "destination":1000002,"pid":130,"payload":[0,65],"bit_length":16,
-                "delivery_report_request":"ReceivedAndConsumed"
-            })
-        )["error"]["code"],
-        "unsupported"
+    let reported = editor.ok(
+        "messages.submit",
+        json!({
+            "submission_key":{"epoch":sync["submission_epoch"],"key":"requested-report"},
+            "destination":1000002,"pid":130,"payload":[0,65],"bit_length":16,
+            "delivery_report_request":"ReceivedAndConsumed"
+        }),
     );
+    assert_eq!(reported["body"]["delivery_report_request"], "ReceivedAndConsumed");
+    assert_eq!(reported["outbox"]["state"], "queued");
     drop(editor);
     let mut second = fixture.connect(&["management"]);
     let record = second.ok("history.get", json!({"entity":"message","id":admitted["id"]}));

@@ -23,7 +23,7 @@ mod migration;
 #[path = "store_tests.rs"]
 mod tests;
 
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 const MAX_REVISIONS: i64 = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -214,7 +214,7 @@ fn parse<T: serde::de::DeserializeOwned>(value: String) -> Result<T> {
 }
 
 impl Store {
-    /// Explicit offline migration of supported schema 1/2 stores to typed relational rows.
+    /// Explicit offline migration of supported old schemas to the current relational format.
     /// A protected SQLite backup precedes the transaction; shared data and revision IDs survive.
     pub fn migrate_v1(database: &Path, binding_path: &Path, target: &TargetProfile) -> Result<StoreMigration> {
         let binding = read_binding(binding_path)?;
@@ -223,12 +223,12 @@ impl Store {
         }
         let mut c = connection(database)?;
         let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if !matches!(version, 1 | 2) {
+        if !matches!(version, 1..=3) {
             return Err(Error::Schema(version));
         }
         verify_version(&c, &binding, version)?;
         let snapshot = snapshot_schema(&c)?;
-        let legacy_resume = legacy_resume_flag(&c)?;
+        let legacy_resume = if version == 3 { None } else { legacy_resume_flag(&c)? };
         let archive = table_exists(&c, "legacy_host_devices")?;
         configure(&c)?;
         let mut backup_name = database.as_os_str().to_os_string();
@@ -244,6 +244,23 @@ impl Store {
         drop(destination);
         OpenOptions::new().read(true).write(true).open(&backup)?.sync_all()?;
         sync_parent(&backup)?;
+        if version == 3 {
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute_batch(include_str!("schema_v4_upgrade.sql"))?;
+            #[cfg(test)]
+            tests::crash_at("migration-before-commit");
+            tx.commit()?;
+            #[cfg(test)]
+            tests::crash_at("migration-after-commit");
+            verify(&c, &binding)?;
+            return Ok(StoreMigration {
+                backup,
+                legacy_devices: Vec::new(),
+                warnings: vec![
+                    "added typed SDS report requests and durable read receipts; existing messages have unknown report-request flags".into(),
+                ],
+            });
+        }
         let old_tables = migration::tables(&c)?;
         let shared = migration::SharedData::read(&c)?;
         let (store_id, recovery_epoch, journal_floor, submission_epoch): (String, String, i64, String) = c.query_row(
@@ -396,7 +413,7 @@ impl Store {
         }
         let violations: i64 = tx.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0))?;
         if violations != 0 {
-            return Err(invalid("schema 3 migration foreign-key validation failed"));
+            return Err(invalid("schema 4 migration foreign-key validation failed"));
         }
         #[cfg(test)]
         tests::crash_at("migration-before-commit");
@@ -871,6 +888,25 @@ impl Store {
         };
         verify(&source, &backup_binding)?;
         drop(source);
+        let reference_guards = if resume {
+            (0..=u8::MAX).map(|reference| (0, reference)).collect()
+        } else {
+            match report_reference_guards(database) {
+                Ok(guards) => guards,
+                Err(Error::Sql(error))
+                    if matches!(
+                        error.sqlite_error_code(),
+                        Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+                    ) =>
+                {
+                    (0..=u8::MAX).map(|reference| (0, reference)).collect()
+                }
+                Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                    (0..=u8::MAX).map(|reference| (0, reference)).collect()
+                }
+                Err(error) => return Err(error),
+            }
+        };
         let mut binding = StoreBinding {
             store_id: old.store_id,
             recovery_epoch: if resume { old.recovery_epoch } else { Uuid::new_v4().to_string() },
@@ -906,6 +942,21 @@ impl Store {
         };
         configure(&dest)?;
         recover_dataset(&mut dest, &binding)?;
+        let tx = dest.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (peer, reference) in reference_guards {
+            tx.execute(
+                "INSERT OR IGNORE INTO sds_reference_guards(peer,reference) VALUES(?,?)",
+                params![peer, reference],
+            )?;
+        }
+        let guards: i64 = tx.query_row("SELECT count(*) FROM sds_reference_guards", [], |row| row.get(0))?;
+        if guards > 4096 {
+            tx.execute("DELETE FROM sds_reference_guards", [])?;
+            for reference in 0..=u8::MAX {
+                tx.execute("INSERT INTO sds_reference_guards(peer,reference) VALUES(0,?)", [reference])?;
+            }
+        }
+        tx.commit()?;
         verify(&dest, &binding)?;
         binding.state = BindingState::Ready;
         write_binding(binding_path, &binding, false)?;
@@ -915,6 +966,34 @@ impl Store {
             live_pin: None,
         })
     }
+}
+
+fn report_reference_guards(database: &Path) -> Result<Vec<(u32, u8)>> {
+    if !database.exists() {
+        return Err(std::io::Error::from(std::io::ErrorKind::NotFound).into());
+    }
+    let connection = connection(database)?;
+    let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    let query = match version {
+        4 => {
+            "SELECT COALESCE(remote_peer,0),remote_reference FROM attempts WHERE remote_reference IS NOT NULL
+              UNION SELECT peer,reference FROM sds_reference_guards LIMIT 4097"
+        }
+        3 => {
+            "SELECT DISTINCT COALESCE(m.destination,m.peer,0),a.remote_reference FROM attempts a
+              JOIN messages m ON m.id=a.message_id WHERE a.remote_reference IS NOT NULL LIMIT 4097"
+        }
+        other => return Err(Error::Schema(other)),
+    };
+    let guards = connection
+        .prepare(query)?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<(u32, u8)>>>()?;
+    Ok(if guards.len() > 4096 {
+        (0..=u8::MAX).map(|reference| (0, reference)).collect()
+    } else {
+        guards
+    })
 }
 
 fn preserve_damaged(database: &Path, epoch: &str) -> Result<()> {
@@ -959,6 +1038,19 @@ fn recover_dataset(connection: &mut Connection, binding: &StoreBinding) -> Resul
     )?;
     tx.execute(
         "UPDATE station_head SET operation_id=NULL,operation_revision=NULL,operation_initialized=0",
+        [],
+    )?;
+    tx.execute(
+        "UPDATE read_reports SET state='unknown',reason='restored receipt custody cannot be replayed'
+         WHERE state IN ('queued','dispatching','admitted')",
+        [],
+    )?;
+    tx.execute(
+        "INSERT INTO read_reports(message_id,destination,protocol_id,reference,state,reason)
+         SELECT id,peer,pid,sds_reference,'unknown','restored incoming reference is not fresh receipt intent'
+         FROM messages WHERE deleted=0 AND direction='incoming' AND kind='sds_tl' AND is_group=0
+         AND delivery_report_request IN (2,3) AND peer BETWEEN 1 AND 16777215 AND pid BETWEEN 128 AND 255
+         AND sds_reference IS NOT NULL ON CONFLICT(message_id) DO NOTHING",
         [],
     )?;
     tx.commit()?;

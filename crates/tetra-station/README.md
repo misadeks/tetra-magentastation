@@ -197,10 +197,10 @@ Adopting a database also needs an explicit operation. It changes the recovery
 and submission IDs and marks pending sends uncertain: the file could be an old
 backup whose queued messages were already sent.
 
-Database schema 3 uses typed SQL columns and relation tables. The public document
+Database schema 4 uses typed SQL columns and relation tables. The public document
 format stays at version 2. Offline `Store::migrate_v1` keeps its old method name,
-but accepts both supported schema-1 and schema-2 stores. It first makes a protected
-SQLite backup, reads the old values, then replaces the old tables in one
+but accepts supported schema-1, schema-2 and schema-3 stores. It first makes a protected
+SQLite backup, then changes the storage format in one
 transaction. Version IDs, parent links, selected versions, save retry results,
 send state, history, contacts and operator choices survive. A failed transaction
 leaves the old store usable by its old software. An interrupted successful

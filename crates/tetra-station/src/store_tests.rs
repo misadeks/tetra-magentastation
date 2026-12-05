@@ -507,6 +507,7 @@ fn contact_create_delete_churn_does_not_exhaust_an_empty_address_book() {
             keep_read_messages: 0,
             keep_ended_calls: 0,
             journal_entries: 1,
+            close_submission_epoch: false,
         })
         .unwrap();
     let reused = store.save_contact(&scope, 0, &contact, &document).unwrap();

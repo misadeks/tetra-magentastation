@@ -15,11 +15,11 @@ their file formats; they are not JSON records inside SQLite.
 
 | Format | Current version | Meaning |
 | --- | --- | --- |
-| SQLite `PRAGMA user_version` | `3` | Physical tables, columns and storage encodings in this guide |
+| SQLite `PRAGMA user_version` | `4` | Physical tables, columns and storage encodings in this guide |
 | Codeplug `schema_version` | `2` | Public programming JSON, independent of the database layout |
 | Host TOML `schema_version` | `1` | Device and service setup, outside SQLite |
 
-Database formats `1` and `2` need an explicit offline migration. A normal host
+Database formats `1`, `2` and `3` need an explicit offline migration. A normal host
 start does not rewrite an old format, adopt an unknown store or reset corrupt
 data. An older reader must refuse a newer format.
 
@@ -37,7 +37,7 @@ Shared contacts, messages, send attempts, calls and operator choices are
 independent records. Editing a contact or marking a message read does not
 create a programming version or restart the radio.
 
-There are 36 application tables. The ordinary entity and ordered-membership
+There are 38 application tables. The ordinary entity and ordered-membership
 tables replace opaque JSON fields; the redundant `commits` and `applies`
 tables are gone. More entity tables do not mean more copies of the settings.
 Saved versions still retain their own programming rows, as before; this is
@@ -110,6 +110,8 @@ cursor has expired must reload; missing history is not fabricated.
 | Messages | 10,000 retained rows and 64 MiB total binary payload |
 | Calls | 10,000 retained rows |
 | Send attempts | 16 per outgoing message |
+| Read receipt jobs | At most one per incoming message, bounded by retained messages |
+| SDS report references | 256 per destination across retained attempt contexts |
 | Change journal | 20,000 sequence positions |
 | History gaps | 1,024 retained rows |
 | Library history/contact page | 1 through 200 records; public contact pages are limited to 100 |
@@ -139,10 +141,23 @@ Stop the host and use:
 magentastation --migrate-store config.toml
 ```
 
-Migration from supported format `1` or `2` requires a protected original backup
+Migration from supported format `1`, `2` or `3` requires a protected original backup
 and records the conversion result. It preserves programming and shared data;
 it does not choose hardware from an old codeplug or silently create a new
 station identity. A failed migration must leave recoverable original data.
+
+Format 3 to 4 adds nullable typed message report-request and attempt
+destination/protocol columns, plus the read-receipt queue and its indexes.
+It preserves programming, shared records, version/cursor identities and
+retry keys. Old message report intent cannot be recovered and stays null.
+The SQLite backup is verified and synced before the transaction starts;
+failed or interrupted schema changes must not leave half an upgrade.
+Formats 1/2 migrate directly to the current relational format.
+
+For rollback to format-3 software, use its matching pre-upgrade backup while
+the host is stopped. Do not drop new columns or restore a format-3 backup
+through the format-4 running host. Later report data is not present in that
+old backup.
 
 Historical validation profiles stay with their saved versions. Migration
 preserves old programming even when today's radio has narrower limits.
@@ -396,13 +411,49 @@ Sequence high-water values must survive pruning and migration.
 
 One row stores message identity, sequence, version, direction, read/delete
 state and its actual fields: `kind`, `peer`, `destination`, `is_group`, `mcc`,
-`mnc`, `pid`, `sds_reference`, `report_status`, `payload` and `bit_length`.
+`mnc`, `pid`, `sds_reference`, `report_status`, `delivery_report_request`,
+`payload` and `bit_length`.
 The observed clock uses the four `observed_*` columns.
 
 `payload` is packed binary data; its length must match `bit_length`.
 Report-specific fields are allowed only for the corresponding message kinds.
 A deleted-history marker retains its identity/version but clears the body
 columns. This is separate from the hard deletion used by contacts.
+`delivery_report_request` is null for unknown legacy intent, or 0..3 for
+none/received/consumed/both on SDS-TL records. It must be null on other kinds
+and deleted rows. Its value participates in submission identity.
+
+### `read_reports`
+
+One row per incoming `message_id` records a read-receipt job. The primary
+key is a foreign key to `messages`, with cascading removal when that history
+row is physically pruned. `destination` (1..16777215), `protocol_id` (128..255)
+and `reference` (0..255) preserve the received protocol context without
+copying the payload. `state` is queued, dispatching, admitted, unknown or
+admission_rejected. Optional `engine_generation`, eight-byte `local_handle`
+and `reason` retain local handoff evidence. Admitted state requires generation
+and handle; it is not proof that the sender received the receipt.
+
+Mark-read and receipt creation commit together. Duplicate reads or unread/read
+toggles cannot create another job. Interrupted handoffs become unknown and
+are not replayed. Restore retires old queued/in-flight receipts and suppresses
+automatic receipts for restored incoming contexts.
+
+### `sds_reference_guards`
+
+`(peer,reference)` is the primary key. Peer is a 24-bit destination, or zero
+for a quarantine covering every destination; reference is 0..255. These are
+retired protocol reservations, not messages or copied settings. Restore
+preserves reference uses from the live dataset even when the selected backup
+predates them, so a late report cannot be matched to new work reusing that slot.
+Guarded references are excluded from matching restored attempts too: the
+backup cannot prove whether later sends reused their old protocol context.
+
+At most 4096 guards are retained. Missing/corrupt context, interrupted restore
+or a larger guard set conservatively quarantines all 256 references using
+peer zero. Reporting then fails explicitly rather than guessing. Explicit
+submission-context retirement can clear guards once old reports are no longer
+expected. This table has no foreign key: it must outlive lost message rows.
 
 ### `outbox`
 
@@ -422,12 +473,23 @@ Each bounded send attempt belongs to an outbox message. `sequence` provides
 stable attempt ordering; `id` is its public identity. State and observation
 time have ordinary columns. The former evidence object is now
 `engine_generation`, `local_handle`, `local_admission`, `admission_reason`,
-`uncertainty_reason`, `remote_reference`, `local_result` and `remote_report`.
+`uncertainty_reason`, `remote_reference`, `remote_peer`, `remote_protocol`,
+`local_result` and `remote_report`.
 
 The optional unsigned `local_handle` uses the eight-byte encoding described
 above. Local results are `success`, `failure`, `delayed` or `unknown`;
 remote reports are `delivered`, `read` or `rejected`. Null means no evidence,
 not an assumed successful result.
+Report references and their destination/protocol binding are saved before
+handoff. They survive body tombstones and engine restarts. Allocation does
+not reuse a reference while its attempt context is retained; ambiguous
+reports remain unmatched. A delivered message requesting a read report is
+unresolved until read/rejection evidence arrives.
+
+Explicit retention can close the submission epoch to expire old retry keys
+and prune completed tombstones. This is not automatic and does not prune
+unresolved work. Only retire old completed contexts when late reports for
+them are no longer expected; an eight-bit radio reference has no host epoch.
 
 ### `calls`
 
@@ -503,6 +565,8 @@ The explicit indexes are:
 | `call_page` | Stable call sequence/ID paging |
 | `attempt_message_sequence` | Ordered attempts for one message |
 | `attempt_remote_reference` | Candidate report matches by engine and reference |
+| `attempt_report_reference` | Candidate report matches and allocation by destination/reference |
+| `read_report_queue` | Bounded queued receipt dispatch |
 
 An index helps find candidates; it does not make an ambiguous remote report a
 confirmed match. The exact column order and all implicit unique constraints
@@ -737,6 +801,8 @@ CREATE TABLE messages (
     pid INTEGER CHECK(pid BETWEEN 0 AND 255),
     sds_reference INTEGER CHECK(sds_reference BETWEEN 0 AND 255),
     report_status INTEGER CHECK(report_status BETWEEN 0 AND 255),
+    delivery_report_request INTEGER CHECK(delivery_report_request IS NULL OR
+        (delivery_report_request BETWEEN 0 AND 3 AND kind='sds_tl' AND deleted=0)),
     payload BLOB,
     bit_length INTEGER CHECK(bit_length BETWEEN 0 AND 2047),
     observed_boot_id TEXT,
@@ -772,6 +838,22 @@ CREATE TABLE outbox (
     CHECK((updated_clock_quality='unknown' AND updated_utc_ms IS NULL)
        OR (updated_clock_quality<>'unknown' AND updated_utc_ms IS NOT NULL))
 ) STRICT;
+CREATE TABLE read_reports (
+    message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+    destination INTEGER NOT NULL CHECK(destination BETWEEN 1 AND 16777215),
+    protocol_id INTEGER NOT NULL CHECK(protocol_id BETWEEN 128 AND 255),
+    reference INTEGER NOT NULL CHECK(reference BETWEEN 0 AND 255),
+    state TEXT NOT NULL CHECK(state IN ('queued','dispatching','admitted','unknown','admission_rejected')),
+    engine_generation TEXT,
+    local_handle BLOB CHECK(local_handle IS NULL OR length(local_handle)=8),
+    reason TEXT,
+    CHECK(state<>'admitted' OR (engine_generation IS NOT NULL AND local_handle IS NOT NULL))
+) STRICT;
+CREATE TABLE sds_reference_guards (
+    peer INTEGER NOT NULL CHECK(peer BETWEEN 0 AND 16777215),
+    reference INTEGER NOT NULL CHECK(reference BETWEEN 0 AND 255),
+    PRIMARY KEY(peer,reference)
+) STRICT;
 CREATE TABLE attempts (
     sequence INTEGER PRIMARY KEY AUTOINCREMENT CHECK(sequence>0),
     id TEXT NOT NULL UNIQUE,
@@ -787,6 +869,8 @@ CREATE TABLE attempts (
     admission_reason TEXT,
     uncertainty_reason TEXT,
     remote_reference INTEGER CHECK(remote_reference BETWEEN 0 AND 255),
+    remote_peer INTEGER CHECK(remote_peer BETWEEN 1 AND 16777215),
+    remote_protocol INTEGER CHECK(remote_protocol BETWEEN 0 AND 255),
     local_result TEXT CHECK(local_result IN ('success','failure','delayed','unknown')),
     remote_report TEXT CHECK(remote_report IN ('delivered','read','rejected')),
     CHECK((observed_clock_quality='unknown' AND observed_utc_ms IS NULL)
@@ -897,6 +981,8 @@ CREATE INDEX message_page ON messages(sequence,id);
 CREATE INDEX call_page ON calls(sequence,id);
 CREATE INDEX attempt_message_sequence ON attempts(message_id,sequence);
 CREATE INDEX attempt_remote_reference ON attempts(engine_generation,remote_reference);
-PRAGMA user_version=3;
+CREATE INDEX attempt_report_reference ON attempts(remote_peer,remote_reference);
+CREATE INDEX read_report_queue ON read_reports(state,message_id);
+PRAGMA user_version=4;
 ```
 <!-- sqlite-schema:end -->

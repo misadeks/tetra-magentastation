@@ -661,11 +661,24 @@ try {
       await page.getByRole("button", { name: "Mark read", exact: true }).click();
       await page.getByRole("button", { name: "Mark unread", exact: true }).waitFor();
       assert.equal(fixture.messages[0].is_read, true);
+      await page.getByText("Read receipt queued", { exact: true }).waitFor();
       await page.getByRole("button", { name: "Load next page", exact: true }).click();
       await page.getByText("Unknown outcome · no automatic resend", { exact: true }).waitFor();
       await page.getByRole("button", { name: "Load next page", exact: true }).click();
       await page.getByRole("heading", { name: "Unmatched received SDS-TL report", exact: true }).waitFor();
       await capture("history");
+      const reported = fixture.messages[1];
+      fixture.notify("messages.rejected", { reason: "Synthetic report-reference limit" });
+      const rejectionNotice = page.getByText("Message was saved but radio admission failed: Synthetic report-reference limit", { exact: true });
+      await rejectionNotice.waitFor();
+      for (const [report, sequence, label] of [["delivered", 4, "Delivered to recipient"], ["read", 5, "Read by recipient"]]) {
+        reported.remote_report = report; reported.outbox.state = "remote_report"; reported.version++;
+        fixture.historyEntries = [{ sequence, entity: "message", id: reported.id, version: reported.version, deleted: false }];
+        fixture.notify("history", { head: { store_id: "test-store", recovery_epoch: "test-epoch", sequence } });
+        await page.getByText(label, { exact: true }).waitFor();
+        assert.equal(await rejectionNotice.isVisible(), true, "Background report updates must preserve admission errors");
+      }
+      fixture.historyEntries = [];
       fixture.expiredCursor = true;
       await page.getByRole("button", { name: "Check durable updates", exact: true }).click();
       await page.getByRole("button", { name: "Reset history view", exact: true }).waitFor();

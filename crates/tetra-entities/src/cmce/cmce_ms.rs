@@ -120,6 +120,7 @@ impl CmceMs {
             }
             if let Some(endpoint) = &self.control {
                 endpoint.select_session(cmd.session);
+                endpoint.select_report_protocol(cmd.report_protocol);
             }
             self.handle_control_command(queue, cmd.command);
         }
@@ -296,7 +297,12 @@ impl CmceMs {
                         )),
                     );
                 } else {
-                    let result = self.sds.send_report(queue, &request);
+                    let protocol_id = self
+                        .control
+                        .as_ref()
+                        .and_then(ControlEndpoint::selected_report_protocol)
+                        .unwrap_or(tetra_ms_core::sds::TEXT_PROTOCOL_ID);
+                    let result = self.sds.send_report_with_protocol(queue, &request, protocol_id);
                     self.tnsds_admission(handle, result);
                 }
             }

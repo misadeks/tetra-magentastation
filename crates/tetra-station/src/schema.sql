@@ -223,6 +223,8 @@ CREATE TABLE messages (
     pid INTEGER CHECK(pid BETWEEN 0 AND 255),
     sds_reference INTEGER CHECK(sds_reference BETWEEN 0 AND 255),
     report_status INTEGER CHECK(report_status BETWEEN 0 AND 255),
+    delivery_report_request INTEGER CHECK(delivery_report_request IS NULL OR
+        (delivery_report_request BETWEEN 0 AND 3 AND kind='sds_tl' AND deleted=0)),
     payload BLOB,
     bit_length INTEGER CHECK(bit_length BETWEEN 0 AND 2047),
     observed_boot_id TEXT,
@@ -258,6 +260,22 @@ CREATE TABLE outbox (
     CHECK((updated_clock_quality='unknown' AND updated_utc_ms IS NULL)
        OR (updated_clock_quality<>'unknown' AND updated_utc_ms IS NOT NULL))
 ) STRICT;
+CREATE TABLE read_reports (
+    message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+    destination INTEGER NOT NULL CHECK(destination BETWEEN 1 AND 16777215),
+    protocol_id INTEGER NOT NULL CHECK(protocol_id BETWEEN 128 AND 255),
+    reference INTEGER NOT NULL CHECK(reference BETWEEN 0 AND 255),
+    state TEXT NOT NULL CHECK(state IN ('queued','dispatching','admitted','unknown','admission_rejected')),
+    engine_generation TEXT,
+    local_handle BLOB CHECK(local_handle IS NULL OR length(local_handle)=8),
+    reason TEXT,
+    CHECK(state<>'admitted' OR (engine_generation IS NOT NULL AND local_handle IS NOT NULL))
+) STRICT;
+CREATE TABLE sds_reference_guards (
+    peer INTEGER NOT NULL CHECK(peer BETWEEN 0 AND 16777215),
+    reference INTEGER NOT NULL CHECK(reference BETWEEN 0 AND 255),
+    PRIMARY KEY(peer,reference)
+) STRICT;
 CREATE TABLE attempts (
     sequence INTEGER PRIMARY KEY AUTOINCREMENT CHECK(sequence>0),
     id TEXT NOT NULL UNIQUE,
@@ -273,6 +291,8 @@ CREATE TABLE attempts (
     admission_reason TEXT,
     uncertainty_reason TEXT,
     remote_reference INTEGER CHECK(remote_reference BETWEEN 0 AND 255),
+    remote_peer INTEGER CHECK(remote_peer BETWEEN 1 AND 16777215),
+    remote_protocol INTEGER CHECK(remote_protocol BETWEEN 0 AND 255),
     local_result TEXT CHECK(local_result IN ('success','failure','delayed','unknown')),
     remote_report TEXT CHECK(remote_report IN ('delivered','read','rejected')),
     CHECK((observed_clock_quality='unknown' AND observed_utc_ms IS NULL)
@@ -383,4 +403,6 @@ CREATE INDEX message_page ON messages(sequence,id);
 CREATE INDEX call_page ON calls(sequence,id);
 CREATE INDEX attempt_message_sequence ON attempts(message_id,sequence);
 CREATE INDEX attempt_remote_reference ON attempts(engine_generation,remote_reference);
-PRAGMA user_version=3;
+CREATE INDEX attempt_report_reference ON attempts(remote_peer,remote_reference);
+CREATE INDEX read_report_queue ON read_reports(state,message_id);
+PRAGMA user_version=4;

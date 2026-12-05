@@ -69,8 +69,8 @@ export function fixtureContacts() {
 export const fixtureTime = { boot_id: "fixture-boot", monotonic_ms: 120, utc_ms: null, clock_quality: "unknown" };
 export function fixtureMessages() {
   return [
-    { id: "fixture-incoming", sequence: 1, version: 1, direction: "incoming", body: { peer: 100002, destination: null, group: false, mcc: null, mnc: null, pid: 0, payload: [65, 66, 67], bit_length: 24, observed: fixtureTime }, is_read: false, deleted: false, outbox: null },
-    { id: "fixture-outgoing", sequence: 2, version: 1, direction: "outgoing", body: { peer: null, destination: 100002, group: false, mcc: null, mnc: null, pid: 0, payload: [0, 255], bit_length: 13, observed: fixtureTime }, is_read: true, deleted: false, outbox: { state: "unknown", updated: fixtureTime } },
+    { id: "fixture-incoming", sequence: 1, version: 1, direction: "incoming", body: { kind: "sds_tl", delivery_report_request: "ReceivedAndConsumed", sds_reference: 7, peer: 100002, destination: null, group: false, mcc: null, mnc: null, pid: 130, payload: [65, 66, 67], bit_length: 24, observed: fixtureTime }, is_read: false, deleted: false, outbox: null },
+    { id: "fixture-outgoing", sequence: 2, version: 1, direction: "outgoing", body: { kind: "sds_tl", delivery_report_request: "ReceivedAndConsumed", peer: null, destination: 100002, group: false, mcc: null, mnc: null, pid: 130, payload: [0, 255], bit_length: 13, observed: fixtureTime }, is_read: true, deleted: false, outbox: { state: "unknown", updated: fixtureTime } },
   ];
 }
 export function fixtureCalls() {
@@ -210,13 +210,26 @@ export async function installStationFixture(page, name) {
           result = { records, boundary: { store_id: "test-store", recovery_epoch: "test-epoch", entity: request.args.entity, max_sequence: 3, journal_high_water: 3 },
             next: start + 1 < rows.length ? { sequence: records[0].sequence, id: records[0].id } : null }; break;
         }
-        case "history.changes":
+        case "history.changes": {
           if (fixture.expiredCursor) { error("resync_required", "Synthetic expired cursor"); return; }
-          result = { entries: [], next: request.args.cursor, has_more: false, lower_cursor: request.args.cursor, head_cursor: request.args.cursor }; break;
+          const entries = (fixture.historyEntries || []).filter((entry) => entry.sequence > request.args.cursor.sequence);
+          result = { entries, next: { ...request.args.cursor, sequence: entries.at(-1)?.sequence || request.args.cursor.sequence },
+            has_more: false, lower_cursor: request.args.cursor, head_cursor: request.args.cursor }; break;
+        }
+        case "history.get": {
+          const rows = request.args.entity === "message" ? fixture.messages : fixture.calls;
+          result = rows.find((row) => row.id === request.args.id);
+          if (!result) { error("not_found", "Synthetic missing history row"); return; }
+          break;
+        }
         case "history.read": {
           const row = fixture.messages.find((row) => row.id === request.args.id);
           if (request.args.expected_version !== row.version) { error("conflict", "Version changed"); return; }
-          row.is_read = request.args.is_read; row.version++; result = row; break;
+          row.is_read = request.args.is_read;
+          if (row.is_read && !row.read_receipt && ["Consumed", "ReceivedAndConsumed"].includes(row.body?.delivery_report_request)) {
+            row.read_receipt = { state: "queued", engine_generation: null, local_handle: null, reason: null };
+          }
+          row.version++; result = row; break;
         }
         case "history.delete": {
           const rows = request.args.entity === "message" ? fixture.messages : fixture.calls;

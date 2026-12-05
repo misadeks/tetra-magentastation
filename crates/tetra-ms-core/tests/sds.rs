@@ -44,6 +44,37 @@ fn downlink(data: &[u8], len: u16) -> PackedBits {
 }
 
 #[test]
+fn report_ack_is_distinct_from_delivery_evidence_and_receipt_pid_is_preserved() {
+    let mut core = SdsCore::new();
+    let ack = downlink(&[TEXT_PROTOCOL_ID, 0x20, 2, 7], 32);
+    core.push_event(SdsEvent::Downlink {
+        sdu: ack.view(),
+        group: false,
+    })
+    .unwrap();
+    assert!(matches!(
+        core.pop_action(),
+        Some(SdsAction::Report {
+            acknowledgement: true,
+            protocol_id: Some(TEXT_PROTOCOL_ID),
+            ..
+        })
+    ));
+    assert!(core.pop_action().is_none());
+    core.push_event(SdsEvent::Report {
+        destination: 555,
+        protocol_id: 0x85,
+        reference: 17,
+        status: 2,
+    })
+    .unwrap();
+    let Some(SdsAction::Uplink { sdu, .. }) = core.pop_action() else {
+        panic!()
+    };
+    assert_eq!(sdu.view().read(48, 32), Ok(0x8510_0211));
+}
+
+#[test]
 fn uplink_non_byte_payload_matches_historical_field_order() {
     let mut core = SdsCore::new();
     let payload = PackedBits::from_view(BitView::new(&[0xac], 6).unwrap()).unwrap();
@@ -150,6 +181,9 @@ fn report_ack_and_short_report_follow_legacy_reference_tracking() {
         core.pop_action(),
         Some(SdsAction::Report {
             source: 555,
+            group: false,
+            protocol_id: Some(0x82),
+            acknowledgement: false,
             reference: 7,
             status: 2,
             short: false
@@ -175,6 +209,9 @@ fn report_ack_and_short_report_follow_legacy_reference_tracking() {
         core.pop_action(),
         Some(SdsAction::Report {
             source: 555,
+            group: false,
+            protocol_id: None,
+            acknowledgement: false,
             reference: 42,
             status: 0x52,
             short: true
@@ -390,6 +427,9 @@ fn report_backpressure_does_not_clear_tracking_and_retry_preserves_fifo_order() 
         core.pop_action(),
         Some(SdsAction::Report {
             source: 555,
+            group: false,
+            protocol_id: Some(0x82),
+            acknowledgement: false,
             reference: 7,
             status: 2,
             short: false
