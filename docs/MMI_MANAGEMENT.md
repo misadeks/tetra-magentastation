@@ -432,6 +432,53 @@ jobs cannot simply be retried. At most 16 attempts are stored per job.
 `AttemptEvidence` distinguishes `local_admission`, `local_result`, remote
 report, reasons, generation string, and optional lower-layer handle.
 
+## Radio key commissioning
+
+These operations use the existing management role and `/ms` connection, not
+radio controller commands. See [radio authentication](MS_AUTHENTICATION.md)
+for the supported TAA1 subset, local preparation and private record formats.
+
+`RadioKeyScope={host_lifetime:string,generation:u64}` comes from status.
+`operation_id` must be a non-nil UUID. Every write requires a stopped engine,
+matching boot-selected ITSI, authenticated HTTPS, expected generation and host
+lifetime. An explicitly configured trusted-private-link exception additionally
+requires `acknowledge_insecure_provisioning:true` on each write.
+
+| Operation | Arguments | Result |
+| --- | --- | --- |
+| `radio.key.status` | `{}` | `{configured_on_host,commissioning_allowed,reason?,scope?,identity?:{issi,mcc,mnc},record?:Metadata,secure_commissioning?,engine_stopped?}` |
+| `radio.key.import` | `{scope:RadioKeyScope,operation_id:string,key:string,acknowledge_replacement:boolean=false,acknowledge_insecure_provisioning:boolean=false}` | `{saved:true,metadata:Metadata,replayed:boolean,requires_engine_start:true}` |
+| `radio.key.generate` | `{scope:RadioKeyScope,operation_id:string,acknowledge_replacement:boolean=false,acknowledge_insecure_provisioning:boolean=false}` | import result plus `{generated_key:string|null,key_can_be_read_back:false}` |
+| `radio.key.set_enabled` | `{scope:RadioKeyScope,operation_id:string,enabled:boolean,acknowledge_network_key:boolean=false,acknowledge_insecure_provisioning:boolean=false}` | `{saved:true,metadata:Metadata,requires_engine_start:true}` |
+
+`Metadata={format_version:u8,generation:u64,configured:boolean,enabled:boolean,
+last_operation:string|null,last_operation_kind:"initialize"|"import"|"generate"|"enable"|null}`.
+No status/event/result contains a stored key, key path, key hash or file bytes.
+`radio.key.changed` broadcasts `{metadata:Metadata}` only. The first successful
+generation response alone contains the new 32-hex-character key. It is not a
+hardware non-exportability guarantee.
+
+Import/generation save the key **disabled**. Replacing an existing key requires
+`acknowledge_replacement:true`. Enabling requires
+`acknowledge_network_key:true` after provisioning the same key in the SwMI.
+None of these operations starts/stops the radio or changes ordinary portal
+login. A fault with pending automatic retries is not a stopped engine.
+
+The latest operation can be retried immediately with its original scope and
+UUID: import must still supply the same key, and enabled-state retry the same
+value. Generation replay confirms Save but returns `generated_key:null`.
+Other competing/stale edits return `conflict`, never overwrite. A lost
+generation response cannot be recovered by retry or status. Never silently
+regenerate or enable a key whose matching network value is unknown.
+
+Errors include `busy`, `forbidden`, `confirmation_required`, `conflict`,
+`key_store_unavailable`, `key_store_invalid`, `key_store_recovery_required`,
+`key_not_configured`, `entropy_unavailable`, and `key_commit_unknown`.
+The last means publication may have occurred; reread status and explicitly
+confirm the latest operation before any new write. Key-storage errors leave a
+healthy SQLite store available. Keys are excluded from configuration exports
+and SQLite backups; protect host key files and their recovery copies separately.
+
 ## Import, backup, retention, and recovery
 
 | Operation | Arguments | Result |

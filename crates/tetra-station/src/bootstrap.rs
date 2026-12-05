@@ -40,6 +40,8 @@ pub struct RadioAuthenticationConfig {
     pub mnc: u16,
     #[serde(default = "authenticate_network_default")]
     pub authenticate_network: bool,
+    #[serde(default)]
+    pub allow_insecure_provisioning: bool,
 }
 
 fn authenticate_network_default() -> bool {
@@ -220,6 +222,17 @@ impl HostConfig {
             IpAddr::V4(address) => address.is_private() || address.is_link_local(),
             IpAddr::V6(address) => address.is_unique_local() || address.is_unicast_link_local(),
         };
+        if self
+            .radio_authentication
+            .as_ref()
+            .is_some_and(|authentication| authentication.allow_insecure_provisioning)
+            && !m.bind.is_loopback()
+            && !private
+        {
+            return Err(invalid(
+                "insecure radio-key commissioning requires a concrete private or loopback listener",
+            ));
+        }
         if m.allow_unauthenticated && (!m.bind.is_loopback() && !private || m.token_file.is_some()) {
             return Err(invalid(
                 "unauthenticated management requires a concrete private, link-local or loopback bind and no token_file",

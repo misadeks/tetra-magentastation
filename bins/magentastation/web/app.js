@@ -26,7 +26,10 @@ const state = {
   registrationOpen: false,
   lastWrittenRevision: null,
   bootstrap: null,
+  radioKey: null, radioKeyError: null, radioKeyUncertain: false,
 };
+let radioKeyInput;
+let radioKeyDialog;
 let fieldId = 0;
 let refreshTimer = null;
 let refreshInFlight = false;
@@ -218,6 +221,11 @@ function updateActions() {
   for (const control of document.querySelectorAll("[data-online]")) {
     control.disabled = !state.connected || state.busy || control.hasAttribute("data-history-mutation") && state.historyInvalid;
   }
+  for (const control of document.querySelectorAll("[data-radio-key]")) {
+    control.disabled = !state.connected || state.busy || state.radioKeyUncertain || !state.radioKey?.commissioning_allowed
+      || state.status?.engine?.state !== "stopped"
+      || control.hasAttribute("data-key-required") && !state.radioKey?.record?.configured;
+  }
   for (const control of document.querySelectorAll("[data-save]")) {
     control.disabled = !state.connected || state.busy || !draft.stage || draft.conflict || state.fieldErrors.size > 0;
   }
@@ -348,6 +356,7 @@ async function refreshStation({ config = true, operator = true } = {}) {
   ];
   if (operator) reads.push(api.request("operator.read").then((value) => { state.operator = value; }));
   if (config) reads.push(readSaved());
+  if (state.area === "maintenance") reads.push(refreshRadioKeyStatus());
   const results = await Promise.allSettled(reads);
   refreshInFlight = false;
   for (const result of results) if (result.status === "rejected") showError(result.reason);
@@ -1573,6 +1582,130 @@ async function checkHistoryChanges(quiet = false) {
   }, { preserveNotice: quiet });
 }
 
+async function refreshRadioKeyStatus() {
+  try {
+    state.radioKey = await api.request("radio.key.status");
+    state.radioKeyError = null;
+  } catch (error) {
+    state.radioKey = null;
+    state.radioKeyError = explainError(error);
+  }
+}
+
+function clearRadioKeySecrets() {
+  if (radioKeyInput) radioKeyInput.value = "";
+  if (radioKeyDialog?.open) radioKeyDialog.close();
+}
+
+function showGeneratedRadioKey(key) {
+  const value = el("input", { id: "generated-radio-key", type: "text", readOnly: true, autocomplete: "off", className: "mono" });
+  value.value = key;
+  key = null;
+  const dialog = el("dialog", { className: "radio-key-dialog", "aria-labelledby": "generated-radio-key-title" },
+    el("h2", { id: "generated-radio-key-title" }, "Store this key now"),
+    el("p", {}, "This is the only display. Provision the same key in the SwMI using its protected key-management process. Authentication remains disabled."),
+    el("label", { for: "generated-radio-key" }, "New 128-bit TAA1 key"), value,
+    el("p", { className: "help" }, "Closing this window clears the display. The station has no API to retrieve this key later."),
+    el("div", { className: "actions" }, button("I have stored the key", () => dialog.close(), { className: "primary" })));
+  radioKeyDialog = dialog;
+  document.body.append(dialog);
+  dialog.addEventListener("close", () => {
+    value.value = ""; dialog.remove(); radioKeyDialog = null;
+  }, { once: true });
+  dialog.showModal();
+}
+
+async function writeRadioKey(kind) {
+  await operation(async () => {
+    const info = state.radioKey;
+    if (!info?.scope || !info.commissioning_allowed || state.radioKeyUncertain) {
+      throw new StationError("forbidden", "Refresh key status and configure secure commissioning before writing.");
+    }
+    if (kind === "import" && !/^[0-9a-fA-F]{32}$/.test(radioKeyInput.value)) {
+      radioKeyInput.setAttribute("aria-invalid", "true");
+      throw new StationError("invalid_request", "Enter exactly 32 hexadecimal characters.");
+    }
+    const scope = clone(info.scope);
+    const enabled = !info.record.enabled;
+    const title = kind === "generate" ? "Generate a new radio key?" : kind === "import" ? "Import this radio key?"
+      : enabled ? "Enable radio authentication?" : "Disable radio authentication?";
+    const description = kind === "generate" ? "Generate and save a random 128-bit key on the MS. It is displayed once, only after the save succeeds."
+      : kind === "import" ? "Save the supplied key without returning it. Authentication stays disabled until you enable it separately."
+      : enabled ? "Confirm that the matching key is installed in the SwMI. This enables authentication for the next engine start; it does not start the radio."
+      : "Disable authentication for the next engine start without deleting the stored key. It does not start the radio.";
+    const replacement = kind !== "set_enabled" && info.record.configured
+      ? " This replaces the existing key. Coordinate the change with the network and keep your own protected recovery copy." : "";
+    const insecure = !info.secure_commissioning
+      ? " This host explicitly permits trusted-private-link commissioning. HTTP or passwordless access can expose the key or allow replacement. Continue only on a link you control." : "";
+    if (!await confirmAction(title, description + replacement + insecure, kind === "generate" ? "Generate and show once"
+      : kind === "import" ? "Import key" : enabled ? "Enable authentication" : "Disable authentication", !!replacement || !info.secure_commissioning)) return;
+    const args = { scope, operation_id: randomUuid(), acknowledge_insecure_provisioning: !info.secure_commissioning };
+    if (kind === "set_enabled") { args.enabled = enabled; args.acknowledge_network_key = enabled; }
+    else { args.acknowledge_replacement = info.record.configured; if (kind === "import") args.key = radioKeyInput.value; }
+    try {
+      const result = await api.request(`radio.key.${kind}`, args);
+      if (Object.hasOwn(args, "key")) args.key = "";
+      if (result.generated_key) { showGeneratedRadioKey(result.generated_key); result.generated_key = null; }
+      state.radioKey.record = result.metadata;
+      state.radioKey.scope.generation = result.metadata.generation;
+      state.radioKeyError = null;
+      radioKeyInput.value = "";
+      render();
+      setNotice(kind === "set_enabled"
+        ? `Authentication ${enabled ? "enabled" : "disabled"} for the next engine start. The engine remains stopped.`
+        : result.replayed ? "Key save confirmed. A previously generated key cannot be displayed again."
+        : "Key saved. Authentication remains disabled; provision the matching network key before enabling it.", "success");
+    } catch (error) {
+      if (Object.hasOwn(args, "key")) args.key = "";
+      state.radioKeyUncertain = ["timeout", "disconnected", "key_commit_unknown"].includes(error.code);
+      state.radioKeyError = state.radioKeyUncertain
+        ? "The key-write outcome is unknown. Refresh key status before another change. A generated key whose display was lost cannot be recovered through the API."
+        : explainError(error);
+      render();
+      throw error;
+    }
+  });
+}
+
+function renderRadioKeys() {
+  const info = state.radioKey;
+  const body = el("div", { className: "surface-body" },
+    el("p", {}, "TAA1 authenticates this subscriber to the radio network. The same key must be provisioned in the SwMI; this is not the portal password."),
+    el("div", { className: "actions" }, button("Refresh key status", () => operation(async () => {
+      const uncertain = state.radioKeyUncertain;
+      await refreshRadioKeyStatus();
+      if (state.radioKey) state.radioKeyUncertain = false;
+      render();
+      if (uncertain && state.radioKey) setNotice("Key metadata reread. This does not recover a lost generated-key display. Keep authentication disabled unless you already have the matching network key; replace it only through an explicit coordinated write.", "warning");
+    }), { "data-online": true })));
+  if (state.radioKeyError) body.append(notice(state.radioKeyError, "error"));
+  if (info?.configured_on_host) {
+    body.append(facts([
+      ["Bound subscriber", `ISSI ${info.identity.issi}, MCC ${info.identity.mcc}, MNC ${info.identity.mnc}`],
+      ["Stored key", info.record.configured ? "Provisioned; cannot be read back" : "Not provisioned"],
+      ["Authentication at next start", info.record.enabled ? "Enabled" : "Disabled"],
+    ]));
+    if (!info.commissioning_allowed) body.append(notice(info.reason, "warning"));
+    else if (state.status?.engine?.state !== "stopped") body.append(notice("Stop the engine safely before changing its key. A fault is not sufficient while automatic retries may still be pending.", "warning"));
+    if (!radioKeyInput) radioKeyInput = el("input", {
+      id: "import-radio-key", type: "password", autocomplete: "off", spellcheck: "false", maxlength: 256,
+      "aria-describedby": "import-radio-key-help", "data-radio-key": true,
+      onInput: () => radioKeyInput.removeAttribute("aria-invalid"),
+    });
+    body.append(el("div", { className: "subsection" },
+      el("label", { for: "import-radio-key" }, "Import a TAA1 key"), radioKeyInput,
+      el("p", { id: "import-radio-key-help", className: "help" }, "Exactly 32 hexadecimal characters. The supplied key is never returned and is not saved in a browser draft."),
+      el("div", { className: "actions" },
+        button("Import key", () => writeRadioKey("import"), { "data-radio-key": true }),
+        button("Generate new key", () => writeRadioKey("generate"), { "data-radio-key": true }),
+        button("Clear input", () => { radioKeyInput.value = ""; }, { disabled: state.busy }))),
+      el("div", { className: "actions" }, button(info.record.enabled ? "Disable authentication" : "Enable authentication",
+        () => writeRadioKey("set_enabled"), { "data-radio-key": true, "data-key-required": true })),
+      el("p", { className: "help" }, "Keys are excluded from settings exports and database backups. Back up private host key files separately. Host-administrator access can still extract software-held keys."));
+  } else if (!state.radioKeyError) body.append(notice(info?.reason || "Refresh key status to check local key storage and commissioning access.", "warning"));
+  return surface("Radio authentication", "Write-only import, one-time generation, and separate activation.", body);
+}
+
 function renderMaintenance() {
   const result = el("div", {}, heading("Maintenance", "Import settings, manage backups, and check the station."));
   const grid = el("div", { className: "maintenance-grid" });
@@ -1630,6 +1763,7 @@ function renderMaintenance() {
     }, { draftWrite: true }), { "data-online": true }))));
   grid.append(surface("Configuration import & export", "Save or open radio settings files. These are not database backups.", exportBody));
   grid.append(renderBackups());
+  grid.append(renderRadioKeys());
   grid.append(surface("Engine maintenance", "Start uses the boot-selected version, not newer saved-only edits.", el("div", { className: "surface-body" },
     facts([
       ["Engine state", state.status?.engine?.state, state.status?.engine?.reason],
@@ -1731,6 +1865,8 @@ function renderRecovery() {
 }
 
 function render() {
+  const keyFocused = radioKeyInput && document.activeElement === radioKeyInput;
+  const keySelection = keyFocused ? [radioKeyInput.selectionStart, radioKeyInput.selectionEnd] : null;
   const openMaintenancePanels = state.area === "maintenance" ? new Set(
     [...$("#content").querySelectorAll("details[open]")].map((panel) => panel.querySelector("summary")?.textContent)) : null;
   $(".workspace").dataset.area = state.locked ? "locked" : state.area;
@@ -1761,6 +1897,9 @@ function render() {
   $("#content").setAttribute("aria-busy", String(state.loading));
   const pages = { overview: renderOverview, programming: renderProgramming, history: renderHistory, maintenance: renderMaintenance };
   $("#content").replaceChildren(pages[state.area]());
+  if (keyFocused && radioKeyInput.isConnected) {
+    radioKeyInput.focus({ preventScroll: true }); radioKeyInput.setSelectionRange(...keySelection);
+  }
   if (openMaintenancePanels) for (const panel of $("#content").querySelectorAll("details")) {
     if (openMaintenancePanels.has(panel.querySelector("summary")?.textContent)) panel.open = true;
   }
@@ -1781,7 +1920,11 @@ function route() {
     if (state.area === "programming") state.domain = "talkgroups";
   }
   closeSections(false);
+  if (state.area !== "maintenance") clearRadioKeySecrets();
   render();
+  if (state.area === "maintenance" && state.connected) {
+    refreshRadioKeyStatus().then(() => { if (state.area === "maintenance") render(); });
+  }
   if (focusSectionContent) { focusMainContent(); focusSectionContent = false; }
 }
 
@@ -1860,6 +2003,8 @@ $("#auth-form").addEventListener("submit", (event) => {
 });
 $("#credential").addEventListener("input", () => $("#credential").removeAttribute("aria-invalid"));
 $("#disconnect").addEventListener("click", () => {
+  clearRadioKeySecrets();
+  state.radioKey = null; state.radioKeyError = null;
   api.close(); state.connected = false; state.locked = true; draft.stage = null;
   $("#auth").hidden = false; $("#station").hidden = true; $("#disconnect").hidden = true;
   $("#connection").textContent = "Locked"; $("#connection").dataset.state = "offline";
@@ -1907,7 +2052,7 @@ window.addEventListener("keydown", (event) => {
   }
 });
 window.addEventListener("beforeunload", (event) => {
-  if (!draft.dirty && !state.fieldErrors.size && !addressBook.hasUnsaved()) return;
+  if (!draft.dirty && !state.fieldErrors.size && !addressBook.hasUnsaved() && !radioKeyInput?.value && !radioKeyDialog?.open) return;
   event.preventDefault(); event.returnValue = "";
 });
 setInterval(() => {

@@ -129,6 +129,9 @@ details > p { font-size: .875rem; color: var(--muted); margin-top: 12px; }
 .surface-heading { padding: 18px 22px; border-bottom: 1px solid var(--line); display: flex; gap: 16px; align-items: center; justify-content: space-between; }
 .surface-heading p { margin-top: 5px; color: var(--muted); font-size: .8125rem; }
 .surface-body { padding: 22px; }
+.radio-key-dialog { width: min(520px, calc(100% - 32px)); }
+.radio-key-dialog > p { margin: 16px 0; }
+.radio-key-dialog input { font-size: .875rem; }
 .status-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 24px; }
 .status-layout .wide { grid-column: 1 / -1; }
 .facts { margin: 0; display: grid; grid-template-columns: minmax(140px, .7fr) minmax(0, 1.4fr); }

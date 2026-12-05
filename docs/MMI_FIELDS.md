@@ -1577,6 +1577,18 @@ Shape: object. Unknown fields: reject.
 | Field | JSON value | May omit in request | Output |
 | --- | --- | --- | --- |
 
+## EnableRadioKeyArgs
+
+Shape: object. Unknown fields: reject.
+
+| Field | JSON value | May omit in request | Output |
+| --- | --- | --- | --- |
+| `scope` | `RadioKeyScope` | no | present |
+| `operation_id` | `string` | no | present |
+| `enabled` | `boolean` | no | present |
+| `acknowledge_network_key` | `boolean` | yes; type default | present |
+| `acknowledge_insecure_provisioning` | `boolean` | yes; type default | present |
+
 ## EncryptionFlag
 
 Encoding: external variant name. Unknown object fields: ignore.
@@ -1788,6 +1800,17 @@ Shape: object. Unknown fields: reject.
 | `gateway_issi` | `u32` | no | present |
 | `prefix` | `string or null` | yes; null | present |
 
+## GenerateRadioKeyArgs
+
+Shape: object. Unknown fields: reject.
+
+| Field | JSON value | May omit in request | Output |
+| --- | --- | --- | --- |
+| `scope` | `RadioKeyScope` | no | present |
+| `operation_id` | `string` | no | present |
+| `acknowledge_replacement` | `boolean` | yes; type default | present |
+| `acknowledge_insecure_provisioning` | `boolean` | yes; type default | present |
+
 ## GroupIdentity
 
 Shape: object. Unknown fields: ignore.
@@ -1935,6 +1958,18 @@ Shape: unit.
 ### HookMethodSelection.HookOnHookOffSignallingOrCallAcceptanceSignalling
 
 Shape: unit.
+
+## ImportRadioKeyArgs
+
+Shape: object. Unknown fields: reject.
+
+| Field | JSON value | May omit in request | Output |
+| --- | --- | --- | --- |
+| `scope` | `RadioKeyScope` | no | present |
+| `operation_id` | `string` | no | present |
+| `key` | `string` | no | present |
+| `acknowledge_replacement` | `boolean` | yes; type default | present |
+| `acknowledge_insecure_provisioning` | `boolean` | yes; type default | present |
 
 ## LegacyHints
 
@@ -2176,6 +2211,19 @@ Shape: object. Unknown fields: ignore.
 | `remote_report` | `RemoteReport or null` | yes; type default | omitted when `Option::is_none` |
 | `read_receipt` | `ReadReceipt or null` | yes; type default | omitted when `Option::is_none` |
 
+## Metadata
+
+Shape: object. Unknown fields: ignore.
+
+| Field | JSON value | May omit in request | Output |
+| --- | --- | --- | --- |
+| `format_version` | `u8` | no | present |
+| `generation` | `u64` | no | present |
+| `configured` | `boolean` | no | present |
+| `enabled` | `boolean` | no | present |
+| `last_operation` | `string or null` | yes; null | present |
+| `last_operation_kind` | `Operation or null` | yes; null | present |
+
 ## MsRuntimeState
 
 Shape: object. Unknown fields: ignore.
@@ -2208,6 +2256,26 @@ Shape: object. Unknown fields: reject.
 | `mnc` | `u16` | no | present |
 | `priority_hint` | `u32` | no | present |
 | `duplex` | `object<string(u8), u32>` | yes; type default | present |
+
+## Operation
+
+Encoding: external variant name. Unknown object fields: ignore.
+
+### Operation.initialize
+
+Shape: unit.
+
+### Operation.import
+
+Shape: unit.
+
+### Operation.generate
+
+Shape: unit.
+
+### Operation.enable
+
+Shape: unit.
 
 ## OperatorAction
 
@@ -2422,6 +2490,15 @@ Shape: object. Unknown fields: reject.
 | --- | --- | --- | --- |
 | `schema_version` | `u32` | no | present |
 | `codeplug` | `Codeplug` | no | present |
+
+## RadioKeyScope
+
+Shape: object. Unknown fields: reject.
+
+| Field | JSON value | May omit in request | Output |
+| --- | --- | --- | --- |
+| `host_lifetime` | `string` | no | present |
+| `generation` | `u64` | no | present |
 
 ## ReadReceipt
 

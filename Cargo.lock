@@ -789,6 +789,7 @@ dependencies = [
  "libc",
  "mdns-sd",
  "quote",
+ "rand 0.9.2",
  "rcgen",
  "rusqlite",
  "rustls",
@@ -1805,11 +1806,13 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "subtle",
  "tempfile",
  "tetra-config",
  "thiserror 2.0.21",
  "toml",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

@@ -10,6 +10,7 @@ name = "magentastation"
 path = "src/main.rs"
 
 [dependencies]
+rand.workspace = true
 tetra-core = { workspace = true }
 tetra-config = { workspace = true }
 tetra-saps = { workspace = true }

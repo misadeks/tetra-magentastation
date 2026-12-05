@@ -459,7 +459,9 @@ have no JSON serialization or public command/event variant.
 
 The optional [class-1 TAA1 authentication procedure](MS_AUTHENTICATION.md) runs
 inside MM using a host-provisioned key. It does not add a key-reading or
-key-setting operation to this MMI protocol or change management login.
+key-setting radio primitive or change management login. The separate existing
+[management API](MMI_MANAGEMENT.md#radio-key-commissioning) supports guarded
+write-only provisioning and one-time generation, not stored-key retrieval.
 
 ## 7. TNCC field definitions
 

@@ -82,7 +82,7 @@ pub struct Store {
     live_pin: Option<String>,
 }
 
-fn restricted_file(path: &Path) -> Result<File> {
+pub(crate) fn restricted_file(path: &Path) -> Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -93,7 +93,7 @@ fn restricted_file(path: &Path) -> Result<File> {
     Ok(options.open(path)?)
 }
 
-fn sync_parent(path: &Path) -> Result<()> {
+pub(crate) fn sync_parent(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         File::open(path.parent().unwrap_or(Path::new(".")))?.sync_all()?;

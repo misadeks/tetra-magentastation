@@ -70,7 +70,9 @@ and detach, group affiliation, group/individual/duplex call control, floor
 control, TCH/S speech transport, DTMF, SDS/status and SDS-TL reports.
 
 Optional [class-1 TAA1 radio authentication](docs/MS_AUTHENTICATION.md) supports
-MS/SwMI and mutual exchanges with a privately provisioned host key.
+MS/SwMI and mutual exchanges with a privately provisioned host key. The MS portal
+supports write-only key import and one-time random generation, with secure
+commissioning and separate activation.
 
 It is a partial TETRA implementation. TAA2 authentication, OTAR, air-interface
 encryption, DMO, SNDCP packet data, full mobility/reselection and full

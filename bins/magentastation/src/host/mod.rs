@@ -70,6 +70,45 @@ pub fn run(path: &std::path::Path) -> Result<(), String> {
     result
 }
 
+pub fn initialize_radio_key_store(path: &std::path::Path) -> Result<(), String> {
+    use std::{
+        net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream},
+        time::Duration,
+    };
+    let config = tetra_station::bootstrap::HostConfig::load(path).map_err(|error| error.to_string())?;
+    let bind = match config.management.bind {
+        IpAddr::V4(address) if address.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(address) if address.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        address => address,
+    };
+    if TcpStream::connect_timeout(&SocketAddr::new(bind, config.management.port), Duration::from_millis(250)).is_ok() {
+        return Err("stop the host before initializing private radio-key storage".into());
+    }
+    let authentication = config
+        .radio_authentication
+        .as_ref()
+        .ok_or("host radio-key storage is not configured")?;
+    let store = tetra_station::Store::open(&config.storage.database, &config.storage.binding).map_err(|error| error.to_string())?;
+    let document = store
+        .read_revision(&store.heads().map_err(|error| error.to_string())?.boot_selected)
+        .map_err(|error| error.to_string())?;
+    let home = document
+        .codeplug
+        .networks
+        .iter()
+        .find(|network| network.id == document.codeplug.home_network)
+        .ok_or("home network missing")?;
+    if document.subscriber.issi != authentication.issi || home.mcc != authentication.mcc || home.mnc != authentication.mnc {
+        return Err("radio-key storage is bound to a different ITSI".into());
+    }
+    if let Some(parent) = authentication.key_file.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let metadata = tetra_station::radio_key::initialize_disabled(&authentication.key_file).map_err(|error| error.to_string())?;
+    println!("{}", serde_json::to_string(&metadata).map_err(|error| error.to_string())?);
+    Ok(())
+}
+
 pub fn migrate_store(path: &std::path::Path) -> Result<(), String> {
     use std::{
         fs::OpenOptions,

@@ -41,7 +41,8 @@ These measures do not establish physical side-channel resistance.
 
 Keep the subscriber key in a protected persistent **host-owned file**, separate
 from programming, contacts, the SQLite database and management credentials.
-The file must contain exactly 16 binary key bytes. There is no built-in key,
+Existing files with exactly 16 binary key bytes remain supported. New portal
+writes use the private record format below. There is no built-in key,
 automatic key generation or fallback when the file is missing or invalid.
 Do not put real keys in Git, logs, URLs, exports or support bundles.
 
@@ -54,6 +55,7 @@ issi = 1000001
 mcc = 901
 mnc = 9999
 authenticate_network = true
+allow_insecure_provisioning = false
 ```
 
 The identity values above are examples, not a deployment profile. The key must
@@ -69,12 +71,101 @@ requiring a proof from the SwMI. It does not make a failed proof successful.
 
 The radio child reads the key before building the stack and holds it only in
 private runtime memory. Missing, short, long or wrongly bound key configuration
-keeps the radio off while management remains available. Key changes require an
-explicit radio/host restart; a name or contact edit does not reload a key.
+keeps the radio off while management remains available. Portal key changes
+require a stopped engine, not merely a fault with pending automatic retries.
+The next explicit engine start loads the saved key; a name or contact edit
+does not reload it.
 Existing configurations without this section retain clear-mode registration
 and reply to an authentication demand with Authentication not supported.
 The authentication capability bit is added to the initial class-of-MS
 advertisement only when the key provider is configured.
+
+### Portal commissioning
+
+Configure the host section and explicitly prepare its persistent key file while
+the host is stopped:
+
+```text
+magentastation --initialize-radio-key-store HOST_TOML
+```
+
+This command validates the existing database and boot-selected ITSI, refuses
+an existing key file, and creates a disabled record with **no key**. It never
+creates a station database or generates a credential. A supported database
+migration must finish before preparation. Missing or corrupt key files require
+explicit local recovery, not automatic initialization.
+
+Maintenance > Radio authentication provides write-only import of exactly
+32 hexadecimal characters and explicit MS-side generation using OS randomness.
+A successful generation returns the 128-bit key once. The browser clears its
+display on dismissal and does not put it in draft storage. Import never returns
+the supplied key. Neither workflow enables authentication or starts the engine.
+Enable it separately after confirming that the matching key is installed in the
+SwMI. Disabling retains the private key and takes effect at the next start.
+
+Key mutations require authenticated HTTPS by default. The ordinary
+passwordless/private-HTTP portal remains usable, but its key controls are
+unavailable. An administrator can explicitly set
+`allow_insecure_provisioning=true` on a concrete private/link-local or loopback
+listener. Every mutation then also requires a client acknowledgement of the
+unprotected connection. A private address is not proof of an isolated link;
+this exception can expose keys and permit unauthorized replacement.
+
+The API does not read back stored keys. This is **not hardware
+non-exportability**: a privileged host user, a compromised browser or captured
+unprotected traffic can obtain software-held/displayed keys. Stronger protection
+needs a TSIM or secure-element implementation, which is outside this feature.
+
+Writes check host lifetime, expected key generation and a non-nil operation UUID,
+then lock the key store without waiting. Repeating the latest import with the
+same key or enabled-state update confirms the committed result. Repeating a
+generation returns only metadata, never the stored key. If its first response
+was lost, the key cannot be recovered through the API. Keep authentication
+disabled unless you already have the matching key; a replacement must be an
+explicit, coordinated operation. The browser never automatically retries.
+
+### Private key-file formats and recovery
+
+Format 0 is the legacy 16-byte binary key, configured and enabled, generation 0.
+An explicit portal write upgrades it to format 1. Format 1 is 80 bytes:
+
+| Bytes | Meaning |
+| --- | --- |
+| 0-3 | ASCII `MSAK` |
+| 4 | Format version 1 |
+| 5 | Bit 0: configured; bit 1: enabled; other bits zero |
+| 6 | Latest operation: 0 initialize, 1 import, 2 generate, 3 enabled-state update |
+| 7 | Reserved zero |
+| 8-15 | Big-endian nonzero u64 generation |
+| 16-31 | Non-nil latest operation UUID |
+| 32-47 | 16-byte key; zero only as unused storage when not configured |
+| 48-79 | SHA-256 of bytes 0-47 |
+
+The digest detects damaged records; it is private and is not a public key
+fingerprint or protection against privileged tampering. Disabled records do
+not install an authentication provider. An initialized record contains no
+credential, not a default all-zero credential.
+
+Writes create owner-only files on Unix, sync the replacement and one
+`.previous` record, rename atomically, and sync the parent directory where
+supported. Windows uses the directory's inherited ACL; protect that directory.
+The backup is the previous **record**, not permanent key history. Keep a separate
+protected recovery copy when needed. Settings exports and SQLite backups do
+not contain any radio keys.
+
+A failed commit is never reported as Save success. A failure after publication
+has an unknown outcome until an explicit retry confirms durability. Fixed
+`.pending` and `.previous.pending` files bound staging storage. If an interrupted
+write leaves either file, further writes refuse until local recovery; they do not
+discard the staged material. Stop the host, preserve the primary, previous and
+pending records, verify their format/identity and restore the intended complete
+record using protected local maintenance. Do not blindly promote a generated
+key whose result was never received.
+
+Before returning to a binary that only reads format 0, stop the host and restore
+its compatible paired configuration/key backup. Never pass format 1 to that
+loader or restore older keys through a live radio. Key-file format 1 is separate
+from database format 4, host TOML 1, programming JSON 2 and WebSocket version 1.
 
 ## Failure and recovery
 
@@ -99,9 +190,11 @@ not restored from the station database after restart.
 ## Interfaces and validation
 
 Host TOML remains version 1, codeplug JSON 2, database format 4 and the public
-WebSocket protocol/catalogue remain unchanged. There is no MMI operation for
-reading or setting a subscriber key. Management access and controller leases
-are unaffected by radio authentication.
+WebSocket protocol version and radio primitive catalogue remain unchanged.
+The existing [management API](MMI_MANAGEMENT.md#radio-key-commissioning) adds
+status, write-only import, one-time generation and enabled-state operations.
+There is no stored-key read operation. Management access and controller leases
+are otherwise unaffected by radio authentication.
 
 The portable authentication state is caller-owned and bounded to 128 bytes;
 the existing clear-mode MM/C ABI storage and aggregate memory limits remain

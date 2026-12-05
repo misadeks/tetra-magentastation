@@ -35,6 +35,7 @@ const SOURCES: &[(&str, &[&str])] = &[
         &["AddressBookScope", "ContactRecord", "AddressBookPage", "AddressBookDocument"],
     ),
     ("crates/tetra-station/src/store.rs", &["RevisionToken", "Heads"]),
+    ("crates/tetra-station/src/radio_key.rs", &["Metadata", "Operation"]),
     ("crates/tetra-station/src/compiler.rs", &["TargetProfile"]),
     ("bins/magentastation/src/host/supervisor.rs", &["EngineState"]),
     ("bins/magentastation/src/host/server.rs", &["ClientFrame"]),
@@ -461,6 +462,9 @@ fn catalog() -> Catalog {
         references(definition, &catalog.types);
     }
     for (operation, arguments) in [
+        ("radio.key.import", "ImportRadioKeyArgs"),
+        ("radio.key.generate", "GenerateRadioKeyArgs"),
+        ("radio.key.set_enabled", "EnableRadioKeyArgs"),
         ("config.apply", "ApplyArgs"),
         ("config.select_startup", "RevisionArgs"),
         ("config.validate", "DocumentArgs"),

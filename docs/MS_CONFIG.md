@@ -75,7 +75,11 @@ when the option is false. This does not change SSH authentication.
 
 Radio authentication is configured separately in the optional
 `[radio_authentication]` host section. Its private key-file reference is not
-part of the codeplug or management login. See [radio authentication](MS_AUTHENTICATION.md).
+part of the codeplug or management login. Key commissioning requires
+authenticated HTTPS by default. The separate
+`radio_authentication.allow_insecure_provisioning` option defaults to false;
+it is not enabled by ordinary `management.allow_insecure_http` or
+`management.allow_unauthenticated`. See [radio authentication](MS_AUTHENTICATION.md).
 
 The host can advertise `_magentastation._tcp.local.` for Android/PC discovery.
 It publishes endpoint metadata only; existing TLS, token, authority and role

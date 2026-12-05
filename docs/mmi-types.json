@@ -226,6 +226,30 @@
       },
       "source": "bins/magentastation/src/host/service.rs"
     },
+    "radio.key.generate": {
+      "arguments": {
+        "ref": "GenerateRadioKeyArgs"
+      },
+      "source": "bins/magentastation/src/host/api.rs"
+    },
+    "radio.key.import": {
+      "arguments": {
+        "ref": "ImportRadioKeyArgs"
+      },
+      "source": "bins/magentastation/src/host/api.rs"
+    },
+    "radio.key.set_enabled": {
+      "arguments": {
+        "ref": "EnableRadioKeyArgs"
+      },
+      "source": "bins/magentastation/src/host/api.rs"
+    },
+    "radio.key.status": {
+      "arguments": {
+        "ref": "Empty"
+      },
+      "source": "bins/magentastation/src/host/api.rs"
+    },
     "radio.release": {
       "arguments": {
         "ref": "Empty"
@@ -3987,6 +4011,61 @@
       "source": "bins/magentastation/src/host/api.rs",
       "unknown_fields": "reject"
     },
+    "EnableRadioKeyArgs": {
+      "fields": [
+        {
+          "default": false,
+          "default_function": null,
+          "default_value": null,
+          "name": "scope",
+          "output_omission": null,
+          "request_omission": "required",
+          "type": {
+            "ref": "RadioKeyScope"
+          }
+        },
+        {
+          "default": false,
+          "default_function": null,
+          "default_value": null,
+          "name": "operation_id",
+          "output_omission": null,
+          "request_omission": "required",
+          "type": "string"
+        },
+        {
+          "default": false,
+          "default_function": null,
+          "default_value": null,
+          "name": "enabled",
+          "output_omission": null,
+          "request_omission": "required",
+          "type": "boolean"
+        },
+        {
+          "default": true,
+          "default_function": null,
+          "default_value": null,
+          "name": "acknowledge_network_key",
+          "output_omission": null,
+          "request_omission": "allowed",
+          "type": "boolean"
+        },
+        {
+          "default": true,
+          "default_function": null,
+          "default_value": null,
+          "name": "acknowledge_insecure_provisioning",
+          "output_omission": null,
+          "request_omission": "allowed",
+          "type": "boolean"
+        }
+      ],
+      "kind": "object",
+      "parameters": [],
+      "source": "bins/magentastation/src/host/api.rs",
+      "unknown_fields": "reject"
+    },
     "EncryptionFlag": {
       "kind": "enum",
       "source": "crates/tetra-saps/src/tncc/mod.rs",
@@ -4599,6 +4678,52 @@
       "source": "crates/tetra-station/src/model.rs",
       "unknown_fields": "reject"
     },
+    "GenerateRadioKeyArgs": {
+      "fields": [
+        {
+          "default": false,
+          "default_function": null,
+          "default_value": null,
+          "name": "scope",
+          "output_omission": null,
+          "request_omission": "required",
+          "type": {
+            "ref": "RadioKeyScope"
+          }
+        },
+        {
+          "default": false,
+          "default_function": null,
+          "default_value": null,
+          "name": "operation_id",
+          "output_omission": null,
+          "request_omission": "required",
+          "type": "string"
+        },
+        {
+          "default": true,
+          "default_function": null,
+          "default_value": null,
+          "name": "acknowledge_replacement",
+          "output_omission": null,
+          "request_omission": "allowed",
+          "type": "boolean"
+        },
+        {
+          "default": true,
+          "default_function": null,
+          "default_value": null,
+          "name": "acknowledge_insecure_provisioning",
+          "output_omission": null,
+          "request_omission": "allowed",
+          "type": "boolean"
+        }
+      ],
+      "kind": "object",
+      "parameters": [],
+      "source": "bins/magentastation/src/host/api.rs",
+      "unknown_fields": "reject"
+    },
     "GroupIdentity": {
       "fields": [
         {
@@ -4970,6 +5095,61 @@
           "name": "HookOnHookOffSignallingOrCallAcceptanceSignalling"
         }
       ]
+    },
+    "ImportRadioKeyArgs": {
+      "fields": [
+        {
+          "default": false,
+          "default_function": null,
+          "default_value": null,
+          "name": "scope",
+          "output_omission": null,
+          "request_omission": "required",
+          "type": {
+            "ref": "RadioKeyScope"
+          }
+        },
+        {
+          "default": false,
+          "default_function": null,
+          "default_value": null,
+          "name": "operation_id",
+          "output_omission": null,
+          "request_omission": "required",
+          "type": "string"
+        },
+        {
+          "default": false,
+          "default_function": null,
+          "default_value": null,
+          "name": "key",
+          "output_omission": null,
+          "request_omission": "required",
+          "type": "string"
+        },
+        {
+          "default": true,
+          "default_function": null,
+          "default_value": null,
+          "name": "acknowledge_replacement",
+          "output_omission": null,
+          "request_omission": "allowed",
+          "type": "boolean"
+        },
+        {
+          "default": true,
+          "default_function": null,
+          "default_value": null,
+          "name": "acknowledge_insecure_provisioning",
+          "output_omission": null,
+          "request_omission": "allowed",
+          "type": "boolean"
+        }
+      ],
+      "kind": "object",
+      "parameters": [],
+      "source": "bins/magentastation/src/host/api.rs",
+      "unknown_fields": "reject"
     },
     "LegacyHints": {
       "fields": [
@@ -5719,6 +5899,74 @@
       "source": "crates/tetra-station/src/shared.rs",
       "unknown_fields": "ignore"
     },
+    "Metadata": {
+      "fields": [
+        {
+          "default": false,
+          "default_function": null,
+          "default_value": null,
+          "name": "format_version",
+          "output_omission": null,
+          "request_omission": "required",
+          "type": "u8"
+        },
+        {
+          "default": false,
+          "default_function": null,
+          "default_value": null,
+          "name": "generation",
+          "output_omission": null,
+          "request_omission": "required",
+          "type": "u64"
+        },
+        {
+          "default": false,
+          "default_function": null,
+          "default_value": null,
+          "name": "configured",
+          "output_omission": null,
+          "request_omission": "required",
+          "type": "boolean"
+        },
+        {
+          "default": false,
+          "default_function": null,
+          "default_value": null,
+          "name": "enabled",
+          "output_omission": null,
+          "request_omission": "required",
+          "type": "boolean"
+        },
+        {
+          "default": false,
+          "default_function": null,
+          "default_value": null,
+          "name": "last_operation",
+          "output_omission": null,
+          "request_omission": "allowed",
+          "type": {
+            "nullable": "string"
+          }
+        },
+        {
+          "default": false,
+          "default_function": null,
+          "default_value": null,
+          "name": "last_operation_kind",
+          "output_omission": null,
+          "request_omission": "allowed",
+          "type": {
+            "nullable": {
+              "ref": "Operation"
+            }
+          }
+        }
+      ],
+      "kind": "object",
+      "parameters": [],
+      "source": "crates/tetra-station/src/radio_key.rs",
+      "unknown_fields": "ignore"
+    },
     "MsRuntimeState": {
       "fields": [
         {
@@ -5920,6 +6168,34 @@
       "parameters": [],
       "source": "crates/tetra-station/src/model.rs",
       "unknown_fields": "reject"
+    },
+    "Operation": {
+      "kind": "enum",
+      "source": "crates/tetra-station/src/radio_key.rs",
+      "tag": null,
+      "unknown_fields": "ignore",
+      "variants": [
+        {
+          "fields": [],
+          "kind": "unit",
+          "name": "initialize"
+        },
+        {
+          "fields": [],
+          "kind": "unit",
+          "name": "import"
+        },
+        {
+          "fields": [],
+          "kind": "unit",
+          "name": "generate"
+        },
+        {
+          "fields": [],
+          "kind": "unit",
+          "name": "enable"
+        }
+      ]
     },
     "OperatorAction": {
       "kind": "enum",
@@ -6543,6 +6819,32 @@
       "kind": "object",
       "parameters": [],
       "source": "crates/tetra-station/src/model.rs",
+      "unknown_fields": "reject"
+    },
+    "RadioKeyScope": {
+      "fields": [
+        {
+          "default": false,
+          "default_function": null,
+          "default_value": null,
+          "name": "host_lifetime",
+          "output_omission": null,
+          "request_omission": "required",
+          "type": "string"
+        },
+        {
+          "default": false,
+          "default_function": null,
+          "default_value": null,
+          "name": "generation",
+          "output_omission": null,
+          "request_omission": "required",
+          "type": "u64"
+        }
+      ],
+      "kind": "object",
+      "parameters": [],
+      "source": "bins/magentastation/src/host/api.rs",
       "unknown_fields": "reject"
     },
     "ReadReceipt": {

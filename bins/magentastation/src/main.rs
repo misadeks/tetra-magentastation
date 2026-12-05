@@ -27,6 +27,9 @@ struct Args {
     /// Migrate a supported older station database offline, keeping a protected backup and receipt.
     #[arg(long, value_name = "HOST_TOML", conflicts_with_all = ["config", "engine", "convert_legacy"])]
     migrate_store: Option<PathBuf>,
+    /// Explicitly prepare disabled, unprovisioned radio-key storage without generating a key.
+    #[arg(long, value_name = "HOST_TOML", conflicts_with_all = ["config", "engine", "convert_legacy", "migrate_store"])]
+    initialize_radio_key_store: Option<PathBuf>,
 }
 
 fn main() {
@@ -40,6 +43,8 @@ fn main() {
         )
     } else if let Some(path) = args.migrate_store {
         host::migrate_store(&path)
+    } else if let Some(path) = args.initialize_radio_key_store {
+        host::initialize_radio_key_store(&path)
     } else if args.engine {
         host::engine::run()
     } else if let Some(path) = args.config {

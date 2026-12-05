@@ -88,6 +88,8 @@ export async function installStationFixture(page, name) {
     sequence: 0,
     storageFault: false, engineWarnings: [],
     allowInitialize: false, engineStopped: false,
+    keyAllowed: false, keyFailOnce: false, keyUnknownOnce: false,
+    keyRecord: { format_version: 1, generation: 1, configured: false, enabled: false, last_operation: null, last_operation_kind: null },
     contacts: new Map(fixtureContacts().map((record) => [record.contact.id, record])),
     contactVersion: 100, // Gaps catch clients that guess the next row version.
     contactScope: { store_id: "test-store", recovery_epoch: "test-epoch" },
@@ -140,6 +142,28 @@ export async function installStationFixture(page, name) {
           ? { code: "route_unavailable", message: "The active setup does not have this gateway." } : null;
       };
       switch (request.op) {
+        case "radio.key.status": result = {
+          configured_on_host: true, commissioning_allowed: fixture.keyAllowed, secure_commissioning: false,
+          engine_stopped: fixture.engineStopped, scope: { host_lifetime: "TEST_FIXTURE_NOT_RADIO", generation: fixture.keyRecord.generation },
+          identity: { issi: 100001, mcc: 901, mnc: 9999 }, record: fixture.keyRecord,
+          reason: fixture.keyAllowed ? null : "Key provisioning requires authenticated HTTPS or an explicit trusted-private-link host option.",
+        }; break;
+        case "radio.key.import":
+        case "radio.key.generate":
+        case "radio.key.set_enabled": {
+          if (!fixture.keyAllowed || !request.args.acknowledge_insecure_provisioning) { error("forbidden", "Synthetic commissioning blocked"); return; }
+          if (!fixture.engineStopped) { error("busy", "Synthetic engine not stopped"); return; }
+          if (fixture.keyFailOnce) { fixture.keyFailOnce = false; error("key_store_unavailable", "Synthetic key commit failed; current key unchanged"); return; }
+          if (request.args.scope.generation !== fixture.keyRecord.generation) { error("conflict", "Synthetic key version changed"); return; }
+          const enabled = request.op === "radio.key.set_enabled";
+          fixture.keyRecord = { ...fixture.keyRecord, generation: fixture.keyRecord.generation + 1,
+            configured: true, enabled: enabled && request.args.enabled, last_operation: request.args.operation_id,
+            last_operation_kind: enabled ? "enable" : request.op === "radio.key.generate" ? "generate" : "import" };
+          if (fixture.keyUnknownOnce) { fixture.keyUnknownOnce = false; error("key_commit_unknown", "Synthetic commit outcome unknown"); return; }
+          result = { saved: true, metadata: fixture.keyRecord, replayed: false, requires_engine_start: true };
+          if (request.op === "radio.key.generate") result.generated_key = "0123456789abcdef0123456789abcdef";
+          break;
+        }
         case "host.status": result = status(); break;
         case "host.health": result = fixtureHealth(); result.storage = status().storage; result.engine = status().engine; break;
         case "host.bootstrap": result = { schema_version: 1, bind: "127.0.0.1", port: 9100, editor_enabled: true, authentication_configured: true, tls_configured: false, hardware: fixtureStatus().hardware }; break;

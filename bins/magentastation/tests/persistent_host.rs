@@ -269,6 +269,13 @@ impl Client {
             thread::sleep(Duration::from_millis(10));
         }
     }
+    fn stopped(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.ok("host.status", json!({}))["engine"]["state"] != "stopped" {
+            assert!(Instant::now() < deadline, "engine did not stop");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
 }
 
 #[test]
@@ -313,6 +320,105 @@ fn radio_authentication_keys_are_host_only_and_bad_provisioning_keeps_management
         assert!(!saved["document"].to_string().contains("radio_authentication"));
         assert_eq!(client.ok("host.status", json!({}))["storage"]["state"], "ready");
     }
+}
+
+fn prepare_radio_key(directory: &Path, insecure: bool, initialize: bool) {
+    if initialize {
+        tetra_station::radio_key::initialize_disabled(&directory.join("radio-auth.key")).unwrap();
+    }
+    let path = directory.join("config.toml");
+    let mut config = fs::read_to_string(&path).unwrap();
+    config.push_str(&format!(
+        "\n[radio_authentication]\nkey_file=\"radio-auth.key\"\nissi=1000001\nmcc=901\nmnc=9999\nallow_insecure_provisioning={insecure}\n"
+    ));
+    fs::write(path, config).unwrap();
+}
+
+#[test]
+fn key_provisioning_blocks_http_by_default_and_requires_explicit_private_link_acknowledgement() {
+    for insecure in [false, true] {
+        let fixture = Fixture::start_prepared(
+            true,
+            false,
+            3000,
+            true,
+            |_| {},
+            |directory| prepare_radio_key(directory, insecure, true),
+        );
+        let mut client = fixture.connect(&["management"]);
+        client.ready();
+        let status = client.ok("radio.key.status", json!({}));
+        assert_eq!(status["commissioning_allowed"], insecure);
+        assert!(!status.to_string().contains("radio-auth.key"));
+        let args = json!({"scope":status["scope"],"operation_id":uuid::Uuid::new_v4(),"key":"0123456789abcdef0123456789abcdef"});
+        let rejected = client.call("radio.key.import", args.clone());
+        assert_eq!(
+            rejected["error"]["code"],
+            if insecure { "confirmation_required" } else { "forbidden" }
+        );
+        let mut controller = fixture.connect(&["controller"]);
+        assert_eq!(controller.call("radio.key.status", json!({}))["error"]["code"], "forbidden");
+        client.ok("engine.stop", json!({"allow_disruption":false}));
+        client.stopped();
+        if insecure {
+            let mut acknowledged = args.clone();
+            acknowledged["acknowledge_insecure_provisioning"] = json!(true);
+            let saved = client.ok("radio.key.import", acknowledged);
+            assert!(saved["saved"].as_bool().unwrap());
+            assert!(!saved.to_string().contains("0123456789abcdef"));
+            assert_eq!(saved["metadata"]["enabled"], false);
+        }
+        assert_eq!(client.ok("host.status", json!({}))["storage"]["state"], "ready");
+        assert!(
+            !client
+                .ok("maintenance.export", json!({"format":"station_json"}))
+                .to_string()
+                .contains("0123456789abcdef")
+        );
+    }
+}
+
+#[test]
+fn disabled_key_preparation_is_explicit_offline_and_never_overwrites_existing_storage() {
+    let mut fixture = Fixture::start_prepared(
+        true,
+        false,
+        3000,
+        true,
+        |_| {},
+        |directory| prepare_radio_key(directory, false, false),
+    );
+    let initialize = || {
+        Command::new(env!("CARGO_BIN_EXE_magentastation"))
+            .args(["--initialize-radio-key-store"])
+            .arg(fixture.directory.join("config.toml"))
+            .output()
+            .unwrap()
+    };
+    let rejected = initialize();
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("stop the host"));
+    assert!(!fixture.directory.join("radio-auth.key").exists());
+    fixture.stop_host();
+    let prepared = Command::new(env!("CARGO_BIN_EXE_magentastation"))
+        .arg("--initialize-radio-key-store")
+        .arg(fixture.directory.join("config.toml"))
+        .output()
+        .unwrap();
+    assert!(prepared.status.success(), "{}", String::from_utf8_lossy(&prepared.stderr));
+    let metadata: Value = serde_json::from_slice(&prepared.stdout).unwrap();
+    assert_eq!(metadata["configured"], false);
+    assert_eq!(metadata["enabled"], false);
+    let original = fs::read(fixture.directory.join("radio-auth.key")).unwrap();
+    let repeat = Command::new(env!("CARGO_BIN_EXE_magentastation"))
+        .arg("--initialize-radio-key-store")
+        .arg(fixture.directory.join("config.toml"))
+        .output()
+        .unwrap();
+    assert!(!repeat.status.success());
+    assert_eq!(fs::read(fixture.directory.join("radio-auth.key")).unwrap(), original);
+    fixture.restart_host();
+    fixture.connect(&["management"]).ready();
 }
 
 #[test]
@@ -1323,7 +1429,14 @@ fn host_diagnostics_explicit_init_and_authority_origin_gates() {
 
 #[test]
 fn tls_listener_requires_certificate_trust_and_uses_the_same_authenticated_api() {
-    let fixture = Fixture::start_options(true, true, 3000);
+    let fixture = Fixture::start_prepared(
+        true,
+        true,
+        3000,
+        true,
+        |_| {},
+        |directory| prepare_radio_key(directory, false, true),
+    );
     let certificate = fs::read(fixture.directory.join("certificate.pem")).unwrap();
     let certificate = rustls_pemfile::certs(&mut &certificate[..]).next().unwrap().unwrap();
     let connect = |trusted: bool| {
@@ -1380,6 +1493,62 @@ fn tls_listener_requires_certificate_trust_and_uses_the_same_authenticated_api()
             break;
         }
     }
+    let mut id = 1u64;
+    let mut call = |op: &str, args: Value| {
+        id += 1;
+        let request_id = id.to_string();
+        socket
+            .send(Message::Text(
+                json!({"type":"request","session":session,"id":request_id,"op":op,"args":args}).to_string(),
+            ))
+            .unwrap();
+        loop {
+            let frame = Client::read(&mut socket);
+            if frame["type"] == "response" && frame["id"] == request_id {
+                break frame;
+            }
+        }
+    };
+    let status = call("radio.key.status", json!({}))["result"].clone();
+    assert_eq!(status["secure_commissioning"], true);
+    let operation = uuid::Uuid::new_v4();
+    let args = json!({"scope":status["scope"],"operation_id":operation});
+    assert_eq!(call("radio.key.generate", args.clone())["error"]["code"], "busy");
+    assert!(call("engine.stop", json!({"allow_disruption":false})).get("error").is_none());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while call("host.status", json!({}))["result"]["engine"]["state"] != "stopped" {
+        assert!(Instant::now() < deadline, "TLS test engine did not stop");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let generated = call("radio.key.generate", args.clone());
+    let key = generated["result"]["generated_key"].as_str().unwrap();
+    assert_eq!(key.len(), 32);
+    assert!(key.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert_eq!(generated["result"]["metadata"]["enabled"], false);
+    let replay = call("radio.key.generate", args);
+    assert_eq!(replay["result"]["replayed"], true);
+    assert!(replay["result"]["generated_key"].is_null());
+    assert!(!call("radio.key.status", json!({})).to_string().contains(key));
+    let current = call("radio.key.status", json!({}))["result"].clone();
+    let mut enable = json!({"scope":current["scope"],"operation_id":uuid::Uuid::new_v4(),"enabled":true});
+    assert_eq!(
+        call("radio.key.set_enabled", enable.clone())["error"]["code"],
+        "confirmation_required"
+    );
+    enable["acknowledge_network_key"] = json!(true);
+    assert_eq!(call("radio.key.set_enabled", enable)["result"]["metadata"]["enabled"], true);
+    assert_eq!(
+        call(
+            "radio.key.generate",
+            json!({"scope":current["scope"],"operation_id":uuid::Uuid::new_v4(),"acknowledge_replacement":true})
+        )["error"]["code"],
+        "conflict"
+    );
+    assert!(!call("config.read", json!({})).to_string().contains(key));
+    assert_eq!(call("host.status", json!({}))["result"]["engine"]["state"], "stopped");
+    fs::write(fixture.directory.join("radio-auth.key"), b"damaged").unwrap();
+    assert_eq!(call("radio.key.status", json!({}))["error"]["code"], "key_store_invalid");
+    assert_eq!(call("host.status", json!({}))["result"]["storage"]["state"], "ready");
 }
 
 #[test]

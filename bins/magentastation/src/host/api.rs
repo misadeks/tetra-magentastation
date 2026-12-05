@@ -84,7 +84,151 @@ struct ApplyArgs {
     allow_disruption: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RadioKeyScope {
+    host_lifetime: String,
+    generation: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportRadioKeyArgs {
+    scope: RadioKeyScope,
+    operation_id: String,
+    key: String,
+    #[serde(default)]
+    acknowledge_replacement: bool,
+    #[serde(default)]
+    acknowledge_insecure_provisioning: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GenerateRadioKeyArgs {
+    scope: RadioKeyScope,
+    operation_id: String,
+    #[serde(default)]
+    acknowledge_replacement: bool,
+    #[serde(default)]
+    acknowledge_insecure_provisioning: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnableRadioKeyArgs {
+    scope: RadioKeyScope,
+    operation_id: String,
+    enabled: bool,
+    #[serde(default)]
+    acknowledge_network_key: bool,
+    #[serde(default)]
+    acknowledge_insecure_provisioning: bool,
+}
+
+fn radio_key_error(error: tetra_station::radio_key::KeyError) -> ApiError {
+    use tetra_station::radio_key::KeyError;
+    let code = match error {
+        KeyError::Conflict => "conflict",
+        KeyError::Busy => "busy",
+        KeyError::InvalidKey => "invalid_request",
+        KeyError::CommitUncertain => "key_commit_unknown",
+        KeyError::InvalidRecord => "key_store_invalid",
+        KeyError::NotConfigured => "key_not_configured",
+        KeyError::AlreadyExists => "conflict",
+        KeyError::Io(_) => "key_store_unavailable",
+        KeyError::PendingFile => "key_store_recovery_required",
+    };
+    ApiError::new(code, error.to_string())
+}
+
 impl Worker {
+    fn key_configuration(&self) -> Result<&tetra_station::bootstrap::RadioAuthenticationConfig, ApiError> {
+        self.config.radio_authentication.as_ref().ok_or_else(|| {
+            ApiError::new(
+                "key_storage_not_configured",
+                "radio-key storage must be configured locally on the host",
+            )
+        })
+    }
+
+    fn secure_key_commissioning(&self) -> bool {
+        self.config.management.tls.is_some() && self.config.management.token_file.is_some() && !self.config.management.allow_unauthenticated
+    }
+
+    fn radio_key_status(&self) -> ApiResult {
+        let Some(authentication) = &self.config.radio_authentication else {
+            return Ok(json!({"configured_on_host":false,"commissioning_allowed":false,
+                "reason":"Radio-key storage must be configured locally on the host."}));
+        };
+        let metadata = tetra_station::radio_key::metadata(&authentication.key_file).map_err(radio_key_error)?;
+        let secure = self.secure_key_commissioning();
+        let allowed = secure || authentication.allow_insecure_provisioning;
+        let engine = self.service.supervisor.snapshot();
+        Ok(json!({
+            "configured_on_host":true,
+            "scope":{"host_lifetime":self.service.lifetime,"generation":metadata.generation},
+            "identity":{"issi":authentication.issi,"mcc":authentication.mcc,"mnc":authentication.mnc},
+            "record":metadata,"commissioning_allowed":allowed,"secure_commissioning":secure,
+            "engine_stopped":engine.state == "stopped",
+            "reason":if allowed { None } else { Some("Key provisioning requires authenticated HTTPS or an explicit trusted-private-link host option.") }
+        }))
+    }
+
+    fn key_commissioning_guard(&self, scope: &RadioKeyScope, acknowledge_insecure: bool) -> Result<(), ApiError> {
+        let authentication = self.key_configuration()?;
+        if scope.host_lifetime != self.service.lifetime {
+            return Err(ApiError::new("conflict", "host changed; reload radio-key status before writing"));
+        }
+        if !self.secure_key_commissioning() {
+            if !authentication.allow_insecure_provisioning {
+                return Err(ApiError::new(
+                    "forbidden",
+                    "key provisioning requires authenticated HTTPS or explicit trusted-private-link commissioning",
+                ));
+            }
+            if !acknowledge_insecure {
+                return Err(ApiError::new(
+                    "confirmation_required",
+                    "this connection can expose keys or permit unauthorized replacement; explicitly confirm the trusted private link",
+                ));
+            }
+        }
+        let engine = self.service.supervisor.snapshot();
+        if engine.state != "stopped" {
+            return Err(ApiError::new(
+                "busy",
+                "stop the radio engine safely before changing its authentication key",
+            ));
+        }
+        let selected = self.store()?.heads().map_err(storage_error)?.boot_selected;
+        let document = self.store()?.read_revision(&selected).map_err(storage_error)?;
+        let home = document
+            .codeplug
+            .networks
+            .iter()
+            .find(|network| network.id == document.codeplug.home_network)
+            .ok_or_else(|| ApiError::new("validation_failed", "authentication home network is missing"))?;
+        if document.subscriber.issi != authentication.issi || home.mcc != authentication.mcc || home.mnc != authentication.mnc {
+            return Err(ApiError::new(
+                "validation_failed",
+                "radio-key storage is bound to a different boot-selected ITSI",
+            ));
+        }
+        Ok(())
+    }
+
+    fn key_operation_id(id: &str) -> Result<uuid::Uuid, ApiError> {
+        let operation = uuid::Uuid::parse_str(id).map_err(|_| ApiError::new("invalid_request", "key operation ID must be a UUID"))?;
+        if operation.is_nil() {
+            return Err(ApiError::new("invalid_request", "key operation ID must not be nil"));
+        }
+        Ok(operation)
+    }
+
+    fn key_changed(&self, metadata: &tetra_station::radio_key::Metadata) {
+        self.service.broadcast("radio.key.changed", json!({"metadata":metadata}));
+    }
     pub fn spawn(
         config: HostConfig,
         service: Service,
@@ -700,6 +844,99 @@ impl Worker {
             self.require_headroom(4 * 1024 * 1024)?;
         }
         match op {
+            "radio.key.status" => {
+                let _: Empty = decode(args)?;
+                self.radio_key_status()
+            }
+            "radio.key.import" => {
+                let args: ImportRadioKeyArgs = decode(args)?;
+                let key = tetra_station::radio_key::KeyInput::from_hex(args.key).map_err(radio_key_error)?;
+                self.key_commissioning_guard(&args.scope, args.acknowledge_insecure_provisioning)?;
+                let operation = Self::key_operation_id(&args.operation_id)?;
+                let path = &self.key_configuration()?.key_file;
+                let current = tetra_station::radio_key::metadata(path).map_err(radio_key_error)?;
+                if current.configured
+                    && !args.acknowledge_replacement
+                    && current.last_operation.as_deref() != Some(operation.to_string().as_str())
+                {
+                    return Err(ApiError::new(
+                        "confirmation_required",
+                        "replacing a radio key requires explicit acknowledgement and coordination with the network",
+                    ));
+                }
+                let result = tetra_station::radio_key::provision(
+                    path,
+                    args.scope.generation,
+                    operation,
+                    tetra_station::radio_key::Operation::Import,
+                    &key,
+                )
+                .map_err(radio_key_error)?;
+                self.key_changed(&result.metadata);
+                Ok(json!({"saved":true,"metadata":result.metadata,"replayed":result.replayed,"requires_engine_start":true}))
+            }
+            "radio.key.generate" => {
+                let args: GenerateRadioKeyArgs = decode(args)?;
+                self.key_commissioning_guard(&args.scope, args.acknowledge_insecure_provisioning)?;
+                let operation = Self::key_operation_id(&args.operation_id)?;
+                let path = &self.key_configuration()?.key_file;
+                let current = tetra_station::radio_key::metadata(path).map_err(radio_key_error)?;
+                if current.last_operation.as_deref() == Some(operation.to_string().as_str())
+                    && current.last_operation_kind == Some(tetra_station::radio_key::Operation::Generate)
+                {
+                    let metadata = tetra_station::radio_key::confirm_generation_replay(path, operation).map_err(radio_key_error)?;
+                    return Ok(json!({"saved":true,"metadata":metadata,"replayed":true,"generated_key":null,
+                        "key_can_be_read_back":false,"requires_engine_start":true}));
+                }
+                if current.configured
+                    && !args.acknowledge_replacement
+                    && current.last_operation.as_deref() != Some(operation.to_string().as_str())
+                {
+                    return Err(ApiError::new(
+                        "confirmation_required",
+                        "generation replaces the current key; coordinate the replacement with the network",
+                    ));
+                }
+                use rand::TryRngCore;
+                let mut bytes = [0u8; 16];
+                let generated = rand::rngs::OsRng.try_fill_bytes(&mut bytes);
+                let key = tetra_station::radio_key::KeyInput::from_bytes(&mut bytes);
+                generated.map_err(|_| ApiError::new("entropy_unavailable", "secure radio-key generation is unavailable"))?;
+                let result = tetra_station::radio_key::provision(
+                    path,
+                    args.scope.generation,
+                    operation,
+                    tetra_station::radio_key::Operation::Generate,
+                    &key,
+                )
+                .map_err(radio_key_error)?;
+                self.key_changed(&result.metadata);
+                let shown = if result.replayed { None } else { Some(key.display_once()) };
+                Ok(
+                    json!({"saved":true,"metadata":result.metadata,"replayed":result.replayed,"generated_key":shown,
+                    "key_can_be_read_back":false,"requires_engine_start":true}),
+                )
+            }
+            "radio.key.set_enabled" => {
+                let args: EnableRadioKeyArgs = decode(args)?;
+                self.key_commissioning_guard(&args.scope, args.acknowledge_insecure_provisioning)?;
+                if args.enabled && !args.acknowledge_network_key {
+                    return Err(ApiError::new(
+                        "confirmation_required",
+                        "confirm that the matching key is provisioned in the SwMI before enabling authentication",
+                    ));
+                }
+                let operation = Self::key_operation_id(&args.operation_id)?;
+                let metadata = tetra_station::radio_key::set_enabled(
+                    &self.key_configuration()?.key_file,
+                    args.scope.generation,
+                    operation,
+                    args.enabled,
+                )
+                .map_err(radio_key_error)?;
+                self.key_changed(&metadata);
+                Ok(json!({"saved":true,"metadata":metadata,"requires_engine_start":true}))
+            }
             "config.read" => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
