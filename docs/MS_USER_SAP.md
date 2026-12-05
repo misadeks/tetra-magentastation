@@ -334,8 +334,10 @@ options must not be inferred from the complete ETSI parameter tables.
 Supplementary services are not exposed as an operational application SAP.
 [`SsMsSubentity`](../crates/tetra-entities/src/cmce/subentities/ss_ms.rs)
 explicitly reports unsupported `D-FACILITY` processing rather than simulating a
-successful supplementary service. Packet-data service, direct mode, authentication,
-OTAR and air-interface encryption are also outside the implemented runtime
+successful supplementary service. [Class-1 TAA1 authentication](MS_AUTHENTICATION.md)
+is handled automatically by MM when the host has a privately provisioned key;
+it does not expose security keys through this user SAP. Packet-data service,
+direct mode, TAA2, OTAR and air-interface encryption are outside the implemented runtime
 capabilities. See [MS architecture and limits](MS_MODE.md).
 
 ## Implementation-defined protocol

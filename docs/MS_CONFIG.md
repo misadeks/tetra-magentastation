@@ -73,6 +73,10 @@ without a credential only when it is explicitly false. Native clients can
 omit `hello.token` or send null in this mode. Normal token login is unchanged
 when the option is false. This does not change SSH authentication.
 
+Radio authentication is configured separately in the optional
+`[radio_authentication]` host section. Its private key-file reference is not
+part of the codeplug or management login. See [radio authentication](MS_AUTHENTICATION.md).
+
 The host can advertise `_magentastation._tcp.local.` for Android/PC discovery.
 It publishes endpoint metadata only; existing TLS, token, authority and role
 checks still apply. See [mDNS discovery](MS_DISCOVERY.md).

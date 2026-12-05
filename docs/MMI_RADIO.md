@@ -457,6 +457,10 @@ create such capabilities. The separate `tetra-saps` TNMM test placeholders
 `TnmmTestDemand` (`issi: u32`) and `TnmmTestResponse` (`issi: u32`, `data: u32`)
 have no JSON serialization or public command/event variant.
 
+The optional [class-1 TAA1 authentication procedure](MS_AUTHENTICATION.md) runs
+inside MM using a host-provisioned key. It does not add a key-reading or
+key-setting operation to this MMI protocol or change management login.
+
 ## 7. TNCC field definitions
 
 TNCC controls calls. None of these primitive objects contains a

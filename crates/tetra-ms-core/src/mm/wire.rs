@@ -7,10 +7,12 @@ use super::{
 use tetra_ms_types::bits::{BitError, BitView, MAX_PDU_BITS, PackedBits};
 
 pub(super) enum Downlink<'a> {
+    Authentication(super::authentication::Message),
     Accept {
         temporary: bool,
         groups: Option<GroupElements<'a>>,
         default_group_lifetime: u8,
+        authentication: Option<super::authentication::Message>,
     },
     Command {
         report: bool,
@@ -157,13 +159,17 @@ impl<'a> Reader<'a> {
 pub(super) fn decode(bits: BitView<'_>) -> Result<Downlink<'_>, Error> {
     let mut r = Reader::new(bits);
     match r.read(4)? as u8 {
+        1 => Ok(Downlink::Authentication(super::authentication::decode(bits)?)),
         5 => {
             let temporary = r.read(3)? == 1;
             let obit = r.read(1)? != 0;
             for width in [24, 24, 16, 14, 6] {
                 r.type2(obit, width)?;
             }
-            r.generic(obit, 2, true)?;
+            let security = r
+                .element(obit, 2)?
+                .map(|element| super::authentication::registration_result(element.bits, true))
+                .transpose()?;
             r.generic(obit, 3, false)?;
             let groups = if let Some(mut item) = r.element(obit, 5)? {
                 item.skip(2)?;
@@ -187,7 +193,13 @@ pub(super) fn decode(bits: BitView<'_>) -> Result<Downlink<'_>, Error> {
                 }
                 None => 0,
             };
-            r.generic(obit, 10, false)?;
+            let authentication = r
+                .element(obit, 10)?
+                .map(|element| super::authentication::registration_result(element.bits, false))
+                .transpose()?;
+            if authentication.is_some() && security.is_some() {
+                return Err(Error::InvalidPdu);
+            }
             r.generic(obit, 12, true)?;
             r.generic(obit, 13, false)?;
             r.generic(obit, 15, false)?;
@@ -196,6 +208,7 @@ pub(super) fn decode(bits: BitView<'_>) -> Result<Downlink<'_>, Error> {
                 temporary,
                 groups,
                 default_group_lifetime,
+                authentication: authentication.or(security),
             })
         }
         6 | 7 => {

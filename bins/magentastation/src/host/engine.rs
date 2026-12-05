@@ -595,6 +595,7 @@ pub fn run() -> Result<(), String> {
         intent,
         identity,
         logging,
+        radio_authentication,
     } = ipc::read(&mut stream, &fence).map_err(|e| e.to_string())?
     else {
         return Err("engine initialization required".into());
@@ -621,6 +622,32 @@ pub fn run() -> Result<(), String> {
     let mut config = SharedConfig::from_parts(config, None)
         .with_network_duplex_policies(policies)?
         .with_frequency_limits(frequency_limits.0, frequency_limits.1)?;
+    if let Some(authentication) = radio_authentication {
+        let identity = config.config();
+        if identity.ms.as_ref().is_none_or(|ms| ms.issi != authentication.issi)
+            || identity.net.mcc != authentication.mcc
+            || identity.net.mnc != authentication.mnc
+        {
+            return Err("radio authentication key is bound to a different ITSI".into());
+        }
+        use std::io::Read;
+        let mut file = std::fs::File::open(&authentication.key_file).map_err(|_| "radio authentication key file is unavailable")?;
+        let metadata = file
+            .metadata()
+            .map_err(|_| "radio authentication key file metadata is unavailable")?;
+        if !metadata.is_file() || metadata.len() != 16 {
+            return Err("radio authentication requires a regular file with exactly 16 binary key bytes".into());
+        }
+        let mut key = [0u8; 16];
+        let read = file.read_exact(&mut key);
+        let key = tetra_config::magentastation::config::RadioAuthentication::from_key_bytes(&mut key, authentication.authenticate_network);
+        read.map_err(|_| "radio authentication requires a 16-byte TAA1 key")?;
+        let mut extra = [0u8; 1];
+        if file.read(&mut extra).map_err(|_| "radio authentication key file cannot be read")? != 0 {
+            return Err("radio authentication requires exactly 16 binary key bytes".into());
+        }
+        config = config.with_radio_authentication(key);
+    }
     let _logs = super::logging::initialize(&logging, "radio.log")?;
     let running = Arc::new(AtomicBool::new(true));
     let signal = running.clone();

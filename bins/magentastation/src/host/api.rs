@@ -302,6 +302,20 @@ impl Worker {
         let mut effective = tetra_station::materialize_with_intent(&document, &self.target, device, &startup).map_err(storage_error)?;
         warnings.append(&mut effective.warnings);
         let intent = runtime_intent(&document, &effective.startup_operator, self.target.max_initial_groups)?;
+        if let Some(authentication) = &self.config.radio_authentication {
+            let home = document
+                .codeplug
+                .networks
+                .iter()
+                .find(|network| network.id == document.codeplug.home_network)
+                .ok_or_else(|| ApiError::new("validation_failed", "authentication home network is missing"))?;
+            if authentication.issi != document.subscriber.issi || authentication.mcc != home.mcc || authentication.mnc != home.mnc {
+                return Err(ApiError::new(
+                    "validation_failed",
+                    "radio authentication key is bound to a different ITSI",
+                ));
+            }
+        }
         Ok((
             Target {
                 revision: serde_json::to_value(revision).map_err(|_| ApiError::new("internal", "cannot encode revision"))?,
@@ -312,6 +326,7 @@ impl Worker {
                 warnings,
                 operation_id,
                 intent: Some(intent),
+                radio_authentication: self.config.radio_authentication.clone(),
             },
             effective.startup_operator,
         ))

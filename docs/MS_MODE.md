@@ -92,7 +92,7 @@ tests do not qualify RF timing or interoperability.
 | MAC | AACH/SYSINFO/RESOURCE/FRAG/END receive, identity filtering, access and fragmentation | No encrypted fragments or full extended allocations; bounded queues |
 | LLC | Basic-link sequencing, acknowledgements, FCS and retries | Duplicate downlink delivery remains possible; an outbound FCS flag does not append an FCS |
 | MLE | Ordered initial selection, manual survey/camp, suitability, BREAK/REOPEN and routing | No full neighbour handover or strongest-cell ranking |
-| MM | ITSI attach, retry/reject, group affiliation, detach and supported location updates | No alias adoption, authentication/OTAR, energy economy or enable/disable |
+| MM | ITSI attach, retry/reject, group affiliation, detach, supported location updates and optional class-1 TAA1 authentication | No alias adoption, TAA2/OTAR, energy economy or enable/disable |
 | CMCE | Group/individual/duplex calls, floor control, restoration, DTMF and call arbitration | No full supplementary-service implementation |
 | SDS | Data/status and supported SDS-TL handling | No concatenated messages; durable result limits below |
 | Speech | Downlink bits/BFI and grant-checked uplink bits | No in-stack ACELP codec or audio device |

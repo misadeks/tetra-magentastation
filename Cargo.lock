@@ -1750,7 +1750,9 @@ dependencies = [
 name = "tetra-ms-core"
 version = "0.5.9"
 dependencies = [
+ "subtle",
  "tetra-ms-types",
+ "zeroize",
 ]
 
 [[package]]

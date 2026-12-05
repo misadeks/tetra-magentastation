@@ -272,6 +272,50 @@ impl Client {
 }
 
 #[test]
+fn radio_authentication_keys_are_host_only_and_bad_provisioning_keeps_management_available() {
+    for (length, binding) in [
+        (Some(16), 1000001),
+        (Some(15), 1000001),
+        (Some(17), 1000001),
+        (None, 1000001),
+        (Some(16), 1000002),
+    ] {
+        let fixture = Fixture::start_prepared(
+            true,
+            false,
+            3000,
+            true,
+            |_| {},
+            |directory| {
+                if let Some(length) = length {
+                    fs::write(directory.join("radio-auth.key"), vec![0x35; length]).unwrap();
+                }
+                let path = directory.join("config.toml");
+                let mut config = fs::read_to_string(&path).unwrap();
+                config.push_str(&format!(
+                    "\n[radio_authentication]\nkey_file=\"radio-auth.key\"\nissi={binding}\nmcc=901\nmnc=9999\n"
+                ));
+                fs::write(path, config).unwrap();
+            },
+        );
+        let mut client = fixture.connect(&["management"]);
+        if length == Some(16) && binding == 1000001 {
+            client.ready();
+        } else {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while client.ok("host.status", json!({}))["engine"]["state"] != "fault" {
+                assert!(Instant::now() < deadline, "invalid authentication configuration did not fault");
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+        let saved = client.ok("config.read", json!({}));
+        assert!(!saved.to_string().contains("radio-auth.key"));
+        assert!(!saved["document"].to_string().contains("radio_authentication"));
+        assert_eq!(client.ok("host.status", json!({}))["storage"]["state"], "ready");
+    }
+}
+
+#[test]
 fn explicit_unauthenticated_access_keeps_roles_leases_and_header_checks() {
     let fixture = Fixture::start_prepared(
         true,

@@ -44,6 +44,8 @@ pub struct MmMs {
     telemetry: Option<TelemetrySink>,
     control: Option<ControlEndpoint>,
     core: MmCore,
+    authentication: tetra_ms_core::mm::authentication::State,
+    authentication_reselection: Option<AuthenticationReselection>,
     detach_reporter: Option<TxReporter>,
     serving_rssi_dbfs: Option<f32>,
     mgmt_ctx: Option<ManagementContext>,
@@ -55,6 +57,12 @@ pub struct MmMs {
     camp_force_register: bool,
     pending_scan_after_detach: bool,
     last_tick: Option<TdmaTime>,
+}
+
+struct AuthenticationReselection {
+    cell: CellId,
+    reporter: TxReporter,
+    remaining: u32,
 }
 
 impl core::ops::Deref for MmMs {
@@ -138,6 +146,8 @@ impl MmMs {
             telemetry,
             control,
             core,
+            authentication: tetra_ms_core::mm::authentication::State::new(),
+            authentication_reselection: None,
             detach_reporter: None,
             serving_rssi_dbfs: None,
             mgmt_ctx: None,
@@ -161,11 +171,24 @@ impl MmMs {
             MmError::AlreadyRegistered => "already registered".to_string(),
             MmError::Detaching => "de-registration in progress".to_string(),
             MmError::LeftSystem => "MS left the system (N351); registration requires a restart".to_string(),
+            MmError::AuthenticationPending => "radio authentication has not completed successfully".to_string(),
+            MmError::EntropyUnavailable => "radio authentication has no secure random challenge source".to_string(),
+            MmError::UnsupportedSecurityElement => "requested security data is not supported in clear-mode authentication".to_string(),
             other => format!("portable MM rejected operation: {other:?}"),
         }
     }
 
     fn core_event(&mut self, queue: &mut MessageQueue, event: MmEvent<'_>) -> Result<(), MmError> {
+        if let Some(pending) = &self.authentication_reselection {
+            match event {
+                MmEvent::Activate { cell, .. } if cell != pending.cell => self.authentication_reselection = None,
+                MmEvent::LinkBreak => self.authentication_reselection = None,
+                MmEvent::Register => return Err(MmError::AuthenticationPending),
+                MmEvent::Downlink(bits) if matches!(bits.read(0, 4), Ok(1 | 5 | 6)) => return Err(MmError::AuthenticationPending),
+                _ => {}
+            }
+        }
+        let previous_authentication = self.authentication.status();
         let registration = self
             .config
             .config()
@@ -174,7 +197,37 @@ impl MmMs {
             .expect("MS config section required in MS mode")
             .registration
             .to_core()?;
-        let result = self.core.handle_with_registration(event, &registration);
+        let authentication = self.config.radio_authentication();
+        let mut nonce = [0u8; 10];
+        if authentication
+            .as_ref()
+            .is_some_and(|authentication| authentication.authenticate_network)
+            && self.core.authentication_nonce_needed(event, &self.authentication)
+        {
+            use rand::TryRngCore;
+            rand::rngs::OsRng.try_fill_bytes(&mut nonce).map_err(|error| {
+                tracing::error!("MM authentication entropy unavailable: {error}");
+                MmError::EntropyUnavailable
+            })?;
+        }
+        let context = authentication
+            .as_ref()
+            .map(|authentication| tetra_ms_core::mm::authentication::Context {
+                key: &authentication.key,
+                nonce,
+                authenticate_network: authentication.authenticate_network,
+            });
+        let result = self
+            .core
+            .handle_with_authentication(event, &registration, &mut self.authentication, context);
+        if self.authentication.status() != previous_authentication {
+            let status = self.authentication.status();
+            if let Some(failure) = status.failure {
+                tracing::warn!("MM authentication failed: {failure:?}");
+            } else {
+                tracing::debug!("MM authentication status: {status:?}");
+            }
+        }
         if let Err(error) = &result {
             tracing::warn!("MM: portable event rejected: {:?}", error);
         }
@@ -196,7 +249,18 @@ impl MmMs {
                         pos += u16::from(width);
                     }
                     buffer.seek(0);
-                    let reporter = if detach_receipt {
+                    let reporter = if sdu.view().read(0, 6) == Ok(2)
+                        && sdu.view().read(6, 1) == Ok(0)
+                        && let Some(cell) = self.current_cell
+                    {
+                        let reporter = TxReporter::new();
+                        self.authentication_reselection = Some(AuthenticationReselection {
+                            cell,
+                            reporter: reporter.clone(),
+                            remaining: tetra_ms_core::mm::authentication::T354_SLOTS,
+                        });
+                        Some(reporter)
+                    } else if detach_receipt {
                         let reporter = TxReporter::new();
                         self.detach_reporter = Some(reporter.clone());
                         Some(reporter)
@@ -230,7 +294,21 @@ impl MmMs {
                 }),
                 MmAction::RegistrationSuccess { attached } => self.emit_registration_success(&attached),
                 MmAction::RegistrationFailure { cause } => {
-                    self.emit_registration_failure(cause.and_then(|cause| RejectCause::try_from(u64::from(cause)).ok()))
+                    self.emit_registration_failure(cause.and_then(|cause| RejectCause::try_from(u64::from(cause)).ok()));
+                    if cause == Some(19)
+                        && matches!(
+                            self.authentication.status().failure,
+                            Some(
+                                tetra_ms_core::mm::authentication::Failure::InvalidResponse
+                                    | tetra_ms_core::mm::authentication::Failure::Rejected
+                                    | tetra_ms_core::mm::authentication::Failure::MutualUnavailable
+                            )
+                        )
+                        && let Some(cell) = self.current_cell
+                        && self.authentication_reselection.is_none()
+                    {
+                        self.reject_authenticated_cell(queue, cell);
+                    }
                 }
                 MmAction::Identities { attached, detached } => {
                     queue.push_back(SapMsg {
@@ -269,6 +347,17 @@ impl MmMs {
         result
     }
 
+    fn reject_authenticated_cell(&self, queue: &mut MessageQueue, cell: CellId) {
+        self.send_lmm_to_mle(
+            queue,
+            SapMsgInner::LmmMleUpdateReq(tetra_saps::lmm::LmmMleUpdateReq {
+                mcc: cell.mcc,
+                mnc: cell.mnc,
+                ra: cell.la,
+                registration_result: tetra_saps::lmm::LmmRegistrationResult::LaRejection,
+            }),
+        );
+    }
     /// Install the Plane B management context (**NON-STANDARD**): the config
     /// file path to persist `SetConfig` writes to, plus the shared restart /
     /// running flags `main` uses to drive a controlled restart on `ApplyConfig`.
@@ -1876,6 +1965,8 @@ impl TetraEntityTrait for MmMs {
             return;
         }
         self.config = config;
+        self.authentication = tetra_ms_core::mm::authentication::State::new();
+        self.authentication_reselection = None;
     }
 
     /// Service the offline-serviceable management subset (config read/staging +
@@ -1909,6 +2000,19 @@ impl TetraEntityTrait for MmMs {
             })
             .unwrap_or(TransferState::Pending);
         self.advance_time(queue, elapsed, detach_transfer);
+        if let Some(pending) = &mut self.authentication_reselection {
+            pending.remaining = pending.remaining.saturating_sub(elapsed);
+            if pending.reporter.get_state() != TxState::Pending || pending.remaining == 0 {
+                let pending = self
+                    .authentication_reselection
+                    .take()
+                    .expect("checked pending authentication handoff");
+                if matches!(pending.reporter.get_state(), TxState::Pending | TxState::Discarded | TxState::Lost) {
+                    tracing::warn!("MM: negative authentication result was not confirmed transmitted; rejecting the cell");
+                }
+                self.reject_authenticated_cell(queue, pending.cell);
+            }
+        }
     }
 
     fn rx_prim(&mut self, queue: &mut MessageQueue, message: SapMsg) {
@@ -2094,6 +2198,97 @@ attach_groups = []
     fn ms_mm() -> MmMs {
         let cfg = from_toml_str(MS_TOML).expect("valid MS test config");
         MmMs::new(SharedConfig::from_parts(cfg, None), None, None)
+    }
+
+    #[test]
+    fn authentication_failure_sends_negative_result_before_reselecting() {
+        let config = from_toml_str(
+            r#"
+config_version = "0.7"
+stack_mode = "Ms"
+[phy_io]
+backend = "None"
+[net_info]
+mcc = 901
+mnc = 9999
+[ms]
+issi = 1000001
+"#,
+        )
+        .unwrap();
+        let mut bytes = [
+            0x77, 0xe7, 0x9f, 0xee, 0x7f, 0xc6, 0x54, 0xdc, 0x65, 0x44, 0x64, 0x4f, 0xdf, 0x47, 0x68, 0x15,
+        ];
+        let config = SharedConfig::from_parts(config, None).with_radio_authentication(
+            tetra_config::magentastation::config::RadioAuthentication::from_key_bytes(&mut bytes, true),
+        );
+        let credentials = config.radio_authentication().unwrap();
+        let mut mm = MmMs::new(config, None, None);
+        let cell = CellId {
+            mcc: 901,
+            mnc: 9999,
+            la: 1,
+        };
+        mm.core
+            .handle_with_authentication(
+                MmEvent::Activate {
+                    cell,
+                    registration_required: true,
+                    system_wide_services: true,
+                    force_register: false,
+                },
+                &Default::default(),
+                &mut mm.authentication,
+                Some(tetra_ms_core::mm::authentication::Context {
+                    key: &credentials.key,
+                    nonce: [0; 10],
+                    authenticate_network: true,
+                }),
+            )
+            .unwrap();
+        let mut queue = MessageQueue::new();
+        mm.core_event(
+            &mut queue,
+            MmEvent::Tick {
+                elapsed_slots: 0,
+                detach_transfer: TransferState::Pending,
+            },
+        )
+        .unwrap();
+        let SapMsgInner::LmmMleUnitdataReq(mut registration) = queue.pop_front().unwrap().msg else {
+            panic!("registration")
+        };
+        assert!(
+            ULocationUpdateDemand::from_bitbuf(&mut registration.sdu)
+                .unwrap()
+                .class_of_ms
+                .unwrap()
+                .authentication
+        );
+        queue = MessageQueue::new();
+        let mut bits = tetra_ms_core::types::PackedBits::new();
+        bits.push(6, 5).unwrap();
+        for _ in 0..10 {
+            bits.push(8, 0).unwrap();
+        }
+        bits.push(32, 0).unwrap();
+        bits.push(1, 0).unwrap();
+        bits.push(1, 0).unwrap();
+        mm.core_event(&mut queue, MmEvent::Downlink(bits.view())).unwrap();
+        assert!(!queue.iter().any(|message| matches!(message.msg, SapMsgInner::LmmMleUpdateReq(_))));
+        let SapMsgInner::LmmMleUnitdataReq(negative) = queue.pop_front().unwrap().msg else {
+            panic!("authentication result")
+        };
+        let reporter = negative.tx_reporter.unwrap();
+        mm.tick_start(&mut queue, TdmaTime::default());
+        assert!(!queue.iter().any(|message| matches!(message.msg, SapMsgInner::LmmMleUpdateReq(_))));
+        reporter.mark_transmitted();
+        mm.tick_start(&mut queue, TdmaTime::from_int(1));
+        let SapMsgInner::LmmMleUpdateReq(update) = queue.pop_front().unwrap().msg else {
+            panic!("reselection")
+        };
+        assert_eq!((update.mcc, update.mnc, update.ra), (cell.mcc, cell.mnc, cell.la));
+        assert_eq!(update.registration_result, tetra_saps::lmm::LmmRegistrationResult::LaRejection);
     }
 
     #[test]

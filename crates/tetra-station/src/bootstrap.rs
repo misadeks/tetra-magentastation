@@ -27,6 +27,23 @@ pub struct HostConfig {
     pub recovery: RecoveryConfig,
     #[serde(default)]
     pub supervisor: SupervisorConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radio_authentication: Option<RadioAuthenticationConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RadioAuthenticationConfig {
+    pub key_file: PathBuf,
+    pub issi: u32,
+    pub mcc: u16,
+    pub mnc: u16,
+    #[serde(default = "authenticate_network_default")]
+    pub authenticate_network: bool,
+}
+
+fn authenticate_network_default() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -165,6 +182,9 @@ impl HostConfig {
         if let Some(path) = &mut config.recovery.backup_directory {
             resolve(path);
         }
+        if let Some(authentication) = &mut config.radio_authentication {
+            resolve(&mut authentication.key_file);
+        }
         if config.storage.database == config.storage.binding {
             return Err(invalid("database and binding paths must differ"));
         }
@@ -172,6 +192,15 @@ impl HostConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if let Some(authentication) = &self.radio_authentication
+            && (authentication.key_file.as_os_str().is_empty()
+                || authentication.issi == 0
+                || authentication.issi > 0xff_ffff
+                || authentication.mcc > 1023
+                || authentication.mnc > 16383)
+        {
+            return Err(invalid("radio authentication requires a key-file reference and valid ITSI"));
+        }
         if let Some(device) = &self.device {
             crate::compiler::validate_device(device, &crate::TargetProfile::default())?;
         }

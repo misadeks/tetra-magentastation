@@ -69,7 +69,10 @@ The radio stack implements cell acquisition, random/reserved access, registratio
 and detach, group affiliation, group/individual/duplex call control, floor
 control, TCH/S speech transport, DTMF, SDS/status and SDS-TL reports.
 
-It is a partial TETRA implementation. Authentication, OTAR, air-interface
+Optional [class-1 TAA1 radio authentication](docs/MS_AUTHENTICATION.md) supports
+MS/SwMI and mutual exchanges with a privately provisioned host key.
+
+It is a partial TETRA implementation. TAA2 authentication, OTAR, air-interface
 encryption, DMO, SNDCP packet data, full mobility/reselection and full
 supplementary services are not implemented. There is no BS or monitor runtime.
 The offline backend handles management only, not calls or simulated RF.

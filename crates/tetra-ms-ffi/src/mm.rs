@@ -234,6 +234,8 @@ fn code(error: Error) -> i32 {
         Error::ReceiveOnly => crate::RECEIVE_ONLY,
         Error::InvalidPdu => INVALID_PDU,
         Error::UnsupportedPdu(_) => UNSUPPORTED,
+        Error::UnsupportedSecurityElement | Error::EntropyUnavailable => UNSUPPORTED,
+        Error::AuthenticationPending => REGISTRATION_IN_PROGRESS,
         Error::NotRegistered => NOT_REGISTERED,
         Error::GroupOperationPending => GROUP_OPERATION_PENDING,
         Error::EmptyGroups => EMPTY_GROUPS,

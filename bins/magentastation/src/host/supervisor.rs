@@ -25,6 +25,7 @@ pub struct Target {
     pub warnings: Vec<String>,
     pub operation_id: String,
     pub intent: Option<tetra_entities::net_control::channel::HostOperatorIntent>,
+    pub radio_authentication: Option<tetra_station::bootstrap::RadioAuthenticationConfig>,
 }
 
 #[derive(Clone, Debug)]
@@ -256,6 +257,7 @@ fn spawn(
                     operation_id: target.operation_id.clone(),
                 },
                 logging: logging.clone(),
+                radio_authentication: target.radio_authentication.clone(),
             },
         )
         .map_err(|e| e.to_string())?;

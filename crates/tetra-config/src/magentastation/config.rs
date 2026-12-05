@@ -199,9 +199,32 @@ pub struct SharedConfig {
     state: Arc<RwLock<StackState>>,
     network_duplex: Arc<Option<BTreeMap<(u16, u16), DuplexTable>>>,
     frequency_limits: Option<(u32, u32)>,
+    radio_authentication: Option<Arc<RadioAuthentication>>,
+}
+
+pub struct RadioAuthentication {
+    pub key: tetra_ms_core::mm::authentication::Key,
+    pub authenticate_network: bool,
+}
+
+impl RadioAuthentication {
+    pub fn from_key_bytes(key: &mut [u8; 16], authenticate_network: bool) -> Self {
+        Self {
+            key: tetra_ms_core::mm::authentication::Key::take(key),
+            authenticate_network,
+        }
+    }
 }
 
 impl SharedConfig {
+    pub fn with_radio_authentication(mut self, authentication: RadioAuthentication) -> Self {
+        self.radio_authentication = Some(Arc::new(authentication));
+        self
+    }
+
+    pub fn radio_authentication(&self) -> Option<Arc<RadioAuthentication>> {
+        self.radio_authentication.clone()
+    }
     pub fn with_frequency_limits(mut self, min: u32, max: u32) -> Result<Self, String> {
         if min == 0 || min > max {
             return Err("invalid host radio frequency limits".into());
@@ -263,6 +286,7 @@ impl SharedConfig {
             state: Arc::new(RwLock::new(state.unwrap_or_default())),
             network_duplex: Arc::new(None),
             frequency_limits: None,
+            radio_authentication: None,
         }
     }
 

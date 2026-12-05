@@ -474,6 +474,22 @@ impl MleMs {
 
     fn rx_lmm_prim(&mut self, queue: &mut MessageQueue, message: SapMsg) {
         match message.msg {
+            SapMsgInner::LmmMleUpdateReq(prim) => {
+                let candidates = self.config.config().codeplug.scan_candidate_frequencies();
+                match prim.registration_result {
+                    tetra_saps::lmm::LmmRegistrationResult::LaRejection => self.control(
+                        queue,
+                        MleEvent::RegistrationRejected {
+                            network: Network {
+                                mcc: prim.mcc,
+                                mnc: prim.mnc,
+                            },
+                            location_area: prim.ra,
+                            candidates: &candidates,
+                        },
+                    ),
+                }
+            }
             SapMsgInner::LmmMleUnitdataReq(prim) => {
                 let source = UplinkSource::Mm {
                     priority: prim.pdu_priority,

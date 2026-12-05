@@ -225,11 +225,15 @@ pub struct LmmMleUnitdataInd {
 
 #[derive(Debug, Clone)]
 pub struct LmmMleUpdateReq {
-    pub mcc: Todo,
-    pub mnc: Todo,
-    pub ra: Todo,
-    pub cell_type_prefs: Option<Todo>,
-    pub registration_result: Todo,
+    pub mcc: u16,
+    pub mnc: u16,
+    pub ra: u16,
+    pub registration_result: LmmRegistrationResult,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LmmRegistrationResult {
+    LaRejection,
 }
 
 // ---------------------------------------------------------------------------

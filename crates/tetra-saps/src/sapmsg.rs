@@ -98,6 +98,7 @@ pub enum SapMsgInner {
     // LMM-SAP (MLE-MM)
     LmmMleUnitdataInd(LmmMleUnitdataInd),
     LmmMleUnitdataReq(LmmMleUnitdataReq),
+    LmmMleUpdateReq(LmmMleUpdateReq),
     /// MLE -> MM confirmation that a cell has been selected with the required
     /// characteristics (ETSI TS 100 392-2 cl. 17.3.2). Carries whether the
     /// serving cell requires registration (from D-MLE-SYSINFO, cl. 18.4.2.2).
@@ -226,6 +227,7 @@ impl Display for SapMsgInner {
 
             // LMM-SAP
             SapMsgInner::LmmMleIdentitiesReq(_) => write!(f, "LmmMleIdentitiesReq"),
+            SapMsgInner::LmmMleUpdateReq(_) => write!(f, "LmmMleUpdateReq"),
             SapMsgInner::LmmMleRssiInd(_) => write!(f, "LmmMleRssiInd"),
             SapMsgInner::LmmMleBreakInd(_) => write!(f, "LmmMleBreakInd"),
             SapMsgInner::LmmMleReopenInd(_) => write!(f, "LmmMleReopenInd"),

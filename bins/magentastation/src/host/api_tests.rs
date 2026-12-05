@@ -374,6 +374,7 @@ issi = 1000002
         logging: Default::default(),
         recovery: Default::default(),
         supervisor: Default::default(),
+        radio_authentication: None,
     };
     let mut worker = Worker {
         config,

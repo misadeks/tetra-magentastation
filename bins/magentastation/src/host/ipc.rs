@@ -58,6 +58,8 @@ pub enum ToEngine {
         intent: Option<tetra_entities::net_control::channel::HostOperatorIntent>,
         identity: EngineIdentity,
         logging: tetra_station::bootstrap::LoggingConfig,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        radio_authentication: Option<tetra_station::bootstrap::RadioAuthenticationConfig>,
     },
     Controller {
         lease: u64,
@@ -234,6 +236,7 @@ mod tests {
                     operation_id: "start".into(),
                 },
                 logging: Default::default(),
+                radio_authentication: None,
             },
         )
         .unwrap();
