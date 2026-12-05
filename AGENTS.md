@@ -63,6 +63,10 @@
 
 ## Check and document the result
 
+- For TETRA implementation work, consult the local ETSI references in `standards/etsi/`. Use `manifest.json` to find document identifiers, editions, official URLs and checksums.
+- Match the edition cited by the implementation. Keep newer editions separate; do not assume their protocol details are interchangeable.
+- Keep downloaded PDFs, extracted text and local indexes out of Git. If a needed document is missing or cannot be verified, report that gap rather than guessing its requirements.
+
 - Use existing tests and tools. Add focused tests for the behavior being changed.
 - Test failed commits, full/read-only storage, competing edits and interrupted migrations where relevant.
 - Software crash tests do not prove physical power-loss safety or hardware timing.
