@@ -1,66 +1,149 @@
 #!/usr/bin/env python3
-"""Minimal external-application server for the MagentaStation MS interface.
-
-The historical filename is retained, but this application listens: the stack
-connects as a WebSocket client. It performs read-only management discovery and
-prints telemetry. No radio commands, config writes or speech are generated.
-
-Install: python -m pip install "websockets>=14"
-Run:     python reference-client.py
-Then:    cargo run -p magentastation -- example_config/config-offline.toml
-"""
+"""Read-only management client for the persistent MagentaStation host."""
 
 import argparse
 import asyncio
 import json
+import os
+import ssl
+import sys
 
-try:
-    from websockets.asyncio.server import serve
-except ImportError as error:
-    raise SystemExit('Install the example dependency: python -m pip install "websockets>=14"') from error
+from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosed, InvalidHandshake
 
-CONTROL_SUBPROTOCOL = "bluestation-control-v1"
-TELEMETRY_SUBPROTOCOL = "bluestation-telemetry-v1"
-
-
-async def control(connection):
-    for handle, command, variant in [
-        (1, "GetInterfaceVersion", "InterfaceVersion"),
-        (2, "GetState", "State"),
-        (3, "GetConfig", "Config"),
-    ]:
-        payload = {"Management": {command: {"handle": handle}}}
-        await connection.send(json.dumps(payload).encode("utf-8"))
-        response = json.loads(await asyncio.wait_for(connection.recv(), timeout=15))
-        result = response["Management"][variant]
-        if result["handle"] != handle:
-            raise ValueError(f"Unexpected response handle: {result!r}")
-        print(command, json.dumps(result, indent=2), flush=True)
-    await connection.wait_closed()
+PROTOCOL = "magentastation-host-v1"
+MAX_MESSAGE_BYTES = 1 << 20
 
 
-async def telemetry(connection):
-    async for payload in connection:
-        print("telemetry", json.dumps(json.loads(payload)), flush=True)
+class ResnapshotRequired(RuntimeError):
+    pass
 
 
-async def main(args):
-    async with (
-        serve(control, "127.0.0.1", args.control_port, subprotocols=[CONTROL_SUBPROTOCOL]),
-        serve(telemetry, "127.0.0.1", args.telemetry_port, subprotocols=[TELEMETRY_SUBPROTOCOL]),
-    ):
-        print(
-            f"Listening on loopback: control={args.control_port}, telemetry={args.telemetry_port}",
-            flush=True,
-        )
-        await asyncio.get_running_loop().create_future()
+async def receive(socket):
+    raw = await socket.recv()
+    if not isinstance(raw, str):
+        raise RuntimeError("expected a JSON text frame")
+    frame = json.loads(raw)
+    if not isinstance(frame, dict):
+        raise RuntimeError("expected an object envelope")
+    if frame.get("type") == "error":
+        raise RuntimeError(f"host rejected the session: {frame.get('code')}")
+    return frame
+
+
+def sequence_number(value):
+    if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value < 1 << 64:
+        raise RuntimeError("invalid event sequence")
+    return value
+
+
+def event_sequence(frame, current):
+    sequence = sequence_number(frame.get("sequence"))
+    if sequence <= current:
+        return current
+    if sequence != current + 1:
+        raise ResnapshotRequired("event gap; discarding ephemeral state")
+    return sequence
+
+
+async def session(args):
+    token = os.environ.get("MS_INTERFACE_TOKEN")
+    if not token:
+        raise RuntimeError("set MS_INTERFACE_TOKEN to a provisioned management credential")
+    options = {
+        "subprotocols": [PROTOCOL], "open_timeout": 5, "close_timeout": 1,
+        "max_size": MAX_MESSAGE_BYTES, "max_queue": 8, "ping_interval": None,
+        "proxy": None,
+    }
+    if args.ca_cert:
+        if not args.url.startswith("wss://"):
+            raise RuntimeError("--ca-cert requires wss://")
+        options["ssl"] = ssl.create_default_context(cafile=args.ca_cert)
+    async with connect(args.url, **options) as socket:
+        if socket.subprotocol != PROTOCOL:
+            raise RuntimeError("host did not negotiate the required protocol")
+        await socket.send(json.dumps({
+            "type": "hello", "version": 1, "token": token,
+            "roles": ["management"],
+        }))
+        welcome = await receive(socket)
+        if (welcome.get("type") != "welcome" or welcome.get("version") != 1
+                or "management" not in welcome.get("roles", [])):
+            raise RuntimeError("incompatible host or management access not granted")
+        snapshot = await receive(socket)
+        if (snapshot.get("type") != "snapshot"
+                or snapshot.get("status", {}).get("host_lifetime") != welcome.get("host_lifetime")):
+            raise RuntimeError("expected the current host snapshot")
+        sequence = sequence_number(snapshot.get("sequence"))
+        print(json.dumps(snapshot, ensure_ascii=True), flush=True)
+
+        operations = ["host.status", "host.health"]
+        if not args.status_only:
+            operations.append("config.read")
+        for request_id, operation in enumerate(operations, 1):
+            request_id = str(request_id)
+            await socket.send(json.dumps({
+                "type": "request", "session": welcome["session"],
+                "id": request_id, "op": operation, "args": {},
+            }))
+            while True:
+                frame = await receive(socket)
+                if frame.get("type") == "event":
+                    sequence = event_sequence(frame, sequence)
+                elif frame.get("type") == "response":
+                    if frame.get("id") != request_id:
+                        raise RuntimeError("unexpected response correlation")
+                else:
+                    raise RuntimeError("unexpected management envelope")
+                print(json.dumps(frame, ensure_ascii=True), flush=True)
+                if frame["type"] == "response":
+                    if "error" in frame:
+                        raise RuntimeError(
+                            f"{operation} failed: {frame['error'].get('code')}; "
+                            "use --status-only for an unavailable store"
+                        )
+                    break
+        if args.once:
+            return
+        while True:
+            frame = await receive(socket)
+            if frame.get("type") != "event":
+                raise RuntimeError("unexpected envelope while watching events")
+            sequence = event_sequence(frame, sequence)
+            print(json.dumps(frame, ensure_ascii=True), flush=True)
+
+
+async def run(args):
+    while True:
+        try:
+            await session(args)
+            return
+        except (OSError, ConnectionClosed, InvalidHandshake, ResnapshotRequired) as error:
+            if args.once:
+                raise RuntimeError("host connection failed or requires a fresh snapshot") from error
+            print(
+                f"Host disconnected ({type(error).__name__}); reconnecting without replaying writes.",
+                file=sys.stderr,
+            )
+            await asyncio.sleep(1)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--url", default="ws://127.0.0.1:9100/ms")
+    parser.add_argument("--ca-cert", help="explicitly trusted CA PEM for wss://")
+    parser.add_argument("--once", action="store_true", help="exit after read-only requests")
+    parser.add_argument("--status-only", action="store_true", help="do not read an uninitialized store")
+    args = parser.parse_args()
+    try:
+        asyncio.run(run(args))
+    except KeyboardInterrupt:
+        return 0
+    except (RuntimeError, ValueError) as error:
+        print(str(error), file=sys.stderr)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--control-port", type=int, default=9102)
-    parser.add_argument("--telemetry-port", type=int, default=9101)
-    try:
-        asyncio.run(main(parser.parse_args()))
-    except KeyboardInterrupt:
-        pass
+    sys.exit(main())

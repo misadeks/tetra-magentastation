@@ -129,6 +129,11 @@ pub enum MleEvent<'a> {
         issi: u32,
         attached_gssis: &'a [u32],
     },
+    RegistrationRejected {
+        network: Network,
+        location_area: u16,
+        candidates: &'a [u32],
+    },
     UPlane {
         switch_u_plane: bool,
         tx_grant: bool,
@@ -399,7 +404,7 @@ impl<const CANDIDATES: usize, const ACTIONS: usize> MleEngine<CANDIDATES, ACTION
             return Err(MleError::ReceiveOnly);
         }
         let needed = match event {
-            MleEvent::Monitor { .. } => 4,
+            MleEvent::Monitor { .. } | MleEvent::RegistrationRejected { .. } => 4,
             MleEvent::Dwell { .. } | MleEvent::Sync(_) | MleEvent::Sysinfo(_) => 2,
             MleEvent::SelectionMode { .. } => 0,
             _ => 1,
@@ -446,6 +451,34 @@ impl<const CANDIDATES: usize, const ACTIONS: usize> MleEngine<CANDIDATES, ACTION
                 downlink_available,
                 rssi_dbfs,
             } => self.monitor(downlink_available, rssi_dbfs),
+            MleEvent::RegistrationRejected {
+                network,
+                location_area,
+                candidates,
+            } => {
+                if self
+                    .state
+                    .serving_cell
+                    .is_some_and(|cell| cell.mcc == network.mcc && cell.mnc == network.mnc && cell.location_area == Some(location_area))
+                {
+                    if !self.state.selection_mode_manual {
+                        Self::copy_candidates(&mut self.scan_candidates, candidates)?;
+                        self.scan_count = candidates.len() as u16;
+                    }
+                    self.monitor(false, None);
+                    self.state.serving_cell = None;
+                    self.state.activate_confirmed = false;
+                    if self.state.serving_cell_rssi_dbfs.take().is_some() {
+                        self.actions.push(MleAction::Rssi { rssi_dbfs: None });
+                    }
+                    self.state.camp_armed = false;
+                    if !self.state.selection_mode_manual && self.scan_count > 0 {
+                        self.state.scanning = true;
+                        self.state.scan_index %= self.scan_count;
+                        self.advance_scan();
+                    }
+                }
+            }
             MleEvent::Dwell { candidates } => {
                 if self.state.survey {
                     self.survey_finalize();

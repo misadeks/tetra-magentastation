@@ -137,6 +137,27 @@ pub struct PhysicalRecovery {
     pub reporter: Option<TxReporter>,
 }
 
+#[derive(Clone, Copy)]
+struct ReceivedRf {
+    band: u8,
+    carrier: u16,
+    offset: u8,
+    reverse: bool,
+    duplex: u8,
+}
+
+impl From<&mac::downlink::Sysinfo> for ReceivedRf {
+    fn from(info: &mac::downlink::Sysinfo) -> Self {
+        Self {
+            band: info.freq_band,
+            carrier: info.main_carrier,
+            offset: info.freq_offset_index,
+            reverse: info.reverse_operation,
+            duplex: info.duplex_spacing,
+        }
+    }
+}
+
 pub struct UmacMs {
     mac: mac::MsMac,
     physical_handoff: Handoff<u32>,
@@ -166,6 +187,8 @@ pub struct UmacMs {
     /// the retune is issued once per (re)selected cell rather than on every
     /// SYSINFO broadcast.
     derived_ul_freq: Option<u32>,
+    radio_network: tetra_saps::tlmc::RadioNetworkContext,
+    last_radio_sysinfo: Option<ReceivedRf>,
 }
 
 fn pack<const N: usize>(buffer: &BitBuffer) -> Result<BitStorage<N>, BitError> {
@@ -223,6 +246,13 @@ impl UmacMs {
         Self::try_new_with_policy(config, CompletionPolicy::LegacyGeneration)
     }
 
+    /// Seed desired pre-registration RX addresses without claiming network-confirmed affiliation.
+    pub fn try_new_with_initial_receive_groups(config: SharedConfig, groups: &[u32]) -> Result<Self, BitError> {
+        let mut umac = Self::try_new(config)?;
+        umac.mac.valid_group_ssis.replace(groups)?;
+        Ok(umac)
+    }
+
     /// Strict physical handoffs for reserved/direct/traffic bursts. The caller
     /// supplies genuine physical feedback; desktop random access remains the
     /// explicitly legacy adapter and is not part of this strict contract.
@@ -265,6 +295,11 @@ impl UmacMs {
             access_params: AccessParamStore::new(),
             random_access: MsRandomAccess::new(),
             derived_ul_freq: None,
+            radio_network: tetra_saps::tlmc::RadioNetworkContext {
+                network: None,
+                selected: false,
+            },
+            last_radio_sysinfo: None,
         })
     }
 
@@ -622,59 +657,73 @@ impl UmacMs {
     /// DL. Deriving here — rather than seeding from config — means the MS always
     /// transmits on the uplink paired with the cell it actually camped on.
     fn maybe_retune_uplink(&mut self, queue: &mut MessageQueue, pdu: &mac::downlink::Sysinfo) {
-        // Compute the uplink under the config guard, then drop the guard before
-        // mutating self / queueing.
-        let ul = {
-            let cfg = self.config.config();
-            if cfg.stack_mode != StackMode::Ms {
+        let parameters = ReceivedRf::from(pdu);
+        self.last_radio_sysinfo = Some(parameters);
+        self.retune_received_rf(queue, parameters);
+    }
+
+    fn retune_received_rf(&mut self, queue: &mut MessageQueue, pdu: ReceivedRf) {
+        let network = if self.config.has_network_duplex_policies() {
+            if !self.radio_network.selected {
                 return;
             }
-            // Guard the value ranges the FreqInfo constructor asserts on, so a
-            // malformed SYSINFO logs and is ignored instead of panicking.
-            if pdu.freq_band > 8 || pdu.main_carrier >= 4000 {
-                tracing::warn!(
-                    "SYSINFO out-of-range RF params (band {}, carrier {}); not deriving uplink",
-                    pdu.freq_band,
-                    pdu.main_carrier
-                );
+            self.radio_network.network
+        } else {
+            None
+        };
+        let table = match self.config.duplex_for_network(network) {
+            Ok(table) => table,
+            Err(reason) => {
+                self.inhibit_uplink(queue, Some(reason));
                 return;
             }
-            let freq_offset_hz = match FreqInfo::freq_offset_id_to_hz(pdu.freq_offset_index) {
-                Some(v) => v,
-                None => {
-                    tracing::warn!("SYSINFO invalid freq offset index {}", pdu.freq_offset_index);
-                    return;
+        };
+        let resolved = (|| {
+            if pdu.band > 8 || pdu.carrier >= 4000 {
+                return Err("received SYSINFO band/carrier is out of range".to_string());
+            }
+            let offset = FreqInfo::freq_offset_id_to_hz(pdu.offset).ok_or("received SYSINFO frequency offset is invalid")?;
+            let info = FreqInfo::from_components_with_table(pdu.band, pdu.carrier, offset, pdu.reverse, pdu.duplex, None, &table)?;
+            let (downlink, uplink) = info.try_get_freqs().map_err(|error| error.to_string())?;
+            self.config.check_frequency(downlink)?;
+            self.config.check_frequency(uplink)?;
+            Ok((info, downlink, uplink))
+        })();
+        let (info, downlink, ul) = match resolved {
+            Ok(frequencies) => frequencies,
+            Err(reason) => {
+                tracing::warn!(%reason,"Cannot derive uplink from received SYSINFO");
+                if self.config.has_network_duplex_policies() {
+                    self.inhibit_uplink(queue, Some(reason));
                 }
-            };
-            match FreqInfo::from_components_with_table(
-                pdu.freq_band,
-                pdu.main_carrier,
-                freq_offset_hz,
-                pdu.reverse_operation,
-                pdu.duplex_spacing,
-                None,
-                &cfg.duplex_table,
-            ) {
-                Ok(freq_info) => freq_info.get_freqs().1,
-                Err(e) => {
-                    tracing::warn!("Cannot derive uplink from SYSINFO: {}", e);
-                    return;
-                }
+                return;
             }
         };
 
+        if let Some((mcc, mnc)) = network {
+            let mut state = self.config.state_write();
+            state.serving_rf = Some(tetra_config::magentastation::state::ServingRfState {
+                mcc,
+                mnc,
+                downlink_hz: downlink,
+                uplink_hz: ul,
+                duplex_index: pdu.duplex,
+                spacing_hz: info.duplex_spacing_val,
+                override_applied: table.entries()[usize::from(pdu.duplex)].is_some(),
+            });
+            state.uplink_policy_error = None;
+        }
         if self.derived_ul_freq == Some(ul) {
-            // Unchanged since the last SYSINFO — nothing to retune.
             return;
         }
         self.derived_ul_freq = Some(ul);
         tracing::info!(
             "UMAC: derived uplink {} Hz from SYSINFO (band {}, carrier {}, duplex idx {}, reverse {}); retuning TX",
             ul,
-            pdu.freq_band,
-            pdu.main_carrier,
-            pdu.duplex_spacing,
-            pdu.reverse_operation
+            pdu.band,
+            pdu.carrier,
+            pdu.duplex,
+            pdu.reverse
         );
         queue.push_back(SapMsg {
             sap: Sap::TmvSap,
@@ -682,6 +731,39 @@ impl UmacMs {
             dest: TetraEntity::Lmac,
             msg: SapMsgInner::TmvTxTuneReq(TmvTxTuneReq { carrier_hz: ul }),
         });
+    }
+
+    fn inhibit_uplink(&mut self, queue: &mut MessageQueue, reason: Option<String>) {
+        self.derived_ul_freq = None;
+        let mut state = self.config.state_write();
+        state.serving_rf = None;
+        state.uplink_policy_error = reason;
+        drop(state);
+        queue.push_prio(
+            SapMsg {
+                sap: Sap::TmvSap,
+                src: TetraEntity::Umac,
+                dest: TetraEntity::Lmac,
+                msg: SapMsgInner::TmvTxInhibitReq,
+            },
+            MessagePrio::Immediate,
+        );
+    }
+
+    fn set_radio_network(&mut self, queue: &mut MessageQueue, context: tetra_saps::tlmc::RadioNetworkContext) {
+        if self.radio_network == context {
+            return;
+        }
+        if self.radio_network.network != context.network || !context.selected {
+            self.last_radio_sysinfo = None;
+        }
+        self.radio_network = context;
+        self.inhibit_uplink(queue, None);
+        if context.selected
+            && let Some(info) = self.last_radio_sysinfo
+        {
+            self.retune_received_rf(queue, info);
+        }
     }
 
     fn rx_mac_resource(&mut self, queue: &mut MessageQueue, message: &mut SapMsg) {
@@ -1773,6 +1855,7 @@ impl UmacMs {
     fn rx_tlmc_prim(&mut self, queue: &mut MessageQueue, message: SapMsg) {
         tracing::trace!("rx_tlmc_prim");
         match message.msg {
+            SapMsgInner::TlmcRadioNetworkContext(context) => self.set_radio_network(queue, context),
             SapMsgInner::TlmcConfigureReq(_) => {
                 self.rx_tlmc_configure_req(queue, message);
             }
@@ -1818,6 +1901,17 @@ impl UmacMs {
     fn rx_tlmc_tune_req(&mut self, queue: &mut MessageQueue, message: SapMsg) {
         let SapMsgInner::TlmcTuneReq(prim) = &message.msg else { panic!() };
         let carrier_hz = prim.carrier_hz;
+        if let Err(reason) = self.config.check_frequency(carrier_hz) {
+            tracing::warn!(%reason, "downlink retune rejected");
+            self.inhibit_uplink(queue, Some(reason));
+            return;
+        }
+        self.derived_ul_freq = None;
+        self.last_radio_sysinfo = None;
+        if self.config.has_network_duplex_policies() {
+            self.radio_network.selected = false;
+            self.inhibit_uplink(queue, None);
+        }
         tracing::info!("UMAC: forwarding MS downlink retune to {} Hz (TLMC -> TMV)", carrier_hz);
         queue.push_back(SapMsg {
             sap: Sap::TmvSap,
@@ -3042,6 +3136,252 @@ attach_groups = []
     /// duplex index 7 (resolved via the programmed duplex table to 9.4 MHz)
     /// yields DL 439.825 MHz, UL 430.425 MHz and emits exactly one TMV-TX-TUNE to
     /// LMAC (EN 300 392-2 cl. 18.4.2.2 / 21.4.4).
+    #[test]
+    fn downlink_retune_requires_fresh_uplink_tune_even_for_the_same_pair() {
+        let mut umac = umac_with_duplex_table();
+        let mut queue = MessageQueue::new();
+        umac.maybe_retune_uplink(&mut queue, &sysinfo_rf(4, 1593, 7, false));
+        umac.rx_tlmc_tune_req(
+            &mut MessageQueue::new(),
+            SapMsg {
+                sap: Sap::TlmcSap,
+                src: TetraEntity::Mle,
+                dest: TetraEntity::Umac,
+                msg: SapMsgInner::TlmcTuneReq(tetra_saps::tlmc::TlmcTuneReq { carrier_hz: 439_825_000 }),
+            },
+        );
+        let mut fresh = MessageQueue::new();
+        umac.maybe_retune_uplink(&mut fresh, &sysinfo_rf(4, 1593, 7, false));
+        assert_eq!(tx_tunes(&fresh), vec![430_425_000]);
+    }
+
+    fn umac_with_network_duplex() -> UmacMs {
+        let mut home = tetra_core::freqs::DuplexTable::default();
+        home.set(7, Some(9_400_000));
+        home.set(5, Some(1_000_000));
+        let mut visited = tetra_core::freqs::DuplexTable::default();
+        visited.set(7, Some(12_500_000));
+        let config = umac_with_duplex_table()
+            .config
+            .clone()
+            .with_network_duplex_policies(vec![(901, 9999, home), (901, 9998, visited)])
+            .unwrap();
+        UmacMs::new(config)
+    }
+
+    fn tx_tunes(queue: &MessageQueue) -> Vec<u32> {
+        queue
+            .iter()
+            .filter_map(|message| match message.msg {
+                SapMsgInner::TmvTxTuneReq(ref tune) => Some(tune.carrier_hz),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn hosted_initial_receive_groups_are_separate_from_permanent_base_and_replaceable() {
+        let configured = umac_cfg("Ms", 1000001, &[91]).config.clone();
+        let mut umac = UmacMs::try_new_with_initial_receive_groups(configured, &[91, 220]).unwrap();
+        assert!(umac.accept_downlink_address(&ssi_addr(220)));
+        assert_eq!(umac.config.config().ms.as_ref().unwrap().attach_groups, vec![91]);
+        umac.rx_tlmc_configure_req(
+            &mut MessageQueue::new(),
+            SapMsg {
+                sap: Sap::TlmcSap,
+                src: TetraEntity::Mle,
+                dest: TetraEntity::Umac,
+                msg: SapMsgInner::TlmcConfigureReq(TlmcConfigureReq {
+                    valid_addresses: Some(TlmcValidAddress {
+                        mcc: 901,
+                        mnc: 9999,
+                        individual_ssi: Some(1000001),
+                        group_ssis: Some(vec![91]),
+                    }),
+                    ..Default::default()
+                }),
+            },
+        );
+        assert!(!umac.accept_downlink_address(&ssi_addr(220)));
+    }
+
+    #[test]
+    fn received_uplink_and_downlink_retunes_must_fit_the_host_radio_limits() {
+        let config = umac_with_network_duplex()
+            .config
+            .clone()
+            .with_frequency_limits(430_000_000, 450_000_000)
+            .unwrap();
+        let mut umac = UmacMs::new(config);
+        let mut queue = MessageQueue::new();
+        umac.set_radio_network(
+            &mut queue,
+            tetra_saps::tlmc::RadioNetworkContext {
+                network: Some((901, 9999)),
+                selected: true,
+            },
+        );
+        umac.maybe_retune_uplink(&mut queue, &sysinfo_rf(4, 1593, 7, false));
+        assert_eq!(tx_tunes(&queue), vec![430_425_000]);
+        let mut rejected = MessageQueue::new();
+        umac.set_radio_network(
+            &mut rejected,
+            tetra_saps::tlmc::RadioNetworkContext {
+                network: Some((901, 9998)),
+                selected: true,
+            },
+        );
+        umac.maybe_retune_uplink(&mut rejected, &sysinfo_rf(4, 1593, 7, false));
+        assert!(
+            tx_tunes(&rejected).is_empty(),
+            "visited TX below the declared minimum must not reach PHY"
+        );
+        assert_eq!(umac.derived_ul_freq, None);
+        assert!(
+            umac.config
+                .state_read()
+                .uplink_policy_error
+                .as_ref()
+                .unwrap()
+                .contains("outside configured radio limits")
+        );
+        let mut tune = MessageQueue::new();
+        umac.rx_tlmc_tune_req(
+            &mut tune,
+            SapMsg {
+                sap: Sap::TlmcSap,
+                src: TetraEntity::Mle,
+                dest: TetraEntity::Umac,
+                msg: SapMsgInner::TlmcTuneReq(tetra_saps::tlmc::TlmcTuneReq { carrier_hz: 429_000_000 }),
+            },
+        );
+        assert!(!tune.iter().any(|message| matches!(message.msg, SapMsgInner::TmvTuneReq(_))));
+        assert!(tune.iter().any(|message| matches!(message.msg, SapMsgInner::TmvTxInhibitReq)));
+    }
+
+    #[test]
+    fn network_duplex_follows_received_serving_mni_and_not_home_identity() {
+        let mut umac = umac_with_network_duplex();
+        let mut queue = MessageQueue::new();
+        umac.mac.configure_identities(901, 9999, Some(1000001), None).unwrap();
+        umac.set_radio_network(
+            &mut queue,
+            tetra_saps::tlmc::RadioNetworkContext {
+                network: Some((901, 9998)),
+                selected: true,
+            },
+        );
+        umac.maybe_retune_uplink(&mut queue, &sysinfo_rf(4, 1593, 7, false));
+        assert_eq!(tx_tunes(&queue), vec![427_325_000]);
+        let state = umac.config.state_read();
+        let serving = state.serving_rf.as_ref().unwrap();
+        assert_eq!((serving.mcc, serving.mnc, serving.spacing_hz), (901, 9998, 12_500_000));
+        assert!(serving.override_applied);
+    }
+
+    #[test]
+    fn acquisition_sysinfo_remains_usable_when_the_received_network_becomes_selected() {
+        let mut umac = umac_with_network_duplex();
+        let mut queue = MessageQueue::new();
+        umac.set_radio_network(
+            &mut queue,
+            tetra_saps::tlmc::RadioNetworkContext {
+                network: Some((901, 9998)),
+                selected: false,
+            },
+        );
+        umac.rx_tlmc_tune_req(
+            &mut queue,
+            SapMsg {
+                sap: Sap::TlmcSap,
+                src: TetraEntity::Mle,
+                dest: TetraEntity::Umac,
+                msg: SapMsgInner::TlmcTuneReq(tetra_saps::tlmc::TlmcTuneReq { carrier_hz: 439_825_000 }),
+            },
+        );
+        umac.maybe_retune_uplink(&mut queue, &sysinfo_rf(4, 1593, 7, false));
+        assert!(tx_tunes(&queue).is_empty());
+        umac.set_radio_network(
+            &mut queue,
+            tetra_saps::tlmc::RadioNetworkContext {
+                network: Some((901, 9998)),
+                selected: true,
+            },
+        );
+        assert_eq!(tx_tunes(&queue), vec![427_325_000]);
+    }
+
+    #[test]
+    fn unlisted_network_never_borrows_a_home_or_global_duplex_table() {
+        let mut umac = umac_with_network_duplex();
+        let mut queue = MessageQueue::new();
+        umac.set_radio_network(
+            &mut queue,
+            tetra_saps::tlmc::RadioNetworkContext {
+                network: Some((901, 9997)),
+                selected: true,
+            },
+        );
+        umac.maybe_retune_uplink(&mut queue, &sysinfo_rf(4, 1593, 7, false));
+        assert!(tx_tunes(&queue).is_empty());
+        assert_eq!(umac.derived_ul_freq, None);
+        assert!(umac.config.state_read().uplink_policy_error.as_ref().unwrap().contains("9997"));
+        let mut other = umac_with_network_duplex();
+        let mut other_queue = MessageQueue::new();
+        other.set_radio_network(
+            &mut other_queue,
+            tetra_saps::tlmc::RadioNetworkContext {
+                network: Some((901, 9998)),
+                selected: true,
+            },
+        );
+        other.maybe_retune_uplink(&mut other_queue, &sysinfo_rf(4, 1593, 5, false));
+        assert_eq!(
+            tx_tunes(&other_queue),
+            vec![430_325_000],
+            "missing visited override uses ETSI, never the home override"
+        );
+        assert!(!other.config.state_read().serving_rf.as_ref().unwrap().override_applied);
+    }
+
+    #[test]
+    fn survey_and_network_changes_need_fresh_selected_cell_sysinfo_before_tx() {
+        let mut umac = umac_with_network_duplex();
+        let mut queue = MessageQueue::new();
+        umac.set_radio_network(
+            &mut queue,
+            tetra_saps::tlmc::RadioNetworkContext {
+                network: Some((901, 9999)),
+                selected: false,
+            },
+        );
+        umac.maybe_retune_uplink(&mut queue, &sysinfo_rf(4, 1593, 7, false));
+        assert!(tx_tunes(&queue).is_empty(), "survey reception must not authorize TX");
+        umac.set_radio_network(
+            &mut queue,
+            tetra_saps::tlmc::RadioNetworkContext {
+                network: Some((901, 9999)),
+                selected: true,
+            },
+        );
+        assert_eq!(tx_tunes(&queue), vec![430_425_000]);
+        let mut changed = MessageQueue::new();
+        umac.set_radio_network(
+            &mut changed,
+            tetra_saps::tlmc::RadioNetworkContext {
+                network: Some((901, 9998)),
+                selected: true,
+            },
+        );
+        assert!(
+            tx_tunes(&changed).is_empty(),
+            "old network SYSINFO cannot authorize another network"
+        );
+        assert!(changed.iter().any(|message| matches!(message.msg, SapMsgInner::TmvTxInhibitReq)));
+        umac.maybe_retune_uplink(&mut changed, &sysinfo_rf(4, 1593, 7, false));
+        assert_eq!(tx_tunes(&changed), vec![427_325_000]);
+    }
+
     #[test]
     fn test_uplink_derived_from_sysinfo() {
         let mut umac = umac_with_duplex_table();

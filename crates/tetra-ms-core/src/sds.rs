@@ -67,6 +67,7 @@ pub enum SdsEvent<'a> {
     },
     Report {
         destination: u32,
+        protocol_id: u8,
         reference: u8,
         status: u8,
     },
@@ -100,6 +101,9 @@ pub enum SdsAction {
     },
     Report {
         source: u32,
+        group: bool,
+        protocol_id: Option<u8>,
+        acknowledgement: bool,
         reference: u8,
         status: u8,
         short: bool,
@@ -286,12 +290,18 @@ impl<const REFERENCES: usize, const ACTIONS: usize> SdsEngine<REFERENCES, ACTION
             }
             PendingAction::Report {
                 source,
+                group,
+                protocol_id,
+                acknowledgement,
                 reference,
                 status,
                 short,
             } => {
                 self.actions.push(SdsAction::Report {
                     source,
+                    group,
+                    protocol_id,
+                    acknowledgement,
                     reference,
                     status,
                     short,
@@ -437,6 +447,9 @@ enum PendingAction<'a> {
     },
     Report {
         source: u32,
+        group: bool,
+        protocol_id: Option<u8>,
+        acknowledgement: bool,
         reference: u8,
         status: u8,
         short: bool,
@@ -512,15 +525,19 @@ impl<'a> Plan<'a> {
             }
             SdsEvent::Report {
                 destination,
+                protocol_id,
                 reference,
                 status,
             } => {
                 let destination = TetraAddress::new(destination, SsiType::Issi);
                 validate_destination(destination)?;
+                if protocol_id < 128 {
+                    return Err(SdsError::InvalidValue);
+                }
                 PendingAction::Uplink {
                     destination,
                     body: UplinkBody::Receipt {
-                        protocol_id: TEXT_PROTOCOL_ID,
+                        protocol_id,
                         reference,
                         status,
                         ack: false,
@@ -556,6 +573,9 @@ impl<'a> Plan<'a> {
                 Self {
                     first: PendingAction::Report {
                         source,
+                        group,
+                        protocol_id: None,
+                        acknowledgement: false,
                         reference,
                         status,
                         short: true,
@@ -601,12 +621,16 @@ impl<'a> Plan<'a> {
             },
             Some(Tl::Report {
                 protocol_id,
+                acknowledgement,
                 reference,
                 status,
                 ack_required,
             }) => Self {
                 first: PendingAction::Report {
                     source,
+                    group,
+                    protocol_id: Some(protocol_id),
+                    acknowledgement,
                     reference,
                     status,
                     short: false,
@@ -712,6 +736,7 @@ enum Tl<'a> {
     },
     Report {
         protocol_id: u8,
+        acknowledgement: bool,
         reference: u8,
         status: u8,
         ack_required: bool,
@@ -732,6 +757,7 @@ fn decode_tl(bits: BitView<'_>) -> Result<Option<Tl<'_>>, SdsError> {
         })),
         kind @ (1 | 2) if bits.len() >= 32 && (kind == 2 || flags & 1 == 0) => Ok(Some(Tl::Report {
             protocol_id,
+            acknowledgement: kind == 2,
             reference: bits.read(24, 8)? as u8,
             status: bits.read(16, 8)? as u8,
             ack_required: kind == 1 && flags & 8 != 0,

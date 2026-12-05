@@ -21,6 +21,7 @@ pub fn default_test_config_ms() -> StackConfig {
         ms: Some(default_ms_info()),
         telemetry: None,
         control: None,
+        interface: Default::default(),
     }
 }
 

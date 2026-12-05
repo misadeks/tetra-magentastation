@@ -65,7 +65,7 @@ fn receive_only_mm_rejects_registration_sources_without_state_or_wire_actions() 
         engine.handle(Event::Downlink(bits("011000").view())),
         Err(tetra_ms_types::bits::BitError::Truncated.into())
     );
-    for event in [Event::LinkBreak, Event::LinkReopen, Event::LinkBreak, Event::LinkReopen] {
+    for event in [Event::LinkBreak, Event::LinkReopen, Event::LinkBreak] {
         engine.handle(event).unwrap();
     }
     let before = engine.state().clone();
@@ -80,7 +80,7 @@ fn receive_only_mm_rejects_registration_sources_without_state_or_wire_actions() 
         Err(Error::ReceiveOnly),
     );
     assert_eq!(engine.state(), &before);
-    assert_eq!(engine.action_count(), 4);
+    assert_eq!(engine.action_count(), 3);
 }
 
 #[test]
@@ -332,7 +332,7 @@ fn initial_registration_bounds_and_invalid_policy_are_atomic() {
     );
     assert_eq!(engine.state(), &before);
     assert_eq!(engine.action_count(), 0);
-    for event in [Event::LinkBreak, Event::LinkReopen, Event::LinkBreak, Event::LinkReopen] {
+    for event in [Event::LinkBreak, Event::LinkReopen, Event::LinkBreak] {
         engine.handle(event).unwrap();
     }
     let before = engine.state().clone();
@@ -341,7 +341,7 @@ fn initial_registration_bounds_and_invalid_policy_are_atomic() {
         Err(Error::ActionCapacity)
     );
     assert_eq!(engine.state(), &before);
-    assert_eq!(engine.action_count(), 4);
+    assert_eq!(engine.action_count(), 3);
 }
 
 #[test]
@@ -672,12 +672,11 @@ fn output_backpressure_preserves_state_and_previous_actions() {
     activate(&mut engine);
     // Each event reserves room for its worst case before changing state.
     engine.handle(Event::LinkBreak).unwrap();
-    engine.handle(Event::LinkReopen).unwrap();
     let before = engine.state().clone();
-    assert_eq!(engine.handle(Event::LinkBreak), Err(Error::ActionCapacity));
+    assert_eq!(engine.handle(Event::LinkReopen), Err(Error::ActionCapacity));
     assert_eq!(engine.state(), &before);
-    assert_eq!(drain(&mut engine).len(), 4);
-    engine.handle(Event::LinkBreak).unwrap();
+    assert_eq!(drain(&mut engine).len(), 3);
+    engine.handle(Event::LinkReopen).unwrap();
 }
 
 #[test]
@@ -862,9 +861,10 @@ fn group_confirm_preserves_wire_order_but_filter_is_sorted_and_unique() {
 
 #[test]
 fn full_group_filter_amendment_checks_final_capacity_atomically() {
-    let mut engine = core(&[]);
+    let mut engine = core(&(0..63).collect::<Vec<_>>());
     register(&mut engine);
-    engine.configure_groups(&(0..63).collect::<Vec<_>>()).unwrap();
+    engine.handle(Event::Downlink(bits("1011000").view())).unwrap();
+    drain(&mut engine);
     let requests = [GroupRequest {
         gssi: 64,
         operation: GroupOperation::Attach { class_of_usage: 3 },
@@ -889,6 +889,147 @@ fn full_group_filter_amendment_checks_final_capacity_atomically() {
     assert_eq!(engine.state().attached_gssis.as_slice().len(), MAX_GROUPS);
     assert!(!engine.state().attached_gssis.contains(&0));
     assert!(engine.state().attached_gssis.contains(&64));
+}
+
+#[test]
+fn omitted_groups_in_success_and_partial_acknowledgements_are_reconciled() {
+    let mut engine = core(&[]);
+    register(&mut engine);
+    let initial = [100, 200].map(|gssi| GroupRequest {
+        gssi,
+        operation: GroupOperation::Attach { class_of_usage: 4 },
+    });
+    engine
+        .handle(Event::Groups {
+            handle: 1,
+            detach_all: false,
+            report_requested: false,
+            requests: &initial,
+        })
+        .unwrap();
+    drain(&mut engine);
+    engine.handle(Event::Downlink(bits("1011000").view())).unwrap();
+    drain(&mut engine);
+    assert_eq!(engine.state().attached_gssis.as_slice(), [100, 200]);
+    let changes = [
+        GroupRequest {
+            gssi: 100,
+            operation: GroupOperation::Detach { reason: 2 },
+        },
+        GroupRequest {
+            gssi: 300,
+            operation: GroupOperation::Attach { class_of_usage: 3 },
+        },
+        GroupRequest {
+            gssi: 400,
+            operation: GroupOperation::Attach { class_of_usage: 5 },
+        },
+    ];
+    engine
+        .handle(Event::Groups {
+            handle: 2,
+            detach_all: false,
+            report_requested: false,
+            requests: &changes,
+        })
+        .unwrap();
+    drain(&mut engine);
+    let mut ack = group_ack(&[], &[300]);
+    ack.view_mut().write(4, 1, 1).unwrap();
+    engine.handle(Event::Downlink(ack.view())).unwrap();
+    assert_eq!(engine.state().attached_gssis.as_slice(), [200, 400]);
+    let events = drain(&mut engine);
+    let Action::GroupConfirm { attached, detached, .. } = &events[1] else {
+        panic!()
+    };
+    assert_eq!(attached.iter().map(|g| (g.gssi, g.class_of_usage)).collect::<Vec<_>>(), [(400, 5)]);
+    assert!(detached.as_slice().contains(&100));
+    assert!(detached.as_slice().contains(&300));
+}
+
+#[test]
+fn implicit_attachment_uses_requested_class_and_received_default_lifetime() {
+    let mut engine = core(&[123]);
+    activate(&mut engine);
+    drain(&mut engine);
+    let mut accept = bits("01010111");
+    accept.push(5, 0).unwrap();
+    accept.push(1, 1).unwrap();
+    accept.push(4, 1).unwrap();
+    accept.push(11, 2).unwrap();
+    accept.push(2, 2).unwrap();
+    accept.push(1, 0).unwrap();
+    engine.handle(Event::Downlink(accept.view())).unwrap();
+    drain(&mut engine);
+    assert!(engine.state().attached_gssis.is_empty());
+    engine.handle(Event::Downlink(bits("1011000").view())).unwrap();
+    let events = drain(&mut engine);
+    let Action::GroupConfirm { attached, .. } = &events[1] else {
+        panic!()
+    };
+    let group = attached.iter().next().unwrap();
+    assert_eq!(
+        (group.gssi, group.class_of_usage, group.lifetime),
+        (123, tetra_ms_core::mm::GROUP_CLASS_OF_USAGE, 2)
+    );
+}
+
+#[test]
+fn rejected_detachment_and_implicit_successful_detachment_keep_the_right_membership() {
+    let mut engine = core(&[123]);
+    register(&mut engine);
+    engine.handle(Event::Downlink(bits("1011000").view())).unwrap();
+    drain(&mut engine);
+    let changes = [
+        GroupRequest {
+            gssi: 123,
+            operation: GroupOperation::Detach { reason: 2 },
+        },
+        GroupRequest {
+            gssi: 456,
+            operation: GroupOperation::Attach { class_of_usage: 4 },
+        },
+    ];
+    engine
+        .handle(Event::Groups {
+            handle: 1,
+            detach_all: false,
+            report_requested: false,
+            requests: &changes,
+        })
+        .unwrap();
+    drain(&mut engine);
+    let mut rejected = group_ack(&[123], &[]);
+    rejected.view_mut().write(4, 1, 1).unwrap();
+    engine.handle(Event::Downlink(rejected.view())).unwrap();
+    drain(&mut engine);
+    assert_eq!(engine.state().attached_gssis.as_slice(), [123, 456]);
+    engine
+        .handle(Event::Groups {
+            handle: 2,
+            detach_all: false,
+            report_requested: false,
+            requests: &changes[..1],
+        })
+        .unwrap();
+    drain(&mut engine);
+    engine.handle(Event::Downlink(bits("1011000").view())).unwrap();
+    assert_eq!(engine.state().attached_gssis.as_slice(), [456]);
+    let actions = drain(&mut engine);
+    let Action::GroupConfirm { detached, .. } = &actions[1] else {
+        panic!()
+    };
+    assert_eq!(detached.as_slice(), [123]);
+}
+
+#[test]
+fn rejection_without_required_group_details_is_atomic() {
+    let mut engine = core(&[123]);
+    register(&mut engine);
+    let before = engine.state().clone();
+    assert_eq!(engine.handle(Event::Downlink(bits("1011100").view())), Err(Error::InvalidPdu));
+    assert_eq!(engine.state(), &before);
+    assert!(drain(&mut engine).is_empty());
 }
 
 #[test]

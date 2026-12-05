@@ -25,6 +25,9 @@ impl CcMsSubentity {
         });
     }
     pub fn push_uplink_speech(&mut self, id: u16, frame_bits: u16, data: &[u8]) {
+        if self.require_tx_intent && !self.tx_intent.contains(&id) {
+            return;
+        }
         let Some(call) = self.core.calls.get_mut(&id) else { return };
         if !call.accepts_uplink() {
             return;
@@ -34,11 +37,22 @@ impl CcMsSubentity {
         if audio.frames.len() >= UPLINK_SOURCE_MAX_FRAMES {
             audio.frames.pop_front();
         }
-        audio.frames.push_back(data);
+        audio.frames.push_back((std::time::Instant::now(), data));
     }
     pub fn drive_uplink_source(&mut self, queue: &mut MessageQueue) {
         let Some(id) = self.core.transmit_target() else { return };
-        let Some(data) = self.audio.get_mut(&id).and_then(|audio| audio.frames.pop_front()) else {
+        if self.require_tx_intent && !self.tx_intent.contains(&id) {
+            return;
+        }
+        let Some(audio) = self.audio.get_mut(&id) else { return };
+        while audio
+            .frames
+            .front()
+            .is_some_and(|(created, _)| created.elapsed() >= std::time::Duration::from_millis(crate::ms_interface::SPEECH_MAX_AGE_MS))
+        {
+            audio.frames.pop_front();
+        }
+        let Some((_, data)) = audio.frames.pop_front() else {
             return;
         };
         self.core.transmitted(id).expect("portable transmit target");

@@ -13,6 +13,7 @@ pub mod umac;
 pub mod network;
 
 pub mod management;
+pub mod ms_interface;
 pub mod net_control;
 pub mod net_telemetry;
 

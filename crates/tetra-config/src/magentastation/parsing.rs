@@ -116,6 +116,7 @@ pub fn from_toml_str(toml_str: &str) -> Result<StackConfig, Box<dyn std::error::
         ms: root.ms.map(ms_dto_to_cfg),
         telemetry: None,
         control: None,
+        interface: root.interface.map(Into::into).unwrap_or_default(),
     };
 
     // Radio-style MS: seed the SDR's initial RX (downlink) center from the first
@@ -217,6 +218,8 @@ struct TomlConfigRoot {
     #[serde(skip_serializing_if = "Option::is_none")]
     command: Option<CfgControlDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    interface: Option<super::InterfaceDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     ms: Option<CfgMsDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
     duplex_table: Option<DuplexTableDto>,
@@ -262,6 +265,7 @@ fn cfg_to_root(cfg: &StackConfig) -> TomlConfigRoot {
         cell_info: super::cfg_to_cell_dto(&cfg.cell),
         telemetry: cfg.telemetry.as_ref().map(cfg_telemetry_to_dto),
         command: cfg.control.as_ref().map(cfg_control_to_dto),
+        interface: Some((&cfg.interface).into()),
         ms: cfg.ms.as_ref().map(cfg_to_ms_dto),
         duplex_table: if duplex_table_is_default(&cfg.duplex_table) {
             None
@@ -346,6 +350,11 @@ pub fn is_operational_only_change(current: &StackConfig, incoming: &StackConfig)
 /// Redacted fields: control/telemetry HTTP Basic passwords.
 pub fn to_toml_string_redacted(cfg: &StackConfig) -> Result<String, String> {
     let mut root = cfg_to_root(cfg);
+    if let Some(interface) = root.interface.as_mut()
+        && interface.token.is_some()
+    {
+        interface.token = Some(REDACTED_SECRET.to_string());
+    }
     if let Some(c) = root.command.as_mut()
         && c.password.is_some()
     {
@@ -370,6 +379,9 @@ pub fn to_toml_string_redacted(cfg: &StackConfig) -> Result<String, String> {
 /// (not the sentinel) is kept as supplied. Removing a section entirely is an
 /// honest edit and is left as-is (the secret is dropped with its section).
 pub fn restore_redacted_secrets(mut incoming: StackConfig, current: &StackConfig) -> StackConfig {
+    if incoming.interface.token.as_ref().is_some_and(|s| s.as_ref() == REDACTED_SECRET) {
+        incoming.interface.token = current.interface.token.clone();
+    }
     if let Some(ctrl) = incoming.control.as_mut()
         && let Some((user, pass)) = ctrl.credentials.clone()
         && pass == REDACTED_SECRET
@@ -535,6 +547,30 @@ attach_groups = []
         }
         let restored = from_toml_str(&to_toml_string_redacted(&current).unwrap()).unwrap();
         assert!(is_operational_only_change(&current, &restored));
+    }
+
+    #[test]
+    fn unified_interface_defaults_validation_and_secret_roundtrip() {
+        let default = from_toml_str(MS_TOML).unwrap();
+        assert_eq!(default.interface.port, 9100);
+        assert_eq!(default.interface.mode, super::super::InterfaceMode::Server);
+        for section in [
+            "[interface]\nbind = \"0.0.0.0\"\n",
+            "[interface]\nport = 0\n",
+            "[interface]\ntoken = \"short\"\n",
+            "[interface]\nallowed_origins = [\"*\"]\n",
+            "[interface]\nunrecognized = true\n",
+            "[command]\nhost = \"localhost\"\nport = 9102\n",
+        ] {
+            assert!(from_toml_str(&format!("{MS_TOML}\n{section}")).is_err());
+        }
+        let secret = "local-test-token-at-least-32-bytes-long";
+        let current = from_toml_str(&format!("{MS_TOML}\n[interface]\ntoken = \"{secret}\"\n")).unwrap();
+        let redacted = to_toml_string_redacted(&current).unwrap();
+        assert!(!redacted.contains(secret));
+        let restored = restore_redacted_secrets(from_toml_str(&redacted).unwrap(), &current);
+        assert!(to_toml_string(&restored).unwrap().contains(secret));
+        assert!(!is_operational_only_change(&default, &current));
     }
 
     #[test]
@@ -979,6 +1015,9 @@ host = "127.0.0.1"
 port = 9000
 username = "ui-operator"
 password = "supersecret"
+
+[interface]
+mode = "Legacy"
 "#;
 
     #[test]

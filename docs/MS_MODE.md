@@ -1,142 +1,170 @@
-# MS architecture and limitations
+# How the MS works
 
 MagentaStation implements the mobile-station side of TETRA V+D.
 [BlueStation](https://github.com/MidnightBlueLabs/tetra-bluestation) is its
-original project and base-station counterpart. The implementation references
-ETSI TS 100 392-2 V3.10.1 (2023-03).
+original project and base-station counterpart. The stack references
+ETSI TS 100 392-2 V3.10.1.
 
-## Components
+## Parts
 
 ```text
-Slint MMI or another application (UI, microphone/speaker, ACELP)
-    | control / telemetry / speech: binary WebSocket JSON
-Application/platform adapters (tetra-entities, tetra-config)
-    | events and actions
-tetra-ms-core (LLC, MAC/RA/reassembly, MM, MLE, CMCE, SDS)
+Browser editor / native MMI
+    | authenticated HTTP and WebSocket
+MS host: setup, codeplug, shared data, health and controller ownership
+    | commands, observations and coded speech
+Radio child: protocol adapters, timing and device I/O
     |
-tetra-ms-types (TDMA, identities, packed bits, frequencies)
-
-Host PHY/LMAC -> tetra-phy-core (logical-channel coding)
+Portable protocol and channel-coding libraries
     |
-SoapySDR: receive downlink, transmit granted uplink bursts
+SDR
 ```
 
-The protocol state machines live in the allocator-free core. Application adapters
-translate SAPs/buffers, track receipts, queue speech, log events, and handle
-configuration, threads and drivers. The optional C ABI exposes independently
-owned protocol components; it is not another implementation of the stack.
+The host stays running when radio programming requires a child restart.
+The editor can save a draft while the radio is active. Saved, selected for
+the next start, and actually running are separate states.
 
-Portable types in `tetra-ms-types` need neither `std` nor an allocator by default.
-The application-support crates use `std`, allocating buffers and shared metadata;
-they are not GUI-specific and can run on headless or embedded-Linux hosts.
-An OS-less target supplies its own HAL and calls the portable libraries.
-See the [dependency boundary](PORTABLE_MS.md#portability-boundary).
+Host TOML holds device/service setup. SQLite holds codeplug versions and
+shared user data. Database writes, parsing, backups and migrations stay off
+the radio-processing path. Stored settings and shared records use typed SQL
+columns and relations, not JSON record bodies. See [Settings](MS_CONFIG.md)
+and the [full SQLite schema](SQLITE_SCHEMA.md).
 
-`MessageRouter` takes its protocol clock from recovered downlink slots.
-While unsynchronized it can service configuration/state management, but does
-not invent TDMA ticks. `backend = "None"` is an offline management backend,
-not a radio simulator.
+The portable libraries contain the protocol state machines. Host adapters
+connect them to devices, sockets and files. `tetra-ms-types` does not need
+`std` or an allocator by default. The other portable cores are also usable
+without an OS; the caller supplies the device layer and clock.
+The optional C ABI exposes these same components, not another stack.
+See the [library boundary](PORTABLE_MS.md#portability-boundary).
 
-The SDR receives the serving-cell downlink and transmits discontinuous uplink
-bursts. The uplink carrier comes from SYSINFO; PHY rejects bursts before the
-TX retune. Speech coding runs in the external application, not the radio.
+Radio time comes from received downlink slots. Management and health timers
+do not invent TDMA ticks. Backend `None` supports offline management but does
+not simulate registration, calls or speech.
 
-### Physical ownership
+The SDR receives the serving cell and transmits on granted uplink slots.
+The engine uses the received network's duplex table and fresh SYSINFO for
+TX tuning. Losing or retuning the cell clears TX readiness.
+The native client handles audio devices and ACELP coding.
 
-Native `tetra_ms_core::mac::ownership::Handoff` retains one caller-owned immutable
-signalling/traffic payload. `select_reserved`, `select_fragment`, and
-`select_traffic` select work, not emission. MAC's existing queue capacities are
-unchanged. A second selection returns bounded backpressure while feedback is
-missing, including while the retained attempt has been cancelled.
+## Selecting work is not proof of transmission
 
-Feedback distinguishes `Deferred` (keep ownership), `Refused` (before emission),
-`Complete`, `PartialUnknown`, and `RestoreFailed`. Terminal feedback returns the
-exact selected payload for caller-driven recovery, not automatic retransmission.
-In the strict API only full physical completion advances a reserved continuation; completing an
-intermediate block does not complete the SDU receipt. Cancellation revokes future
-work but retains the old payload until terminal feedback. Reset epochs and attempt
-sequences do not wrap; old/cancelled completions cannot mutate newer MAC state.
-Keep the handoff paired with its MAC and alive across reset. Construct MAC through
-`Default` or `init_in_place`; its ownership fields are private.
+MAC can select a signalling or speech block before the device has sent it.
+`tetra_ms_core::mac::ownership::Handoff` keeps the caller's buffer until the
+device reports what happened. It allows one selected item at a time; the
+normal MAC queue limits do not change.
 
-Desktop UMAC/LMAC/PHY carry revocable physical attempts through SAP envelopes.
-Queueing or channel encoding does not mark a receipt transmitted. A PHY transport
-error/retune after presentation is `PartialUnknown`; a readiness rejection before
-presentation is `Refused`. The current device API's generation frontier proves
-only sample generation, **not full physical emission**.
+| Feedback | Meaning |
+| --- | --- |
+| `Deferred` | Still pending; keep the buffer |
+| `Refused` | Rejected before transmission |
+| `Complete` | The transport proved full physical completion |
+| `PartialUnknown` | Some transmission may have happened |
+| `RestoreFailed` | The transport could not restore the expected state |
 
-Default `UmacMs::new`/`try_new` preserve desktop progression using explicit
-`CompletionPolicy::LegacyGeneration` and `TxAttempt::new_legacy`. Frontier
-retirement emits distinct `TpGenerationFeedback`/`TmvGenerationFeedback`, not
-physical `Complete`. `Handoff::legacy_generation_complete` returns a separate
-`LegacyCompletion` without any physical disposition and advances only the legacy
-compatibility state. The legacy LLC receipt may become “transmitted” at this
-generation-feedback boundary, never when queued; this means transport generation
-under the compatibility contract and is **not physical emission evidence**.
+Cancellation prevents more work but keeps an already selected buffer until
+its final result. Old results cannot update a newer/reset operation.
+Construct MAC with `Default` or `init_in_place` and keep its handoff object
+alive across reset.
 
-`UmacMs::new_physical`/`try_new_physical` opt into strict reserved/direct/traffic
-handoffs using `CompletionPolicy::Physical` (`TxAttempt::new`). For these attempts,
-frontier retirement is `PartialUnknown`, never a fabricated physical completion.
-A transport with genuine completion evidence can explicitly call
-`PhyMs::physical_feedback`; mocked offline tests exercise that path. Desktop
-random access remains explicitly legacy even with these constructors; strict
-physical desktop RA is unsupported. The current device interface cannot
-independently prove full emission or restoration failure.
-Desktop `UmacMs::physical_recovery`/`take_physical_recovery` expose one retained
-uncertain outcome with its actual payload and receipt reporter. It blocks further
-physical selection until the application takes recovery responsibility. The
-legacy receipt remains pending: an uncertain emission is neither a successful
-transmission nor a pre-emission rejection that could trigger automatic retries.
-This retained outcome survives reset; no uncertain payload is replaced by a
-receipt-only placeholder.
+The current device interface proves sample generation, not full RF emission.
+That difference matters:
 
-Legacy native `reserved`/`traffic` and C ABI v1 remain eager selection adapters.
-C v1's fixed action layouts do not support the physical attempt/retention
-contract; receipt handles alone must not be interpreted as emission evidence.
-This API and its offline tests do not qualify RF timing or interoperability.
+- Default `UmacMs::new` / `try_new` use `CompletionPolicy::LegacyGeneration`.
+  Their completion means generated samples under the older behavior.
+- `UmacMs::new_physical` / `try_new_physical` use strict physical feedback for
+  reserved/direct/traffic work. Without real completion evidence, the result
+  is unknown, not successful.
+- A device with that evidence can call `PhyMs::physical_feedback`.
+  Strict physical random access is not supported by this adapter.
 
-## Capabilities and limits
+`physical_recovery` / `take_physical_recovery` return an uncertain result
+with its actual payload. The caller must take responsibility before another
+physical selection. Do not retry an uncertain transmission automatically.
 
-| Area | Implemented | Not implemented / limits |
+The older native reserved/traffic APIs and C ABI v1 remain selection-based
+interfaces. Their receipt handles do not prove physical emission. Offline
+tests do not qualify RF timing or interoperability.
+
+## What is supported
+
+| Area | Implemented | Limits |
 | --- | --- | --- |
-| PHY/LMAC | Downlink sync/demodulation, NUB/CUB uplink, control/TCH/S coding and STCH stealing | Other modulation modes; sample transport remains driver-dependent |
-| MAC | AACH/SYSINFO/RESOURCE/FRAG/END receive, identity filtering, random/reserved access and fragmentation | Encrypted fragments, extended allocation procedures; bounded queues |
-| LLC | Basic-link sequencing, early/piggyback/automatic ACKs, FCS and retries | Duplicate downlink delivery is retained; an outbound FCS flag does not append an FCS |
-| MLE | Initial selection, ordered scanning, manual survey/camp, network/class suitability, BREAK/REOPEN and routing | Full neighbor reselection/handover; no strongest-cell ranking |
-| MM | ITSI attach, retry/reject handling, group affiliation, detach and supported location updates | Alias adoption, authentication/OTAR, energy economy and enable/disable |
-| CMCE | Group, individual and duplex calls, floor control, restoration paths, DTMF and concurrent-call arbitration | Full supplementary services |
-| SDS | Data/status, SDS-TL transfer/report/ACK tracking, delivery/read reports and cancellation | Concatenated messages |
-| Speech | Decoded downlink bits/BFI and grant-gated uplink bits | No in-stack ACELP codec or audio device |
-| Interfaces | TNMM/TNCC/TNSDS, state, codeplug/config persistence and supervised restart | Management is application-defined, not standardized PEI |
+| PHY/LMAC | Downlink sync/demodulation, NUB/CUB uplink, control/TCH/S coding and STCH stealing | Other modulation modes; device timing needs qualification |
+| MAC | AACH/SYSINFO/RESOURCE/FRAG/END receive, identity filtering, access and fragmentation | No encrypted fragments or full extended allocations; bounded queues |
+| LLC | Basic-link sequencing, acknowledgements, FCS and retries | Duplicate downlink delivery remains possible; an outbound FCS flag does not append an FCS |
+| MLE | Ordered initial selection, manual survey/camp, suitability, BREAK/REOPEN and routing | No full neighbour handover or strongest-cell ranking |
+| MM | ITSI attach, retry/reject, group affiliation, detach, supported location updates and optional class-1 TAA1 authentication | No alias adoption, TAA2/OTAR, energy economy or enable/disable |
+| CMCE | Group/individual/duplex calls, floor control, restoration, DTMF and call arbitration | No full supplementary-service implementation |
+| SDS | Data/status and supported SDS-TL handling | No concatenated messages; durable result limits below |
+| Speech | Downlink bits/BFI and grant-checked uplink bits | No in-stack ACELP codec or audio device |
+| Host | Codeplug versions, shared contacts/history/outbox, health and radio restart | No exactly-once RF guarantee or automatic speech recording |
 
-There is no BS or monitor runtime, DMO, air-interface encryption or SNDCP
-packet-data service. Carrier override hints (including `rx_only`) are stored
-but not enforced by the radio; see the [configuration reference](MS_CONFIG.md#carrier-overrides).
-Schema entries for dormant procedures do not imply those procedures work.
+There is no base-station or monitor runtime, DMO, air encryption or SNDCP
+packet-data service. Declared message types do not mean every procedure works.
+The [SAP catalogue](MS_USER_SAP.md) marks implemented, partial and unsupported
+procedures. The [supplementary-service catalogue](MS_TNSS_CATALOG.md) does the
+same for TNSS.
 
-Software regression and cross-compilation do not establish live RF
-interoperability. Driver/sample timing, RF performance and embedded stack
-watermarks must be measured on the target setup.
+Carrier hints such as `rx_only` are kept for imports but are not an enforced
+TX lock. An empty affiliation list does not disable registration.
+
+## Clients and stored history
+
+One configured listener serves the editor and `/ms`, using
+`magentastation-host-v1`. Clients sign in and receive their allowed roles.
+Several management clients can coexist with one radio controller.
+Opening the editor does not take control from the native MMI.
+
+Each connection starts with current state. Slow clients disconnect and reload
+that state. Old-session commands and speech cannot control a new session.
+Disconnect stops client transmit intent without deregistering the station.
+PTT/release uses reliable commands; expired speech is dropped.
+
+The station records messages and calls even without an MMI. Contacts and read
+state are shared. Frontend caches are not the authority.
+`recording_gaps` notes known lost observations or an uncertain history ending;
+it does not contain audio.
+
+The outbox separates a saved job, stack acceptance, transmission and a remote
+report. This backend cannot match a lower-layer local result to a send or
+reliably match reused remote report references across restarts. It therefore
+does not turn acceptance into "sent" or "delivered." Restored uncertain sends
+are not automatically repeated.
+
+See the [API guide](../examples/ms-interface/README.md) and
+[exact host contract](../bins/magentastation/HOST_API.md). The native MMI is
+a separate consumer; this repository does not change it.
+
+## Transport choice
+
+WebSocket with JSON gives browsers and native clients one bidirectional API.
+It carries commands, observations and coded speech. It does not need a browser
+proxy, protobuf toolchain or separate settings service.
+
+JSON is less compact than binary speech. Protobuf would shrink some payloads,
+but would not fix TCP blocking or prove RF delivery. Keep large management
+transfers on a separate authenticated management connection while audio runs;
+both connections still use the same listener.
+
+The [offline regression](../bins/magentastation/tests/persistent_host.rs)
+measures control round trips while two clients read a large saved codeplug.
+That is a software check, not a live speech, RF or storage-media guarantee.
+Change the encoding only if target measurements show a real need.
 
 ## Source map
 
-Adapter paths below are relative to `crates/tetra-entities/src`; portable paths
-are relative to `crates`:
+Adapter paths start at `crates/tetra-entities/src`; portable paths start at
+`crates`.
 
-| Layer | Application/platform adapter | Portable implementation |
+| Layer | Host adapter | Portable code |
 | --- | --- | --- |
 | LLC | `llc/llc_ms.rs`, `llc/ms_adapter.rs` | `tetra-ms-core/src/llc.rs` |
-| MAC/RA | `umac/umac_ms.rs`, `umac/subcomp/ms_*.rs` | `tetra-ms-core/src/mac/`, `random_access.rs`, `reassembly.rs` |
+| MAC | `umac/umac_ms.rs`, `umac/subcomp/ms_*.rs` | `tetra-ms-core/src/mac/`, `random_access.rs`, `reassembly.rs` |
 | MLE | `mle/mle_ms.rs` | `tetra-ms-core/src/mle.rs` |
 | MM | `mm/mm_ms.rs` | `tetra-ms-core/src/mm.rs` |
 | CMCE/SDS | `cmce/cmce_ms.rs`, `cmce/subentities/` | `tetra-ms-core/src/cmce.rs`, `sds.rs` |
 | Coding | `lmac/lmac_ms.rs`, `lmac/components/` | `tetra-phy-core/src/` |
-| PHY | `phy/phy_ms.rs`, `phy/components/` | Platform adapter |
+| PHY | `phy/phy_ms.rs`, `phy/components/` | Caller/device adapter |
 
-Shared network PDU parsers remain because receiving infrastructure messages is
-part of MS operation. Existing `bluestation-*` interface identifiers and legacy
-external enum slots are compatibility vocabulary, not BS runtime selection.
-
-See [setup](MS_GETTING_STARTED.md), [configuration](MS_CONFIG.md),
-[application interface](../examples/ms-interface/README.md) and
-[portable Rust/C integration](PORTABLE_MS.md).
+Shared network PDU parsers are needed to receive infrastructure messages.
+Older `bluestation-*` identifiers and enum positions remain compatibility
+names; they do not enable a base-station runtime.

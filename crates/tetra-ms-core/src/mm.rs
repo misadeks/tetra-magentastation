@@ -2,7 +2,8 @@
 //!
 //! Time is supplied as elapsed recovered downlink slots. Drain actions before
 //! submitting more events; an event is rejected atomically on capacity errors.
-//! Security procedures and unsupported MM messages remain outside this engine.
+//! Optional class-1 TAA1 uses caller-owned authentication state and keys.
+//! Other security procedures and unsupported MM messages remain outside this engine.
 //!
 //! Owns the registration/temporary-registration conditions, T351 retries, N351
 //! rejection lockout, standalone group reconciliation/T353, and bounded ITSI
@@ -15,8 +16,8 @@
 //! minimal initial demands followed by standalone group affiliation, and minimal
 //! retry demands even for an infrastructure-command-triggered registration.
 //! Unsolicited accepts and repeated downlink groups retain application behavior.
-//! This is not a new implementation of previously unsupported security,
-//! D-LOCATION-UPDATE-PROCEEDING, or network-initiated group attachment procedures:
+//! This does not implement D-LOCATION-UPDATE-PROCEEDING or network-initiated
+//! group attachment procedures:
 //! those inputs return [`Error::UnsupportedPdu`] rather than changing state.
 //!
 //! The caller owns codeplug resolution, persistence, logging, transport receipts,
@@ -28,6 +29,7 @@
 //! Decoding borrows validated group elements; only the final queued actions own
 //! group arrays. Encoders write into one staged PDU before procedure state commits.
 
+pub mod authentication;
 mod registration;
 mod wire;
 
@@ -47,7 +49,8 @@ pub const MAX_REGISTRATION_ATTEMPTS: u8 = 5;
 pub const N351_MAX_SYSTEM_REJECTIONS: u8 = 4;
 pub const GROUP_CLASS_OF_USAGE: u8 = 4;
 pub const MAX_GROUPS: usize = 63;
-pub const ACTION_CAPACITY: usize = 8;
+// Keep the fixed ABI storage bound while retaining a full pending group request.
+pub const ACTION_CAPACITY: usize = 7;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -60,6 +63,9 @@ pub enum Error {
     ReceiveOnly,
     InvalidPdu,
     UnsupportedPdu(u8),
+    UnsupportedSecurityElement,
+    AuthenticationPending,
+    EntropyUnavailable,
     NotRegistered,
     GroupOperationPending,
     EmptyGroups,
@@ -335,6 +341,27 @@ pub struct GroupRequest {
     pub operation: GroupOperation,
 }
 
+impl GroupRequest {
+    fn packed(self) -> u32 {
+        match self.operation {
+            GroupOperation::Attach { class_of_usage } => self.gssi | (u32::from(class_of_usage) << 24),
+            GroupOperation::Detach { reason } => self.gssi | (u32::from(reason) << 24) | (1 << 31),
+        }
+    }
+
+    fn from_packed(value: u32) -> Self {
+        let argument = ((value >> 24) & 7) as u8;
+        Self {
+            gssi: value & 0xff_ffff,
+            operation: if value & (1 << 31) == 0 {
+                GroupOperation::Attach { class_of_usage: argument }
+            } else {
+                GroupOperation::Detach { reason: argument }
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroupOperation {
     Attach { class_of_usage: u8 },
@@ -452,6 +479,10 @@ pub struct MmEngine<const ACTIONS: usize> {
     config: Config,
     admission: AdmissionMode,
     state: MmState,
+    registration_groups: GroupSet,
+    // Keep requests once, packed outside actions so confirmations do not enlarge the action queue.
+    pending_requests: GroupList,
+    default_group_lifetime: u8,
     actions: Queue<Action, ACTIONS>,
 }
 
@@ -463,7 +494,7 @@ impl<const ACTIONS: usize> MmEngine<ACTIONS> {
     /// Target-specific action storage, including the queue length and padding.
     pub const ACTION_QUEUE_BYTES: usize = core::mem::size_of::<Queue<Action, ACTIONS>>();
 
-    fn initial_state(config: Config, groups: &[u32]) -> Result<MmState, Error> {
+    fn initial_state(config: Config) -> Result<MmState, Error> {
         config.validate()?;
         Ok(MmState {
             reg_state: RegState::Idle,
@@ -479,7 +510,7 @@ impl<const ACTIONS: usize> MmEngine<ACTIONS> {
             temporary_registration: false,
             serving_la: config.initial_la,
             out_of_service: false,
-            attached_gssis: GroupSet::from_slice(groups)?,
+            attached_gssis: GroupSet::new(),
             pending_group_op: None,
         })
     }
@@ -489,7 +520,10 @@ impl<const ACTIONS: usize> MmEngine<ACTIONS> {
         Ok(Self {
             config,
             admission: AdmissionMode::Active,
-            state: Self::initial_state(config, groups)?,
+            state: Self::initial_state(config)?,
+            registration_groups: GroupSet::from_slice(groups)?,
+            pending_requests: GroupList::new(),
+            default_group_lifetime: 0,
             actions: Queue::new(),
         })
     }
@@ -523,8 +557,11 @@ impl<const ACTIONS: usize> MmEngine<ACTIONS> {
             core::ptr::addr_of_mut!((*out).state.temporary_registration).write(false);
             core::ptr::addr_of_mut!((*out).state.serving_la).write(config.initial_la);
             core::ptr::addr_of_mut!((*out).state.out_of_service).write(false);
-            core::ptr::addr_of_mut!((*out).state.attached_gssis).write(attached);
+            core::ptr::addr_of_mut!((*out).state.attached_gssis).write(GroupSet::new());
             core::ptr::addr_of_mut!((*out).state.pending_group_op).write(None);
+            core::ptr::addr_of_mut!((*out).registration_groups).write(attached);
+            core::ptr::addr_of_mut!((*out).pending_requests).write(GroupList::new());
+            core::ptr::addr_of_mut!((*out).default_group_lifetime).write(0);
             Queue::init_at(core::ptr::addr_of_mut!((*out).actions));
             Ok(storage.assume_init_mut())
         }
@@ -567,9 +604,9 @@ impl<const ACTIONS: usize> MmEngine<ACTIONS> {
         Ok(())
     }
 
-    /// Replace the caller's desired groups before registration (or restored state).
+    /// Replace desired groups for registration without inventing confirmed affiliation.
     pub fn configure_groups(&mut self, groups: &[u32]) -> Result<(), Error> {
-        self.state.attached_gssis = GroupSet::from_slice(groups)?;
+        self.registration_groups = GroupSet::from_slice(groups)?;
         Ok(())
     }
 
@@ -606,6 +643,40 @@ impl<const ACTIONS: usize> MmEngine<ACTIONS> {
     /// not change protocol state or queued actions. No policy is retained.
     #[inline(never)]
     pub fn handle_with_registration(&mut self, event: Event<'_>, registration: &RegistrationConfig) -> Result<(), Error> {
+        self.handle_with_authentication(event, registration, &mut authentication::State::new(), None)
+    }
+
+    pub fn authentication_nonce_needed(&self, event: Event<'_>, security: &authentication::State) -> bool {
+        match event {
+            Event::Register | Event::Activate { .. } => true,
+            Event::Downlink(bits) => matches!(bits.read(0, 4), Ok(6)) || matches!(bits.read(0, 6), Ok(4)),
+            Event::Tick { elapsed_slots, .. } => {
+                self.state.reg_state == RegState::Registering && !security.pending() && elapsed_slots > self.state.t351_countdown
+            }
+            _ => false,
+        }
+    }
+
+    /// Use one security state per MM core and reset it when resetting/reconfiguring
+    /// the core or replacing its key. The key and fresh nonce are caller-owned.
+    pub fn handle_with_authentication(
+        &mut self,
+        event: Event<'_>,
+        registration: &RegistrationConfig,
+        security: &mut authentication::State,
+        context: Option<authentication::Context<'_>>,
+    ) -> Result<(), Error> {
+        let registration = RegistrationConfig {
+            class_of_ms: if context.is_some() {
+                registration.class_of_ms.with_authentication()
+            } else {
+                registration.class_of_ms
+            },
+            initial: InitialRegistration {
+                class_of_ms: context.is_some() || registration.initial.class_of_ms,
+                ..registration.initial
+            },
+        };
         if self.admission == AdmissionMode::ReceiveOnly {
             match event {
                 Event::Register | Event::Groups { .. } | Event::Deregister => return Err(Error::ReceiveOnly),
@@ -621,6 +692,10 @@ impl<const ACTIONS: usize> MmEngine<ACTIONS> {
                     wire::decode(bits)?;
                     return Err(Error::ReceiveOnly);
                 }
+                Event::Downlink(bits) if bits.read(0, 4)? == 1 => {
+                    authentication::decode(bits)?;
+                    return Err(Error::ReceiveOnly);
+                }
                 _ => {}
             }
         }
@@ -630,16 +705,35 @@ impl<const ACTIONS: usize> MmEngine<ACTIONS> {
         if !matches!(event, Event::Tick { .. }) && self.actions.free() < 5 {
             return Err(Error::ActionCapacity);
         }
-        match event {
+        let before_state = self.state.reg_state;
+        let before_attempts = self.state.attempts;
+        let restart_authentication = matches!(event, Event::Activate { cell, .. }
+            if security.pending() && self.state.current_cell.is_some_and(|old| old != cell));
+        if let Event::Activate { cell, .. } = event {
+            cell.validate()?;
+            if self.state.current_cell.is_some_and(|old| old != cell) {
+                if security.pending() && self.state.reg_state == RegState::Registering {
+                    self.state.reg_state = RegState::Idle;
+                    self.state.t351_countdown = 0;
+                }
+                security.clear();
+            }
+        }
+        let result = match event {
             Event::Activate {
                 cell,
                 registration_required,
                 system_wide_services,
                 force_register,
-            } => self.activate(cell, registration_required, system_wide_services, force_register, registration),
-            Event::Register => self.register(registration),
-            Event::Downlink(bits) => self.receive(bits, registration),
-            Event::LinkBreak => self.link_change(true),
+            } => self.activate(cell, registration_required, system_wide_services, force_register, &registration),
+            Event::Register => self.register(&registration),
+            Event::Downlink(bits) => self.receive(bits, &registration, security, context),
+            Event::LinkBreak => {
+                if security.pending() {
+                    security.cancel(authentication::Failure::Timeout);
+                }
+                self.link_change(true)
+            }
             Event::LinkReopen => self.link_change(false),
             Event::Groups {
                 handle,
@@ -651,8 +745,49 @@ impl<const ACTIONS: usize> MmEngine<ACTIONS> {
             Event::Tick {
                 elapsed_slots,
                 detach_transfer,
-            } => self.tick(elapsed_slots, detach_transfer),
+            } => self.tick(elapsed_slots, detach_transfer, security, context),
+        };
+        result?;
+        if !matches!(event, Event::Tick { .. })
+            && self.state.reg_state == RegState::Registering
+            && (before_state != RegState::Registering || before_attempts != self.state.attempts || restart_authentication)
+            && let Some(context) = context.filter(|context| context.authenticate_network)
+            && !security.pending()
+        {
+            self.start_authentication(context, security)?;
         }
+        Ok(())
+    }
+
+    fn start_authentication(&mut self, context: authentication::Context<'_>, security: &mut authentication::State) -> Result<(), Error> {
+        let sdu = security.start(context)?;
+        self.actions.push(Action::Send {
+            sdu,
+            priority: 3,
+            detach_receipt: false,
+        });
+        Ok(())
+    }
+
+    fn authentication_message(
+        &mut self,
+        message: authentication::Message,
+        context: Option<authentication::Context<'_>>,
+        security: &mut authentication::State,
+    ) -> Result<bool, Error> {
+        let outcome = security.receive(message, context, self.state.reg_state == RegState::Registering)?;
+        if let Some(sdu) = outcome.send {
+            self.actions.push(Action::Send {
+                sdu,
+                priority: 3,
+                detach_receipt: false,
+            });
+        }
+        if outcome.failure.is_some() {
+            self.state.reg_state = RegState::Registering;
+            self.downlink_reject(19, security)?;
+        }
+        Ok(outcome.failure.is_some())
     }
 
     // Keep procedure-specific PDU/action temporaries out of the dispatcher's
@@ -673,7 +808,7 @@ impl<const ACTIONS: usize> MmEngine<ACTIONS> {
             &mut bits,
             LocationUpdateType::ItsiAttach,
             self.config,
-            self.state.attached_gssis.as_slice(),
+            self.registration_groups.as_slice(),
             registration,
         )?;
         self.state.attempts = 0;
@@ -745,7 +880,7 @@ impl<const ACTIONS: usize> MmEngine<ACTIONS> {
             if self.admission == AdmissionMode::ReceiveOnly {
                 return Err(Error::ReceiveOnly);
             }
-            wire::initial_location_update(&mut bits, lu, self.config, self.state.attached_gssis.as_slice(), registration)?;
+            wire::initial_location_update(&mut bits, lu, self.config, self.registration_groups.as_slice(), registration)?;
         }
         self.state.current_cell = Some(cell);
         self.state.serving_la = cell.la;
@@ -784,6 +919,10 @@ impl<const ACTIONS: usize> MmEngine<ACTIONS> {
         }
         let mut sdu = PackedBits::new();
         wire::groups(&mut sdu, detach_all, requests)?;
+        let mut pending = GroupList::new();
+        for request in requests {
+            pending.push(request.packed())?;
+        }
         self.actions.push(Action::Send {
             sdu,
             priority: 3,
@@ -795,21 +934,56 @@ impl<const ACTIONS: usize> MmEngine<ACTIONS> {
             handle,
             t353_countdown: T353_TIMEOUT_SLOTS,
         });
+        self.pending_requests = pending;
         Ok(())
     }
 
     #[inline(never)]
-    fn receive(&mut self, bits: BitView<'_>, registration: &RegistrationConfig) -> Result<(), Error> {
+    fn receive(
+        &mut self,
+        bits: BitView<'_>,
+        registration: &RegistrationConfig,
+        security: &mut authentication::State,
+        context: Option<authentication::Context<'_>>,
+    ) -> Result<(), Error> {
         let pdu = wire::decode(bits)?;
-        self.downlink(&pdu, registration)
+        if let wire::Downlink::Authentication(message) = pdu {
+            return self.authentication_message(message, context, security).map(|_| ());
+        }
+        if let wire::Downlink::Accept { authentication, .. } = &pdu {
+            if let Some(message) = authentication
+                && self.authentication_message(*message, context, security)?
+            {
+                return Ok(());
+            }
+            if !security.accepts_location()
+                || context.is_some_and(|context| {
+                    security.status().failure.is_some() || (context.authenticate_network && !security.status().network_authenticated)
+                })
+            {
+                return Err(Error::AuthenticationPending);
+            }
+        }
+        self.downlink(&pdu, registration, security)
     }
 
-    fn downlink(&mut self, pdu: &wire::Downlink<'_>, registration: &RegistrationConfig) -> Result<(), Error> {
+    fn downlink(
+        &mut self,
+        pdu: &wire::Downlink<'_>,
+        registration: &RegistrationConfig,
+        security: &mut authentication::State,
+    ) -> Result<(), Error> {
         match pdu {
             wire::Downlink::Command { report, mni } => self.downlink_command(*report, *mni, registration),
-            wire::Downlink::Accept { temporary, groups } => self.downlink_accept(*temporary, groups.as_ref()),
-            wire::Downlink::Reject { cause } => self.downlink_reject(*cause),
-            wire::Downlink::GroupAck { groups } => self.downlink_group_ack(groups),
+            wire::Downlink::Accept {
+                temporary,
+                groups,
+                default_group_lifetime,
+                ..
+            } => self.downlink_accept(*temporary, groups.as_ref(), *default_group_lifetime, security),
+            wire::Downlink::Reject { cause } => self.downlink_reject(*cause, security),
+            wire::Downlink::GroupAck { all_accepted, groups } => self.downlink_group_ack(*all_accepted, groups),
+            wire::Downlink::Authentication(_) => unreachable!(),
         }
     }
 
@@ -827,7 +1001,7 @@ impl<const ACTIONS: usize> MmEngine<ACTIONS> {
             &mut sdu,
             LocationUpdateType::DemandLocationUpdating,
             self.config,
-            self.state.attached_gssis.as_slice(),
+            self.registration_groups.as_slice(),
             report,
             registration.class_of_ms,
         )?;
@@ -838,23 +1012,45 @@ impl<const ACTIONS: usize> MmEngine<ACTIONS> {
     }
 
     #[inline(never)]
-    fn downlink_accept(&mut self, temporary: bool, groups: Option<&wire::GroupElements<'_>>) -> Result<(), Error> {
+    fn downlink_accept(
+        &mut self,
+        temporary: bool,
+        groups: Option<&wire::GroupElements<'_>>,
+        default_group_lifetime: u8,
+        security: &mut authentication::State,
+    ) -> Result<(), Error> {
         if self.state.reg_state == RegState::Registered {
             return Ok(());
         }
         let mut attached = GroupAttachments::new();
-        let mut new_groups = self.state.attached_gssis;
+        let mut new_groups = GroupSet::new();
         if let Some(groups) = groups {
             groups.attachments(&mut attached)?;
-            new_groups = GroupSet::new();
             for group in attached.iter() {
                 new_groups.insert(group.gssi)?;
             }
         }
-        let post_attach = !new_groups.is_empty() && self.state.pending_group_op.is_none();
+        let requested = if self.registration_groups.is_empty() {
+            new_groups
+        } else {
+            self.registration_groups
+        };
+        let post_attach = !requested.is_empty() && self.state.pending_group_op.is_none();
         let mut sdu = PackedBits::new();
+        let mut pending = GroupList::new();
         if post_attach {
-            wire::attach_set(&mut sdu, &new_groups)?;
+            wire::attach_set(&mut sdu, &requested)?;
+            for &gssi in requested.iter() {
+                pending.push(
+                    GroupRequest {
+                        gssi,
+                        operation: GroupOperation::Attach {
+                            class_of_usage: GROUP_CLASS_OF_USAGE,
+                        },
+                    }
+                    .packed(),
+                )?;
+            }
         }
         self.state.temporary_registration = temporary;
         self.state.reg_state = RegState::Registered;
@@ -862,8 +1058,10 @@ impl<const ACTIONS: usize> MmEngine<ACTIONS> {
             self.state.registered_cell = self.state.pending_cell;
         }
         self.state.t351_countdown = 0;
+        security.location_accepted();
         self.state.system_rejection_count = 0;
         self.state.attached_gssis = new_groups;
+        self.default_group_lifetime = default_group_lifetime;
         self.queue_registration_identities(&new_groups);
         self.queue_registration_success(&attached);
         if post_attach {
@@ -878,19 +1076,23 @@ impl<const ACTIONS: usize> MmEngine<ACTIONS> {
                 handle: 0,
                 t353_countdown: T353_TIMEOUT_SLOTS,
             });
+            self.pending_requests = pending;
         }
         Ok(())
     }
 
     #[inline(never)]
-    fn downlink_reject(&mut self, cause: u8) -> Result<(), Error> {
+    fn downlink_reject(&mut self, cause: u8, security: &mut authentication::State) -> Result<(), Error> {
         if self.state.reg_state != RegState::Registering {
             return Ok(());
         }
         self.state.t351_countdown = 0;
+        if security.pending() {
+            security.cancel(authentication::Failure::Rejected);
+        }
         match cause {
             5 | 6 | 9 | 10 if self.state.attempts < MAX_REGISTRATION_ATTEMPTS => return Ok(()),
-            1 | 2 | 12 => {
+            1 | 2 | 12 | 19 => {
                 self.state.system_rejection_count = self.state.system_rejection_count.saturating_add(1);
                 if self.state.system_rejection_count >= N351_MAX_SYSTEM_REJECTIONS {
                     self.state.left_system = true;
@@ -904,29 +1106,43 @@ impl<const ACTIONS: usize> MmEngine<ACTIONS> {
     }
 
     #[inline(never)]
-    fn downlink_group_ack(&mut self, groups: &wire::GroupElements<'_>) -> Result<(), Error> {
+    fn downlink_group_ack(&mut self, all_accepted: bool, groups: &wire::GroupElements<'_>) -> Result<(), Error> {
         let Some(op) = self.state.pending_group_op else { return Ok(()) };
         let mut attached = GroupAttachments::new();
         let mut detached = GroupList::new();
         groups.collect(&mut attached, &mut detached)?;
-        let mut next = self.state.attached_gssis;
-        if op.detach_all {
-            next = GroupSet::new();
-            for group in attached.iter() {
-                next.insert(group.gssi)?;
+        if !all_accepted && attached.is_empty() && detached.is_empty() {
+            return Err(Error::InvalidPdu);
+        }
+        for packed in self.pending_requests.iter() {
+            let request = GroupRequest::from_packed(*packed);
+            if attached.iter().any(|group| group.gssi == request.gssi) || detached.as_slice().contains(&request.gssi) {
+                continue;
             }
-        } else {
-            for gssi in detached.iter() {
-                next.remove(gssi);
-            }
-            for group in attached.iter() {
-                if !detached.as_slice().contains(&group.gssi) {
-                    next.insert(group.gssi)?;
+            match request.operation {
+                GroupOperation::Attach { class_of_usage } => {
+                    attached.push(request.gssi, self.default_group_lifetime, class_of_usage)?;
                 }
+                GroupOperation::Detach { .. } => detached.push(request.gssi)?,
+            }
+        }
+        let mut next = if op.detach_all {
+            GroupSet::new()
+        } else {
+            self.state.attached_gssis
+        };
+        for gssi in detached.iter() {
+            next.remove(gssi);
+        }
+        for group in attached.iter() {
+            if !detached.as_slice().contains(&group.gssi) {
+                next.insert(group.gssi)?;
             }
         }
         self.state.attached_gssis = next;
+        self.registration_groups = next;
         self.state.pending_group_op = None;
+        self.pending_requests = GroupList::new();
         self.queue_identities(&next, &detached);
         self.queue_group_confirm(op, &attached, &detached);
         Ok(())
@@ -964,7 +1180,13 @@ impl<const ACTIONS: usize> MmEngine<ACTIONS> {
     }
 
     #[inline(never)]
-    fn tick(&mut self, mut elapsed: u32, transfer: TransferState) -> Result<(), Error> {
+    fn tick(
+        &mut self,
+        mut elapsed: u32,
+        transfer: TransferState,
+        security: &mut authentication::State,
+        context: Option<authentication::Context<'_>>,
+    ) -> Result<(), Error> {
         let mut available_slots = elapsed;
         let mut needed = 0;
         if self.state.reg_state == RegState::Detaching {
@@ -987,14 +1209,26 @@ impl<const ACTIONS: usize> MmEngine<ACTIONS> {
         if self.state.pending_group_op.is_some_and(|op| available_slots > op.t353_countdown) {
             needed += 1;
         }
-        if self.state.reg_state == RegState::Registering {
+        if security.pending() && available_slots >= security.remaining() && self.state.reg_state == RegState::Registering {
+            needed += 1;
+        }
+        if self.state.reg_state == RegState::Registering && !security.pending() {
             let mut until_retry = self.state.t351_countdown + 1;
             let mut attempts = self.state.attempts;
-            while available_slots >= until_retry && attempts < MAX_REGISTRATION_ATTEMPTS {
-                needed += 2;
-                available_slots -= until_retry;
-                attempts += 1;
-                until_retry = T351_TIMEOUT_SLOTS + 1;
+            if context.is_some_and(|context| context.authenticate_network) {
+                if available_slots >= until_retry && attempts < MAX_REGISTRATION_ATTEMPTS {
+                    needed += 3;
+                    if available_slots - until_retry >= authentication::T354_SLOTS {
+                        needed += 1;
+                    }
+                }
+            } else {
+                while available_slots >= until_retry && attempts < MAX_REGISTRATION_ATTEMPTS {
+                    needed += 2;
+                    available_slots -= until_retry;
+                    attempts += 1;
+                    until_retry = T351_TIMEOUT_SLOTS + 1;
+                }
             }
         }
         if needed > self.actions.free() {
@@ -1004,17 +1238,23 @@ impl<const ACTIONS: usize> MmEngine<ACTIONS> {
             if self.state.reg_state != RegState::Detaching
                 && self.state.reg_state != RegState::Registering
                 && self.state.pending_group_op.is_none()
+                && !security.pending()
             {
                 break;
             }
-            self.tick_once(transfer)?;
+            self.tick_once(transfer, security, context)?;
             elapsed -= 1;
         }
         Ok(())
     }
 
     #[inline(never)]
-    fn tick_once(&mut self, transfer: TransferState) -> Result<(), Error> {
+    fn tick_once(
+        &mut self,
+        transfer: TransferState,
+        security: &mut authentication::State,
+        context: Option<authentication::Context<'_>>,
+    ) -> Result<(), Error> {
         if self.state.reg_state == RegState::Detaching {
             let final_result = match transfer {
                 TransferState::Acknowledged => Some(true),
@@ -1035,7 +1275,14 @@ impl<const ACTIONS: usize> MmEngine<ACTIONS> {
         }
         // The original adapter expires T351/T353 on the tick *after* the
         // countdown reaches zero. Preserve that boundary and its retry shape.
-        let retry = self.state.reg_state == RegState::Registering
+        let auth_pending = security.pending();
+        if security.tick() && self.state.reg_state == RegState::Registering {
+            self.state.reg_state = RegState::Idle;
+            self.state.t351_countdown = 0;
+            self.actions.push(Action::RegistrationFailure { cause: None });
+        }
+        let retry = !auth_pending
+            && self.state.reg_state == RegState::Registering
             && self.state.t351_countdown == 0
             && self.state.attempts < MAX_REGISTRATION_ATTEMPTS;
         let mut resend = PackedBits::new();
@@ -1048,6 +1295,7 @@ impl<const ACTIONS: usize> MmEngine<ACTIONS> {
             } else {
                 let op = *op;
                 self.state.pending_group_op = None;
+                self.pending_requests = GroupList::new();
                 self.actions.push(Action::GroupConfirm {
                     op,
                     attached: GroupAttachments::new(),
@@ -1055,11 +1303,14 @@ impl<const ACTIONS: usize> MmEngine<ACTIONS> {
                 });
             }
         }
-        if self.state.reg_state == RegState::Registering {
+        if self.state.reg_state == RegState::Registering && !auth_pending {
             if self.state.t351_countdown > 0 {
                 self.state.t351_countdown -= 1;
             } else if retry {
                 self.send_registration(&resend, self.state.pending_lu_type, self.state.pending_lu_type.priority());
+                if let Some(context) = context.filter(|context| context.authenticate_network) {
+                    self.start_authentication(context, security)?;
+                }
             } else {
                 self.state.reg_state = RegState::Idle;
             }

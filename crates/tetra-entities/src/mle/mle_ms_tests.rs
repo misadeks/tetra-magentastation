@@ -60,6 +60,49 @@ fn camp(mle: &mut MleMs) {
 /// MLE-BREAK to CMCE, clear the serving cell, and re-arm cell selection
 /// (cl. 18.3.4.5.3).
 #[test]
+fn host_network_context_tracks_received_visited_cell_and_clears_on_loss() {
+    let mut cfg = from_toml_str(MS_TOML).unwrap();
+    cfg.codeplug.networks.push(tetra_config::magentastation::CfgNetwork {
+        mcc: 901,
+        mnc: 9998,
+        name: Some("Visited".into()),
+        priority: 0,
+    });
+    let cfg = SharedConfig::from_parts(cfg, None)
+        .with_network_duplex_policies(vec![
+            (901, 9999, tetra_core::freqs::DuplexTable::default()),
+            (901, 9998, tetra_core::freqs::DuplexTable::default()),
+        ])
+        .unwrap();
+    let mut mle = MleMs::new(cfg);
+    let mut queue = MessageQueue::new();
+    mle.rx_tlmb_prim(&mut queue, sync_ind(901, 9998));
+    mle.rx_tlmb_prim(&mut queue, sysinfo_ind(2, 1));
+    let contexts = queue
+        .iter()
+        .filter_map(|message| match message.msg {
+            SapMsgInner::TlmcRadioNetworkContext(context) => Some(context),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(contexts[0].network, Some((901, 9998)));
+    assert!(!contexts[0].selected);
+    assert_eq!(contexts.last().unwrap().network, Some((901, 9998)));
+    assert!(contexts.last().unwrap().selected);
+    mle.rx_tlmb_monitor_ind(&mut queue, false);
+    let last = queue
+        .iter()
+        .filter_map(|message| match message.msg {
+            SapMsgInner::TlmcRadioNetworkContext(context) => Some(context),
+            _ => None,
+        })
+        .last()
+        .unwrap();
+    assert_eq!(last.network, None);
+    assert!(!last.selected);
+}
+
+#[test]
 fn test_downlink_failure_declares_out_of_service_and_breaks() {
     let mut mle = ms_mle();
     camp(&mut mle);
@@ -568,7 +611,7 @@ fn scan_req(start: bool) -> SapMsg {
         sap: Sap::LmmSap,
         src: TetraEntity::Mm,
         dest: TetraEntity::Mle,
-        msg: SapMsgInner::LmmMleScanReq(LmmMleScanReq { start }),
+        msg: SapMsgInner::LmmMleScanReq(LmmMleScanReq { context: None, start }),
     }
 }
 
@@ -579,7 +622,7 @@ fn selection_mode_req(manual: bool) -> SapMsg {
         sap: Sap::LmmSap,
         src: TetraEntity::Mm,
         dest: TetraEntity::Mle,
-        msg: SapMsgInner::LmmMleSelectionModeReq(LmmMleSelectionModeReq { manual }),
+        msg: SapMsgInner::LmmMleSelectionModeReq(LmmMleSelectionModeReq { context: None, manual }),
     }
 }
 
@@ -590,8 +633,35 @@ fn camp_req(carrier_hz: u32, register: bool) -> SapMsg {
         sap: Sap::LmmSap,
         src: TetraEntity::Mm,
         dest: TetraEntity::Mle,
-        msg: SapMsgInner::LmmMleCampReq(LmmMleCampReq { carrier_hz, register }),
+        msg: SapMsgInner::LmmMleCampReq(LmmMleCampReq {
+            context: None,
+            carrier_hz,
+            register,
+        }),
     }
+}
+
+#[test]
+fn operator_camp_rechecks_call_activity_at_execution() {
+    let mut mle = ms_mle();
+    let mut queue = MessageQueue::new();
+    let context = OperatorContext {
+        handle: 81,
+        controller_generation: 19,
+    };
+    let mut request = camp_req(439_825_000, true);
+    if let SapMsgInner::LmmMleCampReq(request) = &mut request.msg {
+        request.context = Some(context);
+    }
+    mle.config.state_write().call_active = true;
+    mle.rx_lmm_prim(&mut queue, request);
+    assert_eq!(tuned_carrier(&queue), None);
+    assert!(!mle.core.state().camp_armed);
+    assert!(queue.iter().any(|message| matches!(
+        &message.msg,
+        SapMsgInner::LmmMleOperatorResultInd(outcome)
+            if outcome.context == context && outcome.status == OperatorStatus::Failed
+    )));
 }
 
 /// All scan-result indications emitted to MM since the queue was drained.

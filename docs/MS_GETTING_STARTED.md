@@ -1,305 +1,191 @@
-# Setting up MagentaStation
+# Getting started
 
-The radio and operator interface are separate programs:
+The MS host serves the editor and API, stores the codeplug and shared data,
+and runs the radio as a child process. The editor stays available when the
+radio stops or restarts.
 
-| Program | Role | Configuration |
-| --- | --- | --- |
-| `magentastation` | SDR, TETRA protocol, codeplug and radio state | TOML path passed on the command line |
-| `tetra-bluestation-mmi` | Slint UI, calls/PTT, microphone/speaker and ACELP | `config.toml` in the MMI's working directory |
+Host setup belongs in TOML. Codeplug and user data belong in SQLite.
+See [Settings](MS_CONFIG.md) for the split.
+The database uses typed columns and related rows; JSON files are for the API
+and import/export. See the [full schema reference](SQLITE_SCHEMA.md).
 
-The radio is a WebSocket **client**. The MMI listens for it on control port
-**9102** and telemetry port **9101**. Start the MMI first; the radio also retries
-if it starts before the MMI. [BlueStation](https://github.com/MidnightBlueLabs/tetra-bluestation)
-is the base-station counterpart, not the radio executable used here.
+## Build
 
-Commands below use Linux shell syntax. The
-[MMI setup guide](https://github.com/misadeks/tetra-bluestation-mmi/blob/master/docs/GETTING_STARTED.md)
-covers its Windows build, and the [Pi guide](https://github.com/misadeks/tetra-bluestation-mmi/blob/master/PI_SETUP.md)
-covers its display, DRM/KMS, audio and service setup.
+Install the supported Rust toolchain, a C/C++ toolchain, and the matching
+SoapySDR development SDK on the build machine.
 
-## Install build tools and the SDR driver
-
-Install current stable Rust from [rustup.rs](https://rustup.rs), then check:
-
-```sh
-rustc --version
-cargo --version
-```
-
-Use **Rust 1.95 or newer** when building the MMI. The radio uses Rust edition
-2024; its locked dependencies are built with current stable Rust in CI.
-
-On Debian/Ubuntu or Raspberry Pi OS:
-
-```sh
-sudo apt update
-sudo apt install git build-essential pkg-config libsoapysdr-dev soapysdr-tools clang libclang-dev
-```
-
-SoapySDR itself is not a device driver. Install the matching Soapy module for
-your SDR using that driver's instructions. The supplied RF example is for an
-SXceiver through SoapySX (`driver=sx`); change the selector, sample rate, antenna
-and gain names if you use another device. Check the installed driver and device
-when preparing RF operation:
-
-```sh
-SoapySDRUtil --info
-SoapySDRUtil --find
-SoapySDRUtil --probe="driver=sx"
-```
-
-These are user-run device checks, not requirements for the offline backend.
-On Windows, native radio builds need the SoapySDR SDK (`SOAPY_SDR_ROOT`), a
-matching C/C++ toolchain, and the SDK's DLL directory on `PATH`. WSL builds use
-Linux dependencies; access to an SDR from WSL depends on the device/driver.
-
-## Build the radio
-
-```sh
-git clone https://github.com/misadeks/tetra-magentastation.git
-cd tetra-magentastation
+```text
 cargo build --locked --release -p magentastation
-./target/release/magentastation --help
 ```
 
-The binary is `target/release/magentastation` (`.exe` on Windows). This repository
-has no submodules or vocoder tables. The portable libraries can also be used
-without SoapySDR; see [portable integration](PORTABLE_MS.md).
+The executable is in `target/release`. Use the correct linker, sysroot and
+SDK when building for another target. SQLite is bundled and compiled as
+part of the build; the running device does not install it.
 
-## Build the Slint MMI and vocoder
+Even offline mode needs the SDK runtime used by the executable. It does
+not open an SDR. Node.js is only for editor development tests.
 
-Install the MMI's Linux UI/audio dependencies:
+Commands below assume the executable is on your path. Otherwise, use its
+full path.
 
-```sh
-sudo apt install \
-  libasound2-dev libfontconfig1-dev libxkbcommon-dev \
-  libdrm-dev libgbm-dev libinput-dev libudev-dev \
-  libegl-dev libgles-dev libgl1-mesa-dri \
-  libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-  libwayland-dev
+## Prepare host setup
+
+Copy [`example_config/host.toml`](../example_config/host.toml) to your own
+`config.toml`. Choose persistent local paths for the database, identity file
+and backups. Create and protect their directories before starting.
+
+Do not assume the system root is writable. Storage placement, mounts and
+directory ownership belong to the deployment setup. The MS does not fall
+back to a temporary directory if storage is missing or read-only.
+
+The sample uses explicit hardware backend `None`. Keep that for offline
+tests. It means no RF and no simulated radio clock.
+
+Provision a random management token in the configured token file. This
+development-machine example creates one without replacing an existing file:
+
+```text
+python -c "import os,secrets; f=os.open('management.token',os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600); os.write(f,(secrets.token_urlsafe(32)+'\n').encode()); os.close(f)"
 ```
 
-Clone it into a separate directory, for example beside `tetra-magentastation`:
+Put it at the path named by `management.token_file`. Protect that file and
+its directory with the host's permissions. Do not commit credentials,
+database files, backups or private exports.
 
-```sh
-cd ..
-git clone --recurse-submodules https://github.com/misadeks/tetra-bluestation-mmi.git
-cd tetra-bluestation-mmi
+Start the host:
+
+```text
+magentastation config.toml
 ```
 
-If already cloned without submodules, run `git submodule update --init --recursive`.
-The MMI depends on the Rust [libtetra-acelp codec](https://github.com/misadeks/libtetra-acelp)
-through `third_party/libtetra-acelp`. Generate its tables locally,
-then build:
+Open the configured address and enter the token. The browser keeps it only
+in page memory. It does not store it in the URL or browser storage.
 
-```sh
-cd third_party/libtetra-acelp
-cargo run -p populate
-cd ../..
-cargo build --release
+The sample address is loopback-only. A different device needs a reachable
+secured listener or a separately secured tunnel. Never expose an unprotected
+plaintext listener just to make the address reachable. For an intentionally
+trusted private USB/link deployment, the explicit `allow_insecure_http` option
+permits HTTP on a concrete private/link-local bind while keeping token and
+Host/Origin checks. It is unencrypted; see [Settings](MS_CONFIG.md).
+
+On a configured USB/local-network listener, apps can find the host using
+[mDNS/DNS-SD](MS_DISCOVERY.md). Loopback-only hosts are not advertised.
+Discovery does not configure USB networking or replace TLS/token authentication.
+
+## Create a new station
+
+A missing database is not proof of first installation. It might be lost
+data. The radio stays off until an authorized user explicitly initializes
+or recovers the store.
+
+For a genuinely new store, open **Maintenance / Database recovery / New
+station setup**, choose the full station JSON file, and select **Create new
+station store**. Confirm that this is a new store, not recovery of lost data.
+This calls `store.initialize` and refuses to overwrite an existing store.
+[`example_config/codeplug.json`](../example_config/codeplug.json) is a
+validated offline example. Its identity and frequency are examples, not
+values to deploy unchanged.
+
+Initialization does not automatically start the radio. Contacts have their
+own shared address book; they are not saved inside codeplug versions.
+
+If data is missing from an existing station, use backup/restore or the
+documented recovery operation. Do not create a replacement to hide the fault.
+
+## Import older programming
+
+The offline converter separates codeplug, hardware and contacts:
+
+```text
+magentastation --convert-legacy old-radio.toml --output codeplug.json --hardware-output device.toml --contacts-output contacts.json
 ```
 
-The populate tool retrieves the ETSI reference tables; they are not shipped in
-this repository. For a local archive or updated prerequisites, follow the
-[MMI codec setup](https://github.com/misadeks/tetra-bluestation-mmi/blob/master/docs/GETTING_STARTED.md#3-generate-the-speech-codec-tables-one-time).
-The vocoder belongs in the MMI, not in the radio. Keep generated codec tables in
-that checkout.
+It opens no database or radio and never overwrites an existing export.
+The original file remains unchanged. If a later export fails, an earlier
+completed export may remain; the error says so.
 
-## Connect the programs
+Review the hardware fragment before adding it to host TOML. It is not
+installed automatically. Import the codeplug into the draft and the contacts
+through the address-book operation. Neither import silently starts RF.
 
-Keep the two `config.toml` files separate. The MMI reads its file from the
-**current working directory**, not automatically from the binary's directory.
-Run it from its checkout, or set a service's `WorkingDirectory` accordingly.
+Keep all exports private. See the [old field reference](LEGACY_MS_CONFIG.md)
+for the older frequency-direction names and compatibility values.
 
-In the **MMI** configuration, these sections are listen addresses:
+## Write and run
 
-```toml
-[command]
-host = "127.0.0.1"
-port = 9102
-use_tls = false
+The editor opens the saved codeplug. Edits remain local until Write.
+The MS checks them, saves them in a transaction, then applies that exact
+saved version.
 
-[telemetry]
-host = "127.0.0.1"
-port = 9101
-use_tls = false
+Another frontend's newer save causes a conflict. Keep the draft and reconcile
+it; do not silently overwrite the other edit. If Save succeeds but Apply
+fails, the UI says **saved, not active**.
+
+Names and contacts do not restart the radio. A required radio restart keeps
+the host/editor running and refuses to interrupt a call by default.
+Accepted current group/list choices survive an engine-only restart.
+HOME/LAST settings control a new host start. Calls and PTT never resume.
+
+For real RF, configure the actual SDR and trusted radio limits in host TOML.
+Use the correct subscriber identity, allowed networks and acquisition data.
+Registration itself may transmit. An imported `rx_only` hint is not a TX lock.
+Radio operation needs authorization for the network and spectrum.
+
+## Native MMI
+
+Native clients use the same [host API](../bins/magentastation/HOST_API.md).
+They request the roles they need, use the saved version when editing, and
+hold a current controller lease before sending radio commands or speech.
+Audio devices and ACELP coding stay in the client.
+
+Old MMI builds do not gain this protocol by changing their port. This
+repository supplies the contract and reference tools; it does not change
+the native app.
+
+The [read-only reference client](../examples/ms-interface/README.md) runs on
+a development machine. It can inspect status even before the store is ready.
+
+## Backups, upgrades and recovery
+
+Use the management backup operation for a consistent SQLite copy.
+Do not copy the live database as though it were a plain file. Back up
+host TOML and secret files separately.
+
+Stop the host before an explicit older-store migration:
+
+```text
+magentastation --migrate-store config.toml
 ```
 
-Edit the existing sections rather than adding duplicates. The shipped MMI file
-binds `0.0.0.0`; loopback is enough when both programs run on the same host.
-For different hosts, bind the MMI to its network interface and use that host's
-address in the radio config. Match TLS/credentials at both ends.
+Storage formats `1` and `2` require this step before opening them with
+relational format `3`. This is separate from codeplug JSON version `2`.
+Migration makes a protected backup and keeps a receipt. It does not choose
+hardware from old database values. Failed migration keeps recoverable data
+and reports the error.
 
-Start the MMI from its directory:
+Software rollback must use a supported database format. Do not pair an old
+reader with a newer database. Restoring an older backup can lose later
+messages, so it must be deliberate. Unknown outgoing sends are not blindly
+replayed after restore.
 
-```sh
-./target/release/tetra-bluestation-mmi
-```
+Factory recovery is an explicit administrator action, not normal startup.
+Never delete a broken store or replace an identity just to make the radio run.
 
-From the **radio** checkout, try offline management:
+## When something fails
 
-```sh
-./target/release/magentastation example_config/config-offline.toml
-```
-
-It connects, reports its interface version and idle state, and serves
-configuration reads/writes. It does not open an SDR or create protocol ticks;
-registration, calls and voice will not progress. If you only need to inspect
-the interface, use the [Python reference server](../examples/ms-interface/README.md#read-only-reference-server)
-instead of the MMI, not on the same ports at the same time.
-
-## Configure and start RF operation
-
-Stop the offline radio and copy the RF example:
-
-```sh
-cp example_config/config-ms.toml config.toml
-```
-
-Edit these fields in the radio's file:
-
-| Setting | What to set |
+| Problem | Check |
 | --- | --- |
-| `[phy_io.soapysdr]` | Device selector, sample rate, antenna names, PPM and RX/TX gains for your SDR |
-| `[net_info]` | Home MCC/MNC |
-| `[ms]` | Own ISSI, subscriber class and initial group affiliations |
-| `[[frequency_list]]` | Downlink carrier frequencies in Hz |
-| `[duplex_table]` | Overrides only if your network uses nonstandard duplex spacing |
-| `[[talkgroup]]`, `[[scanlist]]` | Named groups and optional affiliation sets |
+| Build/link/load error | Toolchain, target SDK and runtime libraries |
+| Cannot connect | Address, port, authority/origin rules and TLS trust |
+| Login rejected | Provisioned credential and granted roles |
+| Store unavailable | Expected files, permissions, free space, schema and recovery status |
+| Write conflict | Keep the draft, load the latest save and reconcile |
+| Saved but not active | Apply result and radio startup error |
+| Apply refused | Active/pending call or another operation |
+| No coverage | RX and registration state; a healthy engine can be out of coverage |
+| Unknown message result | Check the attempt; acceptance is not transmission |
+| History gap | Some observations were lost or may be missing; it is not an audio recording |
 
-Add the same `[command]` and `[telemetry]` sections shown above to the **radio**
-file; here `host` is the MMI server's address, not a listen address. The RF
-example leaves these optional endpoints out. The control key is `[command]`,
-not `[control]`.
-
-Leave `stack_mode = "Ms"`. The radio scans candidates in programmed order,
-checks network/subscriber-class suitability, camps, and derives the uplink
-from the cell's SYSINFO. Registration may transmit even with
-`attach_groups = []`; an empty affiliation list is not a receive-only switch.
-`carrier_override.rx_only` is stored codeplug data, not an enforced TX inhibit.
-See [configuration behavior](MS_CONFIG.md#carrier-overrides) before relying on
-individual codeplug hints.
-
-The SX example starts with low TX gains. Set gains for your own RF chain;
-one driver's gain values are not portable to another. Then run:
-
-```sh
-./target/release/magentastation config.toml
-```
-
-Check synchronization, serving-cell and registration messages. The MMI should
-show service and registration state. Use `RUST_LOG=debug` for more detail.
-
-## Configure voice and PTT
-
-In the **MMI** checkout, list its audio device names:
-
-```sh
-./target/release/tetra-bluestation-mmi --list-audio
-```
-
-Edit the MMI's existing `[audio]` section, then restart it:
-
-```toml
-[audio]
-enabled = true
-output_device = "default"
-input_device = "default"
-sample_rate = 8000
-frame_ms = 60
-jitter_ms = 0
-```
-
-Device selectors accept case-insensitive name substrings. `"default"` uses the
-system default. The codec uses 8 kHz speech and two 137-bit subframes per
-60 ms block. The example uses zero jitter buffering; increase `jitter_ms` if
-network delivery is bursty, at the cost of latency. Missing microphone input
-leaves receive audio available but prevents uplink speech.
-
-On a Pi sharing an SXceiver, use a separate USB audio device for MMI sound.
-The MMI's [Pi audio instructions](https://github.com/misadeks/tetra-bluestation-mmi/blob/master/PI_SETUP.md#audio-device-use-a-usb-codec-not-onboard-audio)
-describe its ALSA configuration. Do not copy card names without checking your
-device. `--test-ring` is an MMI speaker test; it is not an RF/voice-link test.
-
-Select/attach a talkgroup in the MMI and wait for registration and service.
-Hold its on-screen group PTT to request the floor/start a group call; speak
-after the grant and release PTT to release the floor. Individual simplex calls
-have their own call PTT; duplex calls use the call's transmit permission.
-There is no physical GPIO/evdev PTT binding configured by these instructions.
-
-The radio transports encoded speech bits over the existing control/telemetry
-connections. It has no `[audio]` device settings and no separate voice port.
-For application integration, see the [speech contract](../examples/ms-interface/README.md#speech-and-survey-streams).
-
-## Provisioning and persistence
-
-The MMI reads the active codeplug through `GetConfig`, edits it, and sends
-`SetConfig`. The radio writes to the same TOML path it loaded at startup.
-The service account needs write permission there. Comments/layout are replaced
-by canonical TOML on write-back; keep a copy of hand-written settings if needed.
-
-Operational codeplug edits apply live. Structural settings such as ISSI, SDR
-or endpoint changes need `ApplyConfig` and a restart. The process exits with
-code **75**; without a supervisor, run it again with the same config path.
-`ApplyConfig` does nothing when no structural change is pending.
-Endpoint passwords are redacted on reads and preserved when an unchanged
-`"********"` sentinel is posted back.
-
-The MMI's own display/audio preferences and message/call history are separate
-from the radio codeplug. Its storage directory defaults to `data` under its
-working directory (`[storage].dir` in the MMI config).
-
-## Run as a service
-
-The sample [systemd unit](../example_config/magentastation.service) handles
-exit-75 restarts. After configuring the radio:
-
-```sh
-sudo install -m 755 target/release/magentastation /usr/local/bin/magentastation
-sudo install -d /etc/magentastation
-sudo install -m 600 config.toml /etc/magentastation/config-ms.toml
-sudo install -m 644 example_config/magentastation.service /etc/systemd/system/magentastation.service
-```
-
-Edit the unit's `User`, `Group`, device access, paths and CPU affinity for your
-machine; give that account access to the config file for provisioning. The
-sample's CPUs `2 3` and FIFO priority `73` are examples, not universal settings.
-Then:
-
-```sh
-sudo systemctl daemon-reload
-sudo systemctl enable --now magentastation
-journalctl -u magentastation -f
-```
-
-For a plain-shell supervisor instead:
-
-```sh
-MAGENTASTATION_BIN="$PWD/target/release/magentastation" \
-  sh example_config/magentastation-supervisor.sh "$PWD/config.toml"
-```
-
-It uses `chrt` if installed, so its default FIFO scheduling may require extra
-privileges. Use systemd for managed deployments. The
-[MMI Pi guide](https://github.com/misadeks/tetra-bluestation-mmi/blob/master/PI_SETUP.md)
-owns the separate UI service/display setup.
-
-## Troubleshooting
-
-| Symptom | Check |
-| --- | --- |
-| `soapysdr-sys`, `pkg-config` or missing-library build errors | Install SoapySDR headers, Clang/libclang and the C/C++ toolchain. On Windows check SDK architecture, `SOAPY_SDR_ROOT` and DLL `PATH`. |
-| No SDR found | Check the Soapy driver/module installation, selector and device permissions; compare `--find`/`--probe` output. |
-| MMI codec build fails / empty submodule | Initialize submodules, then run `cargo run -p populate` in the MMI's `third_party/libtetra-acelp`. |
-| UI disconnected | Start the MMI from the correct working directory; check `[command]` 9102, `[telemetry]` 9101, host, firewall, TLS and credentials. Do not run the Python server on the same ports. |
-| UI connected, radio stays Idle | Check that the radio is not using `backend = "None"`. Offline mode does not register. |
-| Camps but registration times out | Check network/subscriber class, uplink frequency/duplex spacing, TX gains, antenna and the peer's acceptance/reject messages. A timeout alone does not identify the cause. |
-| No speech / no microphone | Check MMI audio enabled/devices/volume, codec tables, active call and floor grant. Speaker ringtone success does not prove speech reception. |
-| Repeated lost samples or `MLE-BREAK` | Check RF conditions, CPU load, driver/sample rate, power and thermal throttling. On a shared Pi, separate UI/SDR CPU and audio resources; see [scheduling](MS_CONFIG.md#scheduling-and-logging). |
-| `SetConfig` fails or changes vanish on restart | Check file permissions and that the process/service uses the file you edited. Keep MMI config and radio config distinct. |
-| Process exits 75 after Apply | Start through the supervisor/service, or restart manually with the same config. |
-| Too much logging | Use `RUST_LOG=info`; enable debug temporarily. A configured `debug_log` still writes its separate verbose file. |
-
-See [capabilities and limitations](MS_MODE.md) for features not implemented by
-the stack. RF interoperability, driver timing and embedded memory margins need
-validation on the actual setup; the offline backend cannot establish those.
+Use the [architecture and limits](MS_MODE.md) page for unsupported radio
+features. Software tests do not qualify RF timing, storage media or physical
+power-loss behavior.

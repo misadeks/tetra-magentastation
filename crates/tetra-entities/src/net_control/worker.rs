@@ -144,7 +144,7 @@ impl<T: NetworkTransport> ControlWorker<T> {
 
     /// Determine which entity should handle a given command.
     /// Placeholder routing — will be extended as real commands are defined.
-    fn route_control_command(command: &ControlCommand) -> TetraEntity {
+    pub fn route_control_command(command: &ControlCommand) -> TetraEntity {
         match command {
             ControlCommand::SendSds { .. } => TetraEntity::Cmce,
             ControlCommand::CommandA { .. } => TetraEntity::Mm,
@@ -464,8 +464,12 @@ mod tests {
         use crate::mm::mm_ms::MmMs;
         use tetra_config::magentastation::{SharedConfig, from_toml_str, to_toml_string};
 
-        let baseline = include_str!("../../../../example_config/config-offline.toml");
-        let cfg = from_toml_str(baseline).expect("valid offline configuration");
+        let baseline = format!(
+            "{}\n[command]\nhost = \"127.0.0.1\"\nport = 9102\n\
+            [telemetry]\nhost = \"127.0.0.1\"\nport = 9101\n",
+            include_str!("../../../../example_config/config-offline.toml").replace("mode = \"Server\"", "mode = \"Legacy\"")
+        );
+        let cfg = from_toml_str(&baseline).expect("valid offline configuration");
         let (dispatcher, endpoint) = make_control_link();
         let mut mm = MmMs::new(SharedConfig::from_parts(cfg.clone(), None), None, Some(endpoint));
         let path = std::env::temp_dir().join(format!("tetra-ms-log-test-{}.toml", uuid::Uuid::new_v4()));

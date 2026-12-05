@@ -1,7 +1,7 @@
 //! TNSDS-SAP message types (ETSI TS 100 392-2 v3.10.1, clause 13.3).
 //!
 //! Plane A external Short Data Service SAP between CMCE/SDS and the MS user
-//! application. Field names and optionality follow the primitive parameter
+//! application. The bearer subset is based on the primitive parameter
 //! tables in cl. 13.3.2 (Table 13.1 TNSDS-STATUS, Table 13.2 TNSDS-REPORT,
 //! Table 13.3 TNSDS-UNITDATA); parameter values follow cl. 13.3.3.
 //!
@@ -15,6 +15,14 @@
 //! As in the TNCC/TNMM SAPs, the transport-level `handle` (a local SDU
 //! identifier, cl. 13.3.3) is carried by the wrapper control command, not by the
 //! primitive payload struct.
+//!
+//! The SDS-TL message/report helpers below use legacy local names for the
+//! TLSDS-TRANSFER / TLSDS-REPORT service (cl. 29.2.2, Tables 29.3/29.4).
+//! `TnsdsReport*` is not TNSDS-REPORT: that primitive is indication-only and
+//! reports local transfer result + handle (Table 13.2), not delivery/read status.
+//! The cancel helper only removes SDS-TL tracking, not the standardized
+//! TNSDS-CANCEL request's before-first-transmission bearer cancellation.
+//! See docs/MS_USER_SAP.md for the standard/custom boundary and coverage.
 
 use bitcode::{Decode, Encode};
 use serde::{Deserialize, Serialize};
@@ -123,7 +131,7 @@ impl DeliveryReportRequest {
     }
 }
 
-/// TNSDS-UNITDATA request carrying an SDS-TL SDS-TRANSFER (cl. 29.4.2.4): send a
+/// Legacy local alias for TLSDS-TRANSFER (cl. 29.2.2), carrying SDS-TRANSFER: send a
 /// text/user message with a message reference and optional delivery reporting.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, Serialize, Deserialize)]
 pub struct TnsdsMessageRequest {
@@ -156,7 +164,8 @@ pub struct TnsdsMessageIndication {
     pub user_data_bits: u16,
 }
 
-/// TNSDS-REPORT request (Table 13.2, cl. 13.3.2.2): send an SDS-TL delivery/read
+/// Legacy local alias for TLSDS-REPORT request (cl. 29.2.2, Table 29.3):
+/// send an end-to-end delivery/read
 /// report (SDS-REPORT, cl. 29.4.2.2) for a previously received message — e.g.
 /// "consumed" once the user reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode, Serialize, Deserialize)]
@@ -169,7 +178,8 @@ pub struct TnsdsReportRequest {
     pub delivery_status: u8,
 }
 
-/// TNSDS-REPORT indication (Table 13.2, cl. 13.3.2.2): a delivery/read report was
+/// Legacy local alias for TLSDS-REPORT indication (cl. 29.2.2, Table 29.4):
+/// an end-to-end delivery/read report was
 /// received for a message this MS sent (SDS-REPORT / SDS-ACK / SDS-SHORT-REPORT).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode, Serialize, Deserialize)]
 pub struct TnsdsReportIndication {
@@ -184,7 +194,8 @@ pub struct TnsdsReportIndication {
     pub short_form: bool,
 }
 
-/// TNSDS-CANCEL: stop tracking a locally-outstanding SDS-TL message (one that was
+/// Application cancellation helper (not an additional standard SAP primitive):
+/// stop tracking a locally-outstanding SDS-TL message (one that was
 /// sent with a delivery-report request and has not yet been reported on).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode, Serialize, Deserialize)]
 pub struct TnsdsCancelRequest {

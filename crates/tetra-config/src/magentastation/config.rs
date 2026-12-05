@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 use tetra_core::freqs::DuplexTable;
 
@@ -76,6 +77,8 @@ pub struct StackConfig {
 
     /// Control endpoint configuration
     pub control: Option<CfgControl>,
+
+    pub interface: super::CfgInterface,
 }
 
 impl StackConfig {
@@ -94,6 +97,28 @@ impl StackConfig {
 
     /// Validate that all required configuration fields are properly set.
     pub fn validate(&self) -> Result<(), &str> {
+        if self.interface.port == 0 || !self.interface.bind.is_loopback() {
+            return Err("interface requires a loopback bind and nonzero port; use a secure tunnel for remote access");
+        }
+        if self
+            .interface
+            .token
+            .as_ref()
+            .is_some_and(|s| s.as_ref().len() < 32 && s.as_ref() != super::REDACTED_SECRET)
+        {
+            return Err("interface.token must contain at least 32 bytes");
+        }
+        if self
+            .interface
+            .allowed_origins
+            .iter()
+            .any(|origin| !(origin.starts_with("https://") || origin.starts_with("http://")) || origin.contains(['*', '\r', '\n']))
+        {
+            return Err("interface.allowed_origins requires exact HTTP(S) origins without wildcards");
+        }
+        if self.interface.mode == super::InterfaceMode::Server && (self.control.is_some() || self.telemetry.is_some()) {
+            return Err("legacy command/telemetry endpoints require [interface] mode = \"Legacy\"");
+        }
         // Check input device settings
         match self.phy_io.backend {
             PhyBackend::SoapySdr => {
@@ -172,9 +197,83 @@ pub struct SharedConfig {
     cfg: Arc<RwLock<Arc<StackConfig>>>,
     /// Mutable state guarded with RwLock (write by the stack, read by others).
     state: Arc<RwLock<StackState>>,
+    network_duplex: Arc<Option<BTreeMap<(u16, u16), DuplexTable>>>,
+    frequency_limits: Option<(u32, u32)>,
+    radio_authentication: Option<Arc<RadioAuthentication>>,
+}
+
+pub struct RadioAuthentication {
+    pub key: tetra_ms_core::mm::authentication::Key,
+    pub authenticate_network: bool,
+}
+
+impl RadioAuthentication {
+    pub fn from_key_bytes(key: &mut [u8; 16], authenticate_network: bool) -> Self {
+        Self {
+            key: tetra_ms_core::mm::authentication::Key::take(key),
+            authenticate_network,
+        }
+    }
 }
 
 impl SharedConfig {
+    pub fn with_radio_authentication(mut self, authentication: RadioAuthentication) -> Self {
+        self.radio_authentication = Some(Arc::new(authentication));
+        self
+    }
+
+    pub fn radio_authentication(&self) -> Option<Arc<RadioAuthentication>> {
+        self.radio_authentication.clone()
+    }
+    pub fn with_frequency_limits(mut self, min: u32, max: u32) -> Result<Self, String> {
+        if min == 0 || min > max {
+            return Err("invalid host radio frequency limits".into());
+        }
+        self.frequency_limits = Some((min, max));
+        Ok(self)
+    }
+
+    pub fn check_frequency(&self, hz: u32) -> Result<(), String> {
+        if let Some((min, max)) = self.frequency_limits
+            && !(min..=max).contains(&hz)
+        {
+            return Err(format!("frequency {hz} Hz is outside configured radio limits {min}..{max} Hz"));
+        }
+        Ok(())
+    }
+
+    /// Hosted immutable policy. None preserves explicit legacy global-table behavior.
+    pub fn with_network_duplex_policies(mut self, policies: Vec<(u16, u16, DuplexTable)>) -> Result<Self, String> {
+        if policies.len() > 4096 {
+            return Err("too many network duplex policies".into());
+        }
+        let mut tables = BTreeMap::new();
+        for (mcc, mnc, table) in policies {
+            if mcc > 1023 || mnc > 16383 || tables.insert((mcc, mnc), table).is_some() {
+                return Err("invalid or duplicate duplex-policy network".into());
+            }
+        }
+        self.network_duplex = Arc::new(Some(tables));
+        Ok(self)
+    }
+
+    pub fn has_network_duplex_policies(&self) -> bool {
+        self.network_duplex.is_some()
+    }
+
+    pub fn duplex_for_network(&self, network: Option<(u16, u16)>) -> Result<DuplexTable, String> {
+        match self.network_duplex.as_ref() {
+            None => Ok(self.config().duplex_table.clone()),
+            Some(tables) => {
+                let network = network.ok_or("received serving network is not known")?;
+                tables
+                    .get(&network)
+                    .cloned()
+                    .ok_or_else(|| format!("no programmed duplex policy for received network {}/{}", network.0, network.1))
+            }
+        }
+    }
+
     pub fn from_parts(cfg: StackConfig, state: Option<StackState>) -> Self {
         // Check config for validity before returning the SharedConfig object
         match cfg.validate() {
@@ -185,6 +284,9 @@ impl SharedConfig {
         Self {
             cfg: Arc::new(RwLock::new(Arc::new(cfg))),
             state: Arc::new(RwLock::new(state.unwrap_or_default())),
+            network_duplex: Arc::new(None),
+            frequency_limits: None,
+            radio_authentication: None,
         }
     }
 
@@ -214,5 +316,16 @@ impl SharedConfig {
     /// Write guard for mutable state.
     pub fn state_write(&self) -> std::sync::RwLockWriteGuard<'_, StackState> {
         self.state.write().expect("StackState RwLock blocked")
+    }
+
+    pub fn record_operator_outcome(&self, outcome: tetra_core::control::OperatorOutcome) -> bool {
+        self.state_write().record_operator_outcome(outcome)
+    }
+
+    /// Drain bounded application outcomes; the cumulative drop count makes gaps explicit.
+    pub fn take_operator_outcomes(&self) -> (Vec<tetra_core::control::OperatorOutcome>, u64) {
+        let mut state = self.state_write();
+        let outcomes = state.operator_outcomes.drain(..).collect();
+        (outcomes, state.operator_outcomes_dropped)
     }
 }

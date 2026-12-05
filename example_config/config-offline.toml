@@ -1,5 +1,6 @@
 # Offline management only: no SDR is opened and no TDMA clock is fabricated.
-# Start the reference interface server before running this configuration.
+# Legacy compatibility input or explicit --convert-legacy import source.
+# For the persistent host/browser use host.toml and initialize the SQLite store.
 config_version = "0.7"
 stack_mode = "Ms"
 
@@ -15,12 +16,8 @@ issi = 1000001
 subscriber_class = 1
 attach_groups = []
 
-[command]
-host = "127.0.0.1"
-port = 9102
-use_tls = false
-
-[telemetry]
-host = "127.0.0.1"
-port = 9101
-use_tls = false
+[interface]
+mode = "Server"
+bind = "127.0.0.1"
+port = 9100
+allowed_origins = []

@@ -110,6 +110,53 @@ fn event(core: &mut MleCore, event: MleEvent<'_>) -> Vec<MleAction> {
 }
 
 #[test]
+fn authentication_la_rejection_reselects_only_the_matching_serving_cell() {
+    for manual in [false, true] {
+        let mut core = MleCore::new();
+        event(&mut core, MleEvent::SelectionMode { manual });
+        event(
+            &mut core,
+            MleEvent::Camp {
+                carrier_hz: CARRIERS[0],
+                register: false,
+                candidates: &CARRIERS,
+            },
+        );
+        event(&mut core, MleEvent::Sync(sync(HOME).view()));
+        event(&mut core, MleEvent::Sysinfo(sysinfo(9, 1, 0x840).view()));
+        let before = core.state();
+        assert!(
+            event(
+                &mut core,
+                MleEvent::RegistrationRejected {
+                    network: HOME,
+                    location_area: 10,
+                    candidates: &CARRIERS
+                }
+            )
+            .is_empty()
+        );
+        assert_eq!(core.state(), before);
+        let actions = event(
+            &mut core,
+            MleEvent::RegistrationRejected {
+                network: HOME,
+                location_area: 9,
+                candidates: &CARRIERS,
+            },
+        );
+        assert!(core.state().serving_cell.is_none());
+        assert!(core.state().out_of_service);
+        assert!(
+            actions
+                .iter()
+                .any(|action| matches!(action, MleAction::Break { layer: UpperLayer::Mm, .. }))
+        );
+        assert_eq!(actions.iter().any(|action| matches!(action, MleAction::Tune { .. })), !manual);
+    }
+}
+
+#[test]
 fn cell_selection_preserves_sysinfo_and_reconfirms_only_la_or_sws_changes() {
     let mut core = MleCore::new();
     let sync = sync(HOME);

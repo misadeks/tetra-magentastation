@@ -187,7 +187,7 @@ struct tetra_ms_mm_status {
  * Receipt state must describe the detach requested by HAS_DETACH_RECEIPT.
  * Split time batches when that external receipt changes. Drain actions after
  * events; a batch exceeding action capacity returns QUEUE_FULL atomically.
- * SET_GROUPS: replace desired/restored GSSIs using group_count/groups[].gssi;
+ * SET_GROUPS: replace desired registration GSSIs using group_count/groups[].gssi;
  * operation/value/reserved must be zero. No on-air transaction is implied.
  * SET_IDENTITY: own_issi, cell_mcc, cell_mnc, cell_la (initial LA); preserves
  * running procedures and groups, exactly like the Rust configure operation.

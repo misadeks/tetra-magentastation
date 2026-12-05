@@ -58,14 +58,13 @@ impl MessageQueue {
 }
 
 pub struct MessageRouter {
-    /// While currently unused by the MessageRouter, this may change in the future
-    /// As such, we provide the MessageRouter with a copy of the SharedConfig
     _config: SharedConfig,
     entities: HashMap<TetraEntity, Box<dyn TetraEntityTrait>>,
     msg_queue: MessageQueue,
 
     /// TDMA time recovered from the received downlink.
     ts: TdmaTime,
+    interface: Option<crate::ms_interface::Boundary>,
 }
 
 impl MessageRouter {
@@ -75,12 +74,59 @@ impl MessageRouter {
             msg_queue: MessageQueue { messages: VecDeque::new() },
             _config: config,
             ts: TdmaTime::default(),
+            interface: None,
         }
     }
 
     /// Set an initial/test TDMA value. Runtime time comes only from RX.
     pub fn set_dl_time(&mut self, ts: TdmaTime) {
         self.ts = ts;
+    }
+
+    pub fn set_interface(&mut self, boundary: crate::ms_interface::Boundary) {
+        self.interface = Some(boundary);
+    }
+
+    fn interface_cleanup(&mut self) {
+        if self
+            .interface
+            .as_mut()
+            .is_some_and(|boundary| boundary.changed(boundary.gate.current()))
+        {
+            for entity in self.entities.values_mut() {
+                entity.controller_lost(&mut self.msg_queue);
+            }
+            self.deliver_all_messages();
+        }
+    }
+
+    fn interface_boundary(&mut self) {
+        let Some(mut boundary) = self.interface.take() else { return };
+        let gate = boundary.gate();
+        let mut active = gate.active.write().expect("session gate poisoned");
+        if boundary.changed(*active) {
+            for entity in self.entities.values_mut() {
+                entity.controller_lost(&mut self.msg_queue);
+            }
+            self.deliver_all_messages();
+        }
+        let state = self.entities.get(&TetraEntity::Mm).and_then(|entity| entity.interface_state());
+        let (calls, pending) = self
+            .entities
+            .get(&TetraEntity::Cmce)
+            .map(|entity| entity.interface_calls())
+            .unwrap_or_default();
+        if boundary.admit_stop(!calls.is_empty() || pending != 0) {
+            *active = 0;
+            for entity in self.entities.values_mut() {
+                entity.controller_lost(&mut self.msg_queue);
+            }
+            self.deliver_all_messages();
+        }
+        if let Some(state) = state {
+            boundary.publish(state, calls, pending);
+        }
+        self.interface = Some(boundary);
     }
 
     pub fn register_entity(&mut self, entity: Box<dyn TetraEntityTrait>) {
@@ -105,6 +151,7 @@ impl MessageRouter {
     }
 
     pub fn deliver_message(&mut self) {
+        self.refresh_call_activity();
         let message = self.msg_queue.pop_front();
         if let Some(message) = message {
             tracing::debug!(
@@ -143,6 +190,7 @@ impl MessageRouter {
     }
 
     pub fn tick_start(&mut self) {
+        self.refresh_call_activity();
         // tracing::info!("--- tick dl {} ul {} txdl {} ----------------------------",
         //     self.ts, self.ts.add_timeslots(-2), self.ts.add_timeslots(MACSCHED_TX_AHEAD as i32));
         tracing::info!("--- tick dl {} ----------------------------", self.ts);
@@ -151,6 +199,7 @@ impl MessageRouter {
         for entity in self.entities.values_mut() {
             entity.tick_start(&mut self.msg_queue, self.ts);
         }
+        self.refresh_call_activity();
     }
 
     /// Service the offline-serviceable external-interface command subset on every
@@ -161,9 +210,18 @@ impl MessageRouter {
     /// real tick are buffered by the entity and replayed on the first tick. See
     /// [`TetraEntityTrait::drive_offline_control`].
     fn drive_offline_control(&mut self) {
+        self.refresh_call_activity();
         for entity in self.entities.values_mut() {
             entity.drive_offline_control(&mut self.msg_queue);
         }
+    }
+
+    fn refresh_call_activity(&self) {
+        let active = self
+            .entities
+            .get(&TetraEntity::Cmce)
+            .is_some_and(|entity| entity.has_active_calls());
+        self._config.state_write().call_active = active;
     }
 
     /// Executes all end-of-tick functions:
@@ -292,6 +350,7 @@ impl MessageRouter {
             // recovered TDMA time is the stack clock and drives tick_start /
             // tick_end. While unsynchronized (no recovered slot, e.g. scanning
             // across an empty candidate carrier) there is no clock to tick.
+            self.interface_cleanup();
             if let Some(ts) = recovered {
                 self.ts = ts;
                 self.tick_start();
@@ -327,6 +386,7 @@ impl MessageRouter {
                     break;
                 }
             }
+            self.interface_boundary();
         }
     }
 }

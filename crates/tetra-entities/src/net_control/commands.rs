@@ -15,8 +15,9 @@ use crate::tnmm::{
 use tetra_saps::tncc::{TnccCompleteRequest, TnccDtmfRequest, TnccReleaseRequest, TnccSetupRequest, TnccSetupResponse, TnccTxRequest};
 use tetra_saps::tnsds::{TnsdsCancelRequest, TnsdsMessageRequest, TnsdsReportRequest, TnsdsStatusRequest, TnsdsUnitdataRequest};
 
-/// Command received from the remote command server.
+/// Command from an application client (or the explicitly selected legacy server).
 #[derive(Debug, Clone, Encode, Decode, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum ControlCommand {
     /// Command to send an SDS for local delivery
     SendSds {
@@ -119,14 +120,14 @@ pub enum ControlCommand {
     /// (→ U-STATUS, cl. 14.7.2.7).
     TnsdsStatus { handle: u32, request: TnsdsStatusRequest },
 
-    /// TNSDS-UNITDATA request carrying an SDS-TL SDS-TRANSFER (cl. 29.4.2.4):
+    /// Legacy local alias for TLSDS-TRANSFER (cl. 29.2.2):
     /// send a text/user message with a message reference + delivery reporting
     /// (→ U-SDS-DATA with a Type-4 SDS-TL PDU).
     TnsdsSendMessage { handle: u32, request: TnsdsMessageRequest },
-    /// TNSDS-REPORT request (Table 13.2, cl. 13.3.2.2): send an SDS-TL delivery/
+    /// Legacy local alias for TLSDS-REPORT request (cl. 29.2.2): send an SDS-TL delivery/
     /// read report for a received message (→ U-SDS-DATA SDS-REPORT).
     TnsdsSendReport { handle: u32, request: TnsdsReportRequest },
-    /// TNSDS-CANCEL: stop tracking a locally-outstanding SDS-TL message.
+    /// Custom tracking cancellation, not standardized TNSDS-CANCEL bearer cancellation.
     TnsdsCancel { handle: u32, request: TnsdsCancelRequest },
 
     // -----------------------------------------------------------------------
@@ -241,11 +242,10 @@ pub enum ControlResponse {
         detail: Option<String>,
     },
 
-    /// Transport-level acknowledgement that a TNSDS request was accepted for
-    /// processing by CMCE/SDS. The delivery result (transmitted / lost) is
-    /// reported asynchronously via the TNSDS-REPORT indication (Table 13.2,
-    /// cl. 13.3.2.2) once the SDS-TL / MLE tx-result hook is wired; today this
-    /// only reports whether SDS acted on the request.
+    /// Local admission acknowledgement, not transfer completion or delivery.
+    /// The standardized indication-only TNSDS-REPORT (Table 13.2, local transfer
+    /// result + handle) is not exposed here. `TnsdsReportIndication` is instead
+    /// a legacy-named SDS-TL end-to-end reporting helper (TLSDS-REPORT).
     TnsdsAck {
         handle: u32,
         accepted: bool,

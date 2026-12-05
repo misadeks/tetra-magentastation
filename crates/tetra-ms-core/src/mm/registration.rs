@@ -50,6 +50,10 @@ impl ClassOfMs {
     pub const fn raw(self) -> u32 {
         self.0
     }
+
+    pub(crate) const fn with_authentication(self) -> Self {
+        Self(self.0 | (1 << 9))
+    }
 }
 
 impl Default for ClassOfMs {

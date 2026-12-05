@@ -1,0 +1,1488 @@
+{
+  "call_snapshot": {
+    "basic_service": null,
+    "call_identifier": 7,
+    "called_party_ssi": 101,
+    "calling_party_ssi": 1000002,
+    "current_speaker_ssi": 1000002,
+    "duplex": false,
+    "floor": "GrantedOther",
+    "kind": "Group",
+    "pending_tx_request": false,
+    "receive_active": true,
+    "state": "CallActive",
+    "transmission_request_allowed": true,
+    "transmit_active": false
+  },
+  "contact": {
+    "callsign": null,
+    "id": "dispatch",
+    "name": "Dispatch",
+    "target": {
+      "issi": 1000002,
+      "kind": "issi"
+    }
+  },
+  "history_cursor": {
+    "recovery_epoch": "epoch",
+    "sequence": 17,
+    "store_id": "station"
+  },
+  "legacy_seed_defaults": {
+    "cell": {
+      "band": 0,
+      "colour_code": 0,
+      "custom_duplex_spacing": null,
+      "duplex_index": 0,
+      "location_area": 0,
+      "main_carrier": 0,
+      "offset_hz": 0,
+      "reverse_operation": false
+    },
+    "initial_downlink_hz": null,
+    "initial_uplink_hz": null
+  },
+  "nested_speech": {
+    "payload": {
+      "MsSpeechFrame": {
+        "bad_frame": true,
+        "call_identifier": 7,
+        "data": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "frame_bits": 274,
+        "sequence": 5,
+        "timeslot": 1,
+        "transmitting_party_ssi": 1000002
+      }
+    },
+    "session": "host",
+    "type": "speech"
+  },
+  "operator_defaults": {
+    "enabled_scanlists": [],
+    "manual_talkgroups": [],
+    "selected_contact": null,
+    "selected_folder": null,
+    "selected_talkgroup": null,
+    "selection_mode": "automatic"
+  },
+  "radio_get_state": {
+    "Management": {
+      "GetState": {
+        "handle": 0
+      }
+    }
+  },
+  "registration_defaults": {
+    "class_of_ms": 1572960,
+    "energy_saving_mode": null,
+    "initial_class_of_ms": false,
+    "initial_groups": false,
+    "initial_mni": false,
+    "initial_ssi": false,
+    "request_to_append_la": false
+  },
+  "registration_event": {
+    "MsRegistration": {
+      "issi": 1000001
+    }
+  },
+  "release_call": {
+    "TnccRelease": {
+      "call_identifier": 7,
+      "handle": 0,
+      "request": {
+        "access_priority": null,
+        "disconnect_cause": "UserRequestedDisconnection",
+        "disconnect_type": "LeaveCallWithoutDisconnection",
+        "traffic_stealing": null
+      }
+    }
+  },
+  "startup_defaults": {
+    "attach_talkgroups": [],
+    "choice": {
+      "home": {
+        "folder": null,
+        "scanlist": null,
+        "talkgroup": null
+      },
+      "mode": "programmed"
+    },
+    "enabled_scanlists": [],
+    "raw_attach_groups": []
+  },
+  "station_document": {
+    "codeplug": {
+      "acquisition": [
+        "acquisition"
+      ],
+      "features": {
+        "home_display": null
+      },
+      "folders": [
+        {
+          "id": "operations",
+          "name": "Operations",
+          "order": 0
+        }
+      ],
+      "frequency_lists": [
+        {
+          "dwell_ms_hint": 1000,
+          "id": "acquisition",
+          "name": "Acquisition",
+          "order": 0,
+          "source": {
+            "frequencies_hz": [
+              439825000
+            ],
+            "kind": "list"
+          }
+        }
+      ],
+      "gateways": [],
+      "home_network": "home",
+      "id": "example-codeplug",
+      "legacy": {
+        "carrier_hints": []
+      },
+      "networks": [
+        {
+          "duplex": {
+            "7": 9400000
+          },
+          "id": "home",
+          "mcc": 901,
+          "mnc": 9999,
+          "name": "Example network",
+          "order": 0,
+          "priority_hint": 0
+        }
+      ],
+      "scanlists": [
+        {
+          "id": "operations-scan",
+          "name": "Operations scan",
+          "order": 0,
+          "talkgroups": [
+            "dispatch"
+          ]
+        }
+      ],
+      "startup": {
+        "attach_talkgroups": [],
+        "choice": {
+          "home": {
+            "folder": "operations",
+            "scanlist": null,
+            "talkgroup": "dispatch"
+          },
+          "mode": "programmed"
+        },
+        "enabled_scanlists": [],
+        "raw_attach_groups": []
+      },
+      "talkgroups": [
+        {
+          "class_of_usage_hint": null,
+          "folder": "operations",
+          "gssi": 101,
+          "id": "dispatch",
+          "name": "Dispatch",
+          "order": 0
+        }
+      ]
+    },
+    "legacy_seeds": {
+      "cell": {
+        "band": 0,
+        "colour_code": 0,
+        "custom_duplex_spacing": null,
+        "duplex_index": 0,
+        "location_area": 0,
+        "main_carrier": 0,
+        "offset_hz": 0,
+        "reverse_operation": false
+      },
+      "initial_downlink_hz": null,
+      "initial_uplink_hz": null
+    },
+    "schema_version": 2,
+    "subscriber": {
+      "issi": 1000001,
+      "registration": {
+        "class_of_ms": 1572960,
+        "energy_saving_mode": null,
+        "initial_class_of_ms": false,
+        "initial_groups": false,
+        "initial_mni": false,
+        "initial_ssi": false,
+        "request_to_append_la": false
+      },
+      "subscriber_class": 1
+    }
+  },
+  "syntax_only_control_variants": [
+    {
+      "SendSds": {
+        "dest_is_group": false,
+        "dest_ssi": 0,
+        "handle": 0,
+        "len_bits": 0,
+        "payload": [],
+        "source_ssi": 0
+      }
+    },
+    {
+      "CommandA": {
+        "handle": 0,
+        "parameter": 0
+      }
+    },
+    {
+      "TestCmdB": {
+        "handle": 0,
+        "is_group": false,
+        "payload": [],
+        "source_ssi": 0
+      }
+    },
+    {
+      "TnmmRegistration": {
+        "handle": 0,
+        "request": {
+          "energy_economy_mode": null,
+          "group_identity_attach_detach_mode": null,
+          "group_identity_request": null,
+          "issi": 0,
+          "mcc_of_issi": 0,
+          "mnc_of_issi": 0,
+          "preferred_cell_type_list": null,
+          "preferred_la_list": null,
+          "preferred_mcc_list": null,
+          "preferred_mnc_list": null,
+          "registration_type": "PeriodicRegistration",
+          "required_cell_type_list": null
+        }
+      }
+    },
+    {
+      "TnmmDeregistration": {
+        "handle": 0,
+        "request": {
+          "issi": null,
+          "mcc": null,
+          "mnc": null
+        }
+      }
+    },
+    {
+      "TnmmAttachDetachGroupIdentity": {
+        "handle": 0,
+        "request": {
+          "group_identity_attach_detach_mode": "Amendment",
+          "group_identity_report": null,
+          "group_identity_request": []
+        }
+      }
+    },
+    {
+      "TnmmStatus": {
+        "handle": 0,
+        "request": {
+          "direct_mode": null,
+          "dual_watch": null,
+          "energy_economy_mode": null
+        }
+      }
+    },
+    {
+      "TnmmEnergySaving": {
+        "handle": 0,
+        "request": {
+          "energy_economy_mode": "StayAlive"
+        }
+      }
+    },
+    {
+      "TnccSetup": {
+        "handle": 0,
+        "request": {
+          "access_priority": null,
+          "area_selection": null,
+          "basic_service_information": {
+            "circuit_mode_service": "DataService",
+            "communication_type": "PointToPoint",
+            "data_call_capacity": null,
+            "data_service": null,
+            "encryption_flag": "ClearEndToEndTransmission",
+            "speech_service": null
+          },
+          "call_priority": "PriorityNotDefined",
+          "called_party_extension": null,
+          "called_party_sna": null,
+          "called_party_ssi": null,
+          "called_party_type_identifier": "Sna",
+          "clir_control": null,
+          "external_subscriber_number_called": null,
+          "hook_method_selection": "NoHookSignallingDirectThroughConnect",
+          "request_to_transmit_send_data": "RequestToTransmitSendData",
+          "simplex_duplex_selection": "SimplexOperation",
+          "traffic_stealing": null
+        }
+      }
+    },
+    {
+      "TnccSetupResponse": {
+        "call_identifier": 0,
+        "handle": 0,
+        "response": {
+          "access_priority": null,
+          "basic_service_information": null,
+          "clir_control": null,
+          "hook_method_selection": "NoHookSignallingDirectThroughConnect",
+          "simplex_duplex_selection": "SimplexOperation",
+          "traffic_stealing": null
+        }
+      }
+    },
+    {
+      "TnccComplete": {
+        "call_identifier": 0,
+        "handle": 0,
+        "request": {
+          "access_priority": null,
+          "basic_service_information_offered": null,
+          "hook_method": "NoHookSignallingDirectThroughConnect",
+          "simplex_duplex": "SimplexOperation",
+          "traffic_stealing": null
+        }
+      }
+    },
+    {
+      "TnccTx": {
+        "call_identifier": 0,
+        "handle": 0,
+        "request": {
+          "access_priority": null,
+          "encryption_flag": "ClearEndToEndTransmission",
+          "traffic_stealing": null,
+          "transmission_condition": "RequestToTransmit",
+          "tx_demand_priority": "LowPriority"
+        }
+      }
+    },
+    {
+      "TnccDtmf": {
+        "call_identifier": 0,
+        "handle": 0,
+        "request": {
+          "access_priority": null,
+          "dtmf_digits": null,
+          "dtmf_tone_delimiter": "Dtmf",
+          "number_of_dtmf_digits": null,
+          "traffic_stealing": null
+        }
+      }
+    },
+    {
+      "TnccRelease": {
+        "call_identifier": 0,
+        "handle": 0,
+        "request": {
+          "access_priority": null,
+          "disconnect_cause": "CauseNotDefinedOrUnknown",
+          "disconnect_type": "DisconnectCall",
+          "traffic_stealing": null
+        }
+      }
+    },
+    {
+      "TnsdsUnitdata": {
+        "handle": 0,
+        "request": {
+          "called_party_is_group": false,
+          "called_party_ssi": 0,
+          "user_data": {
+            "Type1": 0
+          }
+        }
+      }
+    },
+    {
+      "TnsdsStatus": {
+        "handle": 0,
+        "request": {
+          "called_party_is_group": false,
+          "called_party_ssi": 0,
+          "status_number": 0
+        }
+      }
+    },
+    {
+      "TnsdsSendMessage": {
+        "handle": 0,
+        "request": {
+          "called_party_is_group": false,
+          "called_party_ssi": 0,
+          "delivery_report_request": "None",
+          "message_reference": 0,
+          "protocol_id": 0,
+          "user_data": [],
+          "user_data_bits": 0
+        }
+      }
+    },
+    {
+      "TnsdsSendReport": {
+        "handle": 0,
+        "request": {
+          "called_party_ssi": 0,
+          "delivery_status": 0,
+          "message_reference": 0
+        }
+      }
+    },
+    {
+      "TnsdsCancel": {
+        "handle": 0,
+        "request": {
+          "message_reference": 0
+        }
+      }
+    },
+    {
+      "MsUplinkSpeech": {
+        "call_identifier": 0,
+        "data": [],
+        "frame_bits": 0
+      }
+    },
+    {
+      "Management": {
+        "GetState": {
+          "handle": 0
+        }
+      }
+    }
+  ],
+  "syntax_only_nested_radio_frames": [
+    {
+      "heartbeat_seconds": 0,
+      "max_message_bytes": 0,
+      "schema": "example",
+      "session": "example",
+      "speech_max_age_ms": 0,
+      "timeout_seconds": 0,
+      "type": "welcome",
+      "version": 0
+    },
+    {
+      "calls": [],
+      "pending_originations": 0,
+      "sequence": 0,
+      "session": "example",
+      "state": {
+        "active_scanlists": [],
+        "attached_groups": [],
+        "colour_code": 0,
+        "home_mcc": 0,
+        "home_mnc": 0,
+        "own_issi": 0,
+        "registration_state": "Idle",
+        "restart_required": false,
+        "rssi_dbfs": null,
+        "selection_mode_manual": false,
+        "service_status": "InService",
+        "serving_la": 0
+      },
+      "type": "snapshot"
+    },
+    {
+      "id": 0,
+      "payload": {
+        "CommandAResponse": {
+          "handle": 0,
+          "result": 0
+        }
+      },
+      "session": "example",
+      "type": "response"
+    },
+    {
+      "payload": {
+        "MsRegistration": {
+          "issi": 0
+        }
+      },
+      "sequence": 0,
+      "session": "example",
+      "type": "event"
+    },
+    {
+      "payload": {
+        "MsRegistration": {
+          "issi": 0
+        }
+      },
+      "session": "example",
+      "type": "speech"
+    },
+    {
+      "code": "example",
+      "type": "error"
+    }
+  ],
+  "syntax_only_response_variants": [
+    {
+      "CommandAResponse": {
+        "handle": 0,
+        "result": 0
+      }
+    },
+    {
+      "SendSdsResponse": {
+        "handle": 0,
+        "success": false
+      }
+    },
+    {
+      "TnmmAck": {
+        "accepted": false,
+        "detail": null,
+        "handle": 0
+      }
+    },
+    {
+      "TnccAck": {
+        "accepted": false,
+        "detail": null,
+        "handle": 0
+      }
+    },
+    {
+      "TnsdsAck": {
+        "accepted": false,
+        "detail": null,
+        "handle": 0
+      }
+    },
+    {
+      "Management": {
+        "State": {
+          "handle": 0,
+          "state": {
+            "active_scanlists": [],
+            "attached_groups": [],
+            "colour_code": 0,
+            "home_mcc": 0,
+            "home_mnc": 0,
+            "own_issi": 0,
+            "registration_state": "Idle",
+            "restart_required": false,
+            "rssi_dbfs": null,
+            "selection_mode_manual": false,
+            "service_status": "InService",
+            "serving_la": 0
+          }
+        }
+      }
+    }
+  ],
+  "syntax_only_telemetry_variants": [
+    {
+      "MsRegistration": {
+        "issi": 0
+      }
+    },
+    {
+      "MsDeregistration": {
+        "issi": 0
+      }
+    },
+    {
+      "MsGroupAttach": {
+        "gssis": [],
+        "issi": 0
+      }
+    },
+    {
+      "MsGroupDetach": {
+        "gssis": [],
+        "issi": 0
+      }
+    },
+    {
+      "TnmmRegistrationIndication": {
+        "cell_type_where_registered": "CaCell",
+        "energy_economy_mode": null,
+        "energy_economy_mode_status": null,
+        "group_identities": null,
+        "group_identity_attach_detach_mode": null,
+        "la_where_registered": 0,
+        "mcc_where_registered": 0,
+        "mnc_where_registered": 0,
+        "registration_reject_cause": null,
+        "registration_status": "Success",
+        "swmis_required_cell_types": null
+      }
+    },
+    {
+      "TnmmRegistrationConfirm": {
+        "cell_type_where_registered": "CaCell",
+        "energy_economy_mode": null,
+        "energy_economy_mode_status": null,
+        "group_identities": null,
+        "group_identity_attach_detach_mode": null,
+        "la_where_registered": 0,
+        "mcc_where_registered": 0,
+        "mnc_where_registered": 0,
+        "registration_reject_cause": null,
+        "registration_status": "Success"
+      }
+    },
+    {
+      "TnmmAttachDetachGroupIdentityIndication": {
+        "group_identities": []
+      }
+    },
+    {
+      "TnmmAttachDetachGroupIdentityConfirm": {
+        "group_identities": [],
+        "group_identity_attach_detach_mode": "Amendment",
+        "group_identity_report": null
+      }
+    },
+    {
+      "TnmmReportIndication": {
+        "transfer_result": "TransferSuccessfulDone"
+      }
+    },
+    {
+      "TnmmServiceIndication": {
+        "disable_status": "Enabled",
+        "service_status": "InService"
+      }
+    },
+    {
+      "TnmmStatusIndication": {
+        "cell_load": null,
+        "disable_status": "Enabled",
+        "dual_watch": null,
+        "energy_economy_mode": null,
+        "service_status": "InService"
+      }
+    },
+    {
+      "TnmmStatusConfirm": {
+        "dual_watch": null,
+        "energy_economy_mode": null
+      }
+    },
+    {
+      "TnmmEnergySavingIndication": {
+        "energy_economy_mode": null,
+        "energy_economy_mode_status": null
+      }
+    },
+    {
+      "TnmmEnergySavingConfirm": {
+        "energy_economy_mode": "StayAlive",
+        "energy_economy_mode_status": "Accepted"
+      }
+    },
+    {
+      "TnccAlertIndication": {
+        "call_identifier": 0,
+        "indication": {
+          "basic_service_information_offered": null,
+          "call_queued": null,
+          "call_time_out_set_up_phase": "PreDefined",
+          "notification_indicator": null,
+          "simplex_duplex": "SimplexOperation"
+        }
+      }
+    },
+    {
+      "TnccCompleteIndication": {
+        "call_identifier": 0,
+        "indication": {
+          "call_time_out": "Infinite",
+          "notification_indicator": null,
+          "transmission_grant": "TransmissionGranted",
+          "transmission_request_permission": "AllowedToRequestForTransmission",
+          "transmission_status": "TransmissionCeased"
+        }
+      }
+    },
+    {
+      "TnccCompleteConfirm": {
+        "call_identifier": 0,
+        "confirm": {
+          "call_time_out": "Infinite",
+          "notification_indicator": null,
+          "transmission_grant": "TransmissionGranted",
+          "transmission_request_permission": "AllowedToRequestForTransmission",
+          "transmission_status": "TransmissionCeased"
+        }
+      }
+    },
+    {
+      "TnccNotifyIndication": {
+        "call_identifier": 0,
+        "indication": {
+          "call_ownership": null,
+          "call_status": null,
+          "call_time_out": null,
+          "call_time_out_in_set_up_phase": null,
+          "notification_indicator": null,
+          "poll_request": null,
+          "poll_response_addresses": null,
+          "poll_response_number": null,
+          "poll_response_percentage": null
+        }
+      }
+    },
+    {
+      "TnccDtmfIndication": {
+        "call_identifier": 0,
+        "indication": {
+          "dtmf_digits": null,
+          "dtmf_result": null,
+          "dtmf_tone_delimiter": null,
+          "number_of_dtmf_digits": null
+        }
+      }
+    },
+    {
+      "TnccProceedIndication": {
+        "call_identifier": 0,
+        "indication": {
+          "basic_service_information_offered": null,
+          "call_status": null,
+          "hook_method": null,
+          "notification_indicator": null,
+          "simplex_duplex": null
+        }
+      }
+    },
+    {
+      "TnccReleaseIndication": {
+        "call_identifier": 0,
+        "indication": {
+          "disconnect_cause": "CauseNotDefinedOrUnknown",
+          "notification_indicator": null
+        }
+      }
+    },
+    {
+      "TnccReleaseConfirm": {
+        "call_identifier": 0,
+        "confirm": {
+          "disconnect_cause": "CauseNotDefinedOrUnknown",
+          "disconnect_status": "DisconnectionSuccessful",
+          "notification_indicator": null
+        }
+      }
+    },
+    {
+      "TnccSetupIndication": {
+        "call_identifier": 0,
+        "indication": {
+          "basic_service_information": {
+            "circuit_mode_service": "DataService",
+            "communication_type": "PointToPoint",
+            "data_call_capacity": null,
+            "data_service": null,
+            "encryption_flag": "ClearEndToEndTransmission",
+            "speech_service": null
+          },
+          "call_priority": "PriorityNotDefined",
+          "call_time_out": "Infinite",
+          "called_party_extension": null,
+          "called_party_ssi": 0,
+          "calling_party_extension": null,
+          "calling_party_ssi": null,
+          "clir_control": null,
+          "external_subscriber_number_calling": null,
+          "hook_method_selection": "NoHookSignallingDirectThroughConnect",
+          "notification_indicator": null,
+          "simplex_duplex_selection": "SimplexOperation",
+          "transmission_grant": "TransmissionGranted",
+          "transmission_request_permission": "AllowedToRequestForTransmission"
+        }
+      }
+    },
+    {
+      "TnccSetupConfirm": {
+        "call_identifier": 0,
+        "confirm": {
+          "basic_service_information": {
+            "circuit_mode_service": "DataService",
+            "communication_type": "PointToPoint",
+            "data_call_capacity": null,
+            "data_service": null,
+            "encryption_flag": "ClearEndToEndTransmission",
+            "speech_service": null
+          },
+          "call_amalgamation": "CallNotAmalgamated",
+          "call_ownership": "ACallOwner",
+          "call_priority": null,
+          "call_time_out": "Infinite",
+          "hook_method_selection": "NoHookSignallingDirectThroughConnect",
+          "notification_indicator": null,
+          "simplex_duplex_selection": "SimplexOperation",
+          "transmission_grant": "TransmissionGranted",
+          "transmission_request_permission": "AllowedToRequestForTransmission"
+        }
+      }
+    },
+    {
+      "TnccTxIndication": {
+        "call_identifier": 0,
+        "indication": {
+          "encryption_flag": "ClearEndToEndTransmission",
+          "external_subscriber_number": null,
+          "notification_indicator": null,
+          "transmission_status": "TransmissionCeased",
+          "transmit_request_permission": "AllowedToRequestForTransmission",
+          "transmitting_party_extension": null,
+          "transmitting_party_ssi": null
+        }
+      }
+    },
+    {
+      "TnccTxConfirm": {
+        "call_identifier": 0,
+        "confirm": {
+          "encryption_flag": "ClearEndToEndTransmission",
+          "transmission_status": "TransmissionCeased",
+          "transmit_request_permission": "AllowedToRequestForTransmission"
+        }
+      }
+    },
+    {
+      "TnsdsUnitdataIndication": {
+        "called_party_is_group": false,
+        "calling_party_ssi": 0,
+        "user_data": {
+          "Type1": 0
+        }
+      }
+    },
+    {
+      "TnsdsStatusIndication": {
+        "calling_party_ssi": 0,
+        "status_number": 0
+      }
+    },
+    {
+      "TnsdsMessageIndication": {
+        "called_party_is_group": false,
+        "calling_party_ssi": 0,
+        "delivery_report_request": "None",
+        "message_reference": 0,
+        "protocol_id": 0,
+        "user_data": [],
+        "user_data_bits": 0
+      }
+    },
+    {
+      "TnsdsReportIndication": {
+        "calling_party_ssi": 0,
+        "delivery_status": 0,
+        "message_reference": 0,
+        "short_form": false
+      }
+    },
+    {
+      "MsSpeechFrame": {
+        "bad_frame": false,
+        "call_identifier": 0,
+        "data": [],
+        "frame_bits": 0,
+        "sequence": 0,
+        "timeslot": 0,
+        "transmitting_party_ssi": null
+      }
+    },
+    {
+      "MsScanResult": {
+        "carrier_hz": 0,
+        "colour_code": null,
+        "late_entry_supported": false,
+        "location_area": null,
+        "mcc": 0,
+        "mnc": 0,
+        "registration_required": null,
+        "rssi_dbfs": null
+      }
+    },
+    {
+      "MsScanComplete": {
+        "found": 0,
+        "scanned": 0
+      }
+    }
+  ],
+  "unpacked_speech": {
+    "MsUplinkSpeech": {
+      "call_identifier": 7,
+      "data": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "frame_bits": 274
+    }
+  },
+  "unsigned_64bit_sds": {
+    "Type3": 18446744073709551615
+  }
+}
