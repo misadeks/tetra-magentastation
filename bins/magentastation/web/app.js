@@ -465,11 +465,11 @@ function renderOverview() {
   grid.append(surface("Portable operator state", "Shared device-owned choices, not programmed startup defaults or confirmed affiliations.", el("div", { className: "surface-body" },
     facts([
       ["Operator-state version", state.operator?.version],
-      ["Selected TX talkgroup", operator?.selected_talkgroup, "Selection does not itself attach a group or grant PTT."],
+      ["Selected talkgroup (TX/RX)", operator?.selected_talkgroup, "Also requested for reception. Network affiliation and permission to transmit are separate results."],
       ["Selected contact", operator?.selected_contact],
       ["Selected folder", operator?.selected_folder],
       ["Remembered scanlists", operator ? operator.enabled_scanlists.join(", ") || "None" : null],
-      ["Manual group intent", operator ? operator.manual_talkgroups.join(", ") || "None" : null],
+      ["Additional manual receive groups", operator ? operator.manual_talkgroups.join(", ") || "None" : null],
       ["Selection mode", operator ? labelize(operator.selection_mode) : null],
     ])), [], "wide"));
   result.append(grid);

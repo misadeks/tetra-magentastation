@@ -1746,6 +1746,7 @@ fn runtime_intent(
     let manual_groups = state
         .manual_talkgroups
         .iter()
+        .chain(state.selected_talkgroup.iter())
         .map(|id| {
             cp.talkgroups
                 .iter()
@@ -1753,14 +1754,22 @@ fn runtime_intent(
                 .map(|group| group.gssi)
                 .ok_or_else(|| ApiError::new("validation_failed", "manual talkgroup no longer exists"))
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<std::collections::BTreeSet<_>, _>>()?
+        .into_iter()
+        .collect();
     let mut groups = cp
         .startup
         .raw_attach_groups
         .iter()
         .copied()
         .collect::<std::collections::BTreeSet<_>>();
-    for id in cp.startup.attach_talkgroups.iter().chain(&state.manual_talkgroups) {
+    for id in cp
+        .startup
+        .attach_talkgroups
+        .iter()
+        .chain(&state.manual_talkgroups)
+        .chain(state.selected_talkgroup.iter())
+    {
         let group = cp
             .talkgroups
             .iter()

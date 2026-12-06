@@ -5,6 +5,41 @@ fn core() -> LlcCore {
 }
 
 #[test]
+fn cancelling_one_command_preserves_other_commands_and_rejects_late_feedback() {
+    let mut core = core();
+    send(&mut core, 1, 1, Service::Acknowledged).unwrap();
+    send(&mut core, 2, 2, Service::Acknowledged).unwrap();
+    tick(&mut core, TdmaTime::default());
+    let mut receipts = Vec::new();
+    while let Some(action) = core.poll_action() {
+        if let LlcAction::Transmit {
+            command,
+            receipt: Some(receipt),
+            ..
+        } = action
+        {
+            receipts.push((command, receipt));
+        }
+    }
+    let first = receipts.iter().find(|(command, _)| *command == 1).unwrap().1;
+    let second = receipts.iter().find(|(command, _)| *command == 2).unwrap().1;
+    assert_eq!(core.cancel_command(1), Some(Some(first)));
+    assert_eq!(core.status().pending, 1);
+    assert_eq!(
+        core.handle(
+            TdmaTime::default(),
+            &LlcEvent::Transmission {
+                receipt: first,
+                feedback: TxFeedback::Transmitted
+            }
+        ),
+        Err(LlcError::StaleReceipt)
+    );
+    assert_eq!(core.cancel_command(1), None);
+    assert_eq!(core.cancel_pending(), Some((2, Some(second))));
+}
+
+#[test]
 fn receive_only_delivers_acknowledged_data_without_automatic_ack_and_survives_reset() {
     use tetra_ms_core::admission::{AdmissionError, AdmissionMode};
     let mut core = core();

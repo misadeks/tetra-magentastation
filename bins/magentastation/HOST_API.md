@@ -224,8 +224,11 @@ A label-only Apply keeps those warnings; it does not pretend a new startup
 policy ran.
 
 Calls, PTT, grants, pending call requests, and uncertain sends are never
-restored. Use `operator.update` for scanlists, manual receive groups, and
-selection mode. Legacy write wrappers for those settings are rejected.
+restored. Use `operator.update` for the selected talkgroup, scanlists, additional
+manual receive groups, and selection mode. The selected talkgroup is included
+in receive intent; switching it preserves explicit manual groups and scanlists.
+Wait for network acknowledgement rather than treating the saved choice as
+confirmed affiliation. Legacy write wrappers for those settings are rejected.
 
 Each programmed network owns its duplex overrides. TX frequency comes from
 the selected received network and fresh SYSINFO: use that network's override,

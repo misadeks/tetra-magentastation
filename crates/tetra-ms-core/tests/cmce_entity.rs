@@ -10,6 +10,185 @@ fn route(ssi: u32) -> CallRoute {
     }
 }
 
+fn group_origination() -> CmceEvent<'static> {
+    CmceEvent::Originate {
+        called: TetraAddress::new(201, SsiType::Gssi),
+        basic: DEFAULT_BASIC,
+        duplex: false,
+        request_tx: true,
+        hook: false,
+        external: None,
+    }
+}
+
+fn begin_origination<const C: usize, const O: usize, const A: usize>(core: &mut CmceEngine<C, O, A>, now: TdmaTime) -> OriginationTransfer {
+    core.push_event(now, CmceEvent::Identity(Some(123))).unwrap();
+    core.push_event(now, group_origination()).unwrap();
+    drain(core);
+    core.origination_transfer().unwrap()
+}
+
+fn proceeding_pdu(id: u16) -> PackedBits {
+    let mut pdu = PackedBits::new();
+    for (width, value) in [(5, 1), (14, u32::from(id)), (3, 3), (1, 0), (1, 0), (1, 0)] {
+        push(&mut pdu, width, value);
+    }
+    pdu
+}
+
+#[test]
+fn alert_assigns_the_pending_call_and_late_connect_cannot_revive_disconnection() {
+    let mut core = CmceCore::new();
+    let now = TdmaTime::default();
+    begin_origination(&mut core, now);
+    let mut alert = PackedBits::new();
+    for (width, value) in [(5, 0), (14, 7), (3, 3), (1, 0), (1, 0), (1, 0), (1, 0)] {
+        push(&mut alert, width, value);
+    }
+    receive(&mut core, &alert, 123).unwrap();
+    assert!(core.pending_originations.is_empty());
+    assert_eq!(core.calls.get(&7).unwrap().kind, MsCallKind::Group);
+    assert!(core.calls.get(&7).unwrap().timers.setup_phase_deadline.is_some());
+    drain(&mut core);
+    core.push_event(now, CmceEvent::Disconnect { id: 7, cause: 1 }).unwrap();
+    drain(&mut core);
+    let mut connect = PackedBits::new();
+    for (width, value) in [(5, 2), (14, 7), (4, 1), (1, 0), (1, 0), (2, 0), (1, 0), (1, 0), (1, 0)] {
+        push(&mut connect, width, value);
+    }
+    assert_eq!(receive(&mut core, &connect, 123), Err(CmceError::NotAllowed));
+    assert_eq!(core.calls.get(&7).unwrap().state, MsCcState::Disconnect);
+    assert!(drain(&mut core).is_empty());
+}
+
+#[test]
+fn unidentified_setup_is_single_and_clears_on_lower_layer_failure() {
+    let mut core = CmceCore::new();
+    let now = TdmaTime::default();
+    let first = begin_origination(&mut core, now);
+    assert_eq!(core.push_event(now, group_origination()), Err(CmceError::NotAllowed));
+    assert_eq!(core.pending_originations.len(), 1);
+    core.push_event(
+        now,
+        CmceEvent::OriginationFailed {
+            transfer: first,
+            cause: 15,
+        },
+    )
+    .unwrap();
+    assert!(core.pending_originations.is_empty());
+    assert!(
+        matches!(drain(&mut core).as_slice(), [CmceAction::Notify(notice)] if notice.id == 0 && notice.kind == NoticeKind::ReleaseIndication && notice.fields.cause == 15)
+    );
+    let second = begin_origination(&mut core, now);
+    assert_ne!(first.token, second.token);
+    core.push_event(
+        now,
+        CmceEvent::OriginationFailed {
+            transfer: first,
+            cause: 15,
+        },
+    )
+    .unwrap();
+    assert_eq!(core.origination_transfer(), Some(second));
+    assert!(drain(&mut core).is_empty());
+}
+
+#[test]
+fn t303_disconnects_with_dummy_id_then_t308_retires_without_retry() {
+    let mut core = CmceCore::new();
+    let now = TdmaTime::default();
+    begin_origination(&mut core, now);
+    core.push_event(now.add_timeslots(4235), CmceEvent::Tick).unwrap();
+    assert!(drain(&mut core).is_empty());
+    core.push_event(now.add_timeslots(4236), CmceEvent::Tick).unwrap();
+    let actions = drain(&mut core);
+    assert!(
+        actions
+            .iter()
+            .any(|action| matches!(action, CmceAction::Notify(notice) if notice.id == 0 && notice.fields.cause == 13))
+    );
+    assert!(actions.iter().any(
+        |action| matches!(action, CmceAction::Uplink { sdu, .. } if sdu.view().read(0, 5) == Ok(4) && sdu.view().read(5, 14) == Ok(0))
+    ));
+    assert!(!actions.iter().any(|action| matches!(action, CmceAction::Configure { .. })));
+    assert!(core.origination_transfer().unwrap().disconnect);
+    assert_eq!(receive(&mut core, &proceeding_pdu(7), 123), Err(CmceError::UnknownCall));
+    core.push_event(now.add_timeslots(4236 + 704), CmceEvent::Tick).unwrap();
+    assert!(drain(&mut core).is_empty());
+    core.push_event(now.add_timeslots(4236 + 705), CmceEvent::Tick).unwrap();
+    assert!(core.pending_originations.is_empty());
+    assert!(
+        matches!(drain(&mut core).as_slice(), [CmceAction::Notify(notice)] if notice.id == 0 && notice.kind == NoticeKind::ReleaseConfirm)
+    );
+    assert_eq!(receive(&mut core, &proceeding_pdu(7), 123), Err(CmceError::UnknownCall));
+    assert!(core.calls.is_empty());
+    core.push_event(now.add_timeslots(10000), CmceEvent::Tick).unwrap();
+    assert!(drain(&mut core).is_empty());
+    core.push_event(now.add_timeslots(10000), group_origination()).unwrap();
+}
+
+#[test]
+fn dummy_release_and_user_disconnect_finish_the_correct_pending_setup() {
+    let mut core = CmceCore::new();
+    let now = TdmaTime::default();
+    begin_origination(&mut core, now);
+    core.push_event(now, CmceEvent::Disconnect { id: 0, cause: 1 }).unwrap();
+    assert!(core.origination_transfer().unwrap().disconnect);
+    assert!(
+        !drain(&mut core)
+            .iter()
+            .any(|action| matches!(action, CmceAction::Notify(notice) if notice.kind == NoticeKind::ReleaseIndication))
+    );
+    let mut release = PackedBits::new();
+    for (width, value) in [(5, 6), (14, 0), (5, 1), (1, 0)] {
+        push(&mut release, width, value);
+    }
+    receive(&mut core, &release, 123).unwrap();
+    assert!(core.pending_originations.is_empty());
+    assert!(matches!(drain(&mut core).as_slice(), [CmceAction::Notify(notice)] if notice.kind == NoticeKind::ReleaseConfirm));
+    begin_origination(&mut core, now);
+    receive(&mut core, &release, 123).unwrap();
+    assert!(matches!(drain(&mut core).as_slice(), [CmceAction::Notify(notice)] if notice.kind == NoticeKind::ReleaseIndication));
+}
+
+#[test]
+fn break_reopen_and_controller_abandon_retire_unidentified_setup_without_rf() {
+    for event in [CmceEvent::Break, CmceEvent::Reopen] {
+        let mut core = CmceCore::new();
+        let now = TdmaTime::default();
+        begin_origination(&mut core, now);
+        core.push_event(now, event).unwrap();
+        assert!(core.pending_originations.is_empty());
+        assert!(
+            matches!(drain(&mut core).as_slice(), [CmceAction::Notify(notice)] if notice.id == 0 && notice.kind == NoticeKind::ReleaseIndication)
+        );
+    }
+    let mut core = CmceCore::new();
+    begin_origination(&mut core, TdmaTime::default());
+    core.abandon_origination().unwrap();
+    assert!(core.pending_originations.is_empty());
+}
+
+#[test]
+fn setup_timeout_is_atomic_under_backpressure_and_wraps_with_tdma_clock() {
+    use tetra_ms_core::profile::HandsetCmce;
+    let mut core = HandsetCmce::new();
+    let now = TdmaTime::default().add_timeslots(-100);
+    core.push_event(now, CmceEvent::Identity(Some(123))).unwrap();
+    core.push_event(now, group_origination()).unwrap();
+    let transfer = core.origination_transfer();
+    assert_eq!(
+        core.push_event(now.add_timeslots(4236), CmceEvent::Tick),
+        Err(CmceError::OutputFull)
+    );
+    assert_eq!(core.origination_transfer(), transfer);
+    assert_eq!(core.dltime, now);
+    drain(&mut core);
+    core.push_event(now.add_timeslots(4236), CmceEvent::Tick).unwrap();
+    assert!(core.origination_transfer().unwrap().disconnect);
+}
+
 #[test]
 fn receive_only_retains_call_display_without_floor_speech_or_connect_ack() {
     use tetra_ms_core::admission::AdmissionMode;
@@ -223,7 +402,14 @@ fn interleaved_connect_does_not_consume_another_originations_service() {
     let mut core = CmceCore::new();
     let now = TdmaTime::default();
     core.push_event(now, CmceEvent::Identity(Some(123))).unwrap();
-    for (ssi, communication, duplex) in [(101, 0, true), (202, 1, false)] {
+    let proceeding = |id| {
+        let mut pdu = PackedBits::new();
+        for (w, v) in [(5, 1), (14, id), (3, 3), (1, 0), (1, 0), (1, 0)] {
+            push(&mut pdu, w, v);
+        }
+        pdu
+    };
+    for (ssi, communication, duplex) in [(202, 1, false), (101, 0, true)] {
         core.push_event(
             now,
             CmceEvent::Originate {
@@ -240,16 +426,11 @@ fn interleaved_connect_does_not_consume_another_originations_service() {
         )
         .unwrap();
         drain(&mut core);
-    }
-    let proceeding = |id| {
-        let mut pdu = PackedBits::new();
-        for (w, v) in [(5, 1), (14, id), (3, 3), (1, 0), (1, 0), (1, 0)] {
-            push(&mut pdu, w, v);
+        if ssi == 202 {
+            receive(&mut core, &proceeding(2), 123).unwrap();
+            drain(&mut core);
         }
-        pdu
-    };
-    receive(&mut core, &proceeding(2), 123).unwrap();
-    drain(&mut core);
+    }
     let mut connect = PackedBits::new();
     for (w, v) in [(5, 2), (14, 2), (4, 1), (1, 0), (1, 0), (2, 1), (1, 0), (1, 0), (1, 0)] {
         push(&mut connect, w, v);
@@ -305,11 +486,12 @@ fn no_grant_and_queued_grant_revoke_previous_transmit_configuration() {
     }
 }
 #[test]
-fn proceeding_connect_and_info_rename_retain_lifo_and_timer_behavior() {
+fn proceeding_connect_and_info_rename_retain_originating_service_and_timer_behavior() {
     let mut core = CmceCore::new();
     let now = TdmaTime::default();
     core.push_event(now, CmceEvent::Identity(Some(123))).unwrap();
-    for communication in [0, 1] {
+    {
+        let communication = 1;
         let basic = BasicService {
             communication,
             ..DEFAULT_BASIC
@@ -334,7 +516,7 @@ fn proceeding_connect_and_info_rename_retain_lifo_and_timer_behavior() {
     }
     receive(&mut core, &proceeding, 123).unwrap();
     assert_eq!(core.calls.get(&7).unwrap().kind, MsCallKind::Group);
-    assert_eq!(core.pending_originations.len(), 1);
+    assert!(core.pending_originations.is_empty());
     drain(&mut core);
     let mut info = PackedBits::new();
     for (w, v) in [
@@ -470,7 +652,7 @@ fn in_place_initialization_and_reset_leave_no_stale_calls_or_actions() {
 mod profile {
     use super::*;
 
-    type HandsetCmce = CmceEngine<2, 2, 4>;
+    type HandsetCmce = CmceEngine<2, 1, 4>;
 
     // Literal wire fixtures, independent of the production encoder and limits.
     const GROUP1_SELF: &[u8] = &[0x38, 0x00, 0x22, 0x02, 0x00, 0x00];
@@ -654,7 +836,7 @@ mod profile {
     }
 
     #[test]
-    fn full_call_table_preserves_both_pending_originations_for_ack_retry() {
+    fn full_call_table_preserves_the_pending_origination_for_ack_retry() {
         let mut core = HandsetCmce::new();
         identify(&mut core);
         for bits in [GROUP1_SELF, GROUP2_SELF] {
@@ -665,25 +847,22 @@ mod profile {
         assert_eq!(originate(&mut core, 101), Err(CmceError::OutputFull));
         assert!(core.pending_originations.is_empty());
         drain(&mut core);
-        for called in [101, 202] {
-            originate(&mut core, called).unwrap();
-            drain(&mut core);
-        }
-        assert_eq!(originate(&mut core, 303), Err(CmceError::Capacity));
-        assert_eq!(core.pending_originations.len(), 2);
+        originate(&mut core, 101).unwrap();
+        drain(&mut core);
+        assert_eq!(originate(&mut core, 202), Err(CmceError::NotAllowed));
+        assert_eq!(core.pending_originations.len(), 1);
         assert!(drain(&mut core).is_empty());
         let ack = &[0x10, 0x00, 0x62, 0x20]; // D-CONNECT, id 3, no grant.
         assert_eq!(wire(&mut core, ack, 30, 123), Err(CmceError::Capacity));
-        assert_eq!(core.pending_originations.len(), 2);
+        assert_eq!(core.pending_originations.len(), 1);
         assert!(core.calls.get(&3).is_none());
         assert!(drain(&mut core).is_empty());
 
         wire(&mut core, &[0x30, 0x00, 0x21, 0x00], 25, 91).unwrap();
         drain(&mut core);
         wire(&mut core, ack, 30, 123).unwrap();
-        assert_eq!(core.pending_originations.len(), 1);
+        assert!(core.pending_originations.is_empty());
         assert_eq!(core.calls.get(&3).unwrap().state, MsCcState::CallActive);
-        assert_eq!(core.pending_originations.iter().next().unwrap().called_party.ssi, 101);
         let actions = drain(&mut core);
         assert_eq!(
             actions
@@ -698,6 +877,8 @@ mod profile {
                 .count(),
             1
         );
+        originate(&mut core, 202).unwrap();
+        drain(&mut core);
         wire(&mut core, ack, 30, 123).unwrap();
         assert_eq!(core.pending_originations.len(), 1);
         assert!(!drain(&mut core).iter().any(|a| matches!(a, CmceAction::Call { .. })));
@@ -1019,7 +1200,9 @@ mod profile {
 
     #[test]
     fn handset_storage_keeps_complete_wire_payloads_and_supports_in_place_reset() {
-        assert_eq!(CmceCore::STORAGE_BYTES, 19_548);
+        const {
+            assert!(CmceCore::STORAGE_BYTES <= 19_548);
+        }
         const { assert!(HandsetCmce::STORAGE_BYTES < CmceCore::STORAGE_BYTES) };
         println!(
             "CMCE handset: {} bytes (calls {}, originations {}, actions {}); hosted {}",

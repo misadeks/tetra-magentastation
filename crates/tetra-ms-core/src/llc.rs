@@ -324,6 +324,37 @@ impl<const PENDING: usize, const UDATA: usize, const ACKS: usize, const LINKS: u
         Ok(())
     }
 
+    /// Cancel a specific caller-owned command without removing other traffic.
+    pub fn cancel_command(&mut self, command: u32) -> Option<Option<Receipt>> {
+        let pending = self.pending.iter().position(|entry| entry.command == command);
+        let unitdata = self.udata.iter().position(|entry| entry.command == command);
+        let queued = self.actions.iter().any(|action| {
+            matches!(
+                action,
+                LlcAction::Transmit { command: key, ack_slot: None, .. } | LlcAction::Completed { command: key, .. } if *key == command
+            )
+        });
+        if pending.is_none() && unitdata.is_none() && !queued {
+            return None;
+        }
+        let receipt = pending
+            .and_then(|index| self.pending.remove(index as u16))
+            .and_then(|entry| entry.receipt);
+        if let Some(index) = unitdata {
+            self.udata.remove(index as u16);
+        }
+        self.actions.retain(|action| match action {
+            LlcAction::Transmit {
+                command: key,
+                ack_slot: None,
+                ..
+            }
+            | LlcAction::Completed { command: key, .. } => *key != command,
+            _ => true,
+        });
+        Some(receipt)
+    }
+
     /// Cancel one caller-owned command, returning its key and current receipt
     /// (if still held). Pending commands, queued unitdata and unpolled command
     /// actions are included. Its queued Transmit/Completed actions are removed.

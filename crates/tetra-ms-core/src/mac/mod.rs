@@ -92,6 +92,10 @@ impl<T, const N: usize> Default for BoundedQueue<T, N> {
 }
 
 impl<T, const N: usize> BoundedQueue<T, N> {
+    pub fn retain(&mut self, keep: impl FnMut(&T) -> bool) {
+        self.0.retain(keep);
+    }
+
     pub fn is_full(&self) -> bool {
         self.0.free() == 0
     }
@@ -536,6 +540,40 @@ impl<R: Copy, const TRANSFERS: usize, const STOLEN: usize, const AUDIO: usize, c
 
     pub fn admission_mode(&self) -> AdmissionMode {
         self.admission
+    }
+
+    /// Remove only this receipt's unsubmitted signalling and fragment tails.
+    /// The physical handoff still owns any already offered payload/outcome.
+    pub fn cancel_uplink(&mut self, receipt: R)
+    where
+        R: PartialEq,
+    {
+        if self
+            .pending_uplink
+            .as_ref()
+            .is_some_and(|pending| pending.tx_reporter == Some(receipt))
+        {
+            self.pending_uplink = None;
+        }
+        if self
+            .pending_fragment
+            .as_ref()
+            .is_some_and(|fragment| fragment.tx_reporter == Some(receipt))
+        {
+            if self
+                .pending_uplink
+                .as_ref()
+                .is_some_and(|pending| pending.tx_reporter.is_none() || pending.tx_reporter == Some(receipt))
+            {
+                self.pending_uplink = None;
+            }
+            self.pending_fragment = None;
+        }
+        if self.reserved_tx.as_ref().is_some_and(|plan| plan.tx_reporter == Some(receipt)) {
+            self.reserved_tx = None;
+        }
+        self.uplink_queue.retain(|entry| entry.pending.tx_reporter != Some(receipt));
+        self.pending_stolen_signalling.retain(|entry| entry.tx_reporter != Some(receipt));
     }
 
     /// Existing ownership must be drained or explicitly cancelled/reset first.

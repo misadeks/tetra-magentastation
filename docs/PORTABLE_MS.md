@@ -296,7 +296,7 @@ without claiming voice. Retries remain minimal.
 | Downlink fragment chains | 4, each 4096 bits |
 | MM groups / actions | 63 / 7 |
 | MLE candidates / identities / actions | 256 / 64 / 8 |
-| CMCE calls / originations / actions | 16 / 16 / 40 |
+| CMCE calls / originations / actions | 16 / 1 / 40 |
 | SDS actions / tracked references | 4 / 256 |
 
 LLC PDU capacity includes the header. Maximum SDUs are 2683 bits for BL-DATA,
@@ -363,12 +363,12 @@ smaller inline queues already meet the measured component budget.
 | `HandsetHandoff` | `mac::ownership::Handoff<u32, 4, 4, 4, 64>` | 1 externally retained physical attempt; excluded from the component sum |
 | `HandsetMle` | `mle::MleEngine<16, 4>` | Separate 16-carrier scan/survey snapshots, full 64-entry identity output, 4 actions |
 | `HandsetMm` | `mm::MmEngine<5>` | 5 actions; group sets and wire-order lists still hold 63 elements |
-| `HandsetCmce` | `cmce::CmceEngine<2, 2, 4>` | 2 calls, 2 pending originations, 4 actions |
+| `HandsetCmce` | `cmce::CmceEngine<2, 1, 4>` | 2 calls, 1 unidentified outgoing setup, 4 actions |
 | `HandsetSds` | `sds::SdsEngine<8, 2>` | 8 concurrent report references, 2 actions; all 256 reference values remain usable |
 | `HandsetReassembly`, `HandsetRandomAccess`, `HandsetAccessParams` | Existing reassembly, RA and parameter types | Unchanged four 4096-bit chains, one strict RA procedure, all four access codes |
 
 The default types remain LLC `8/8/8/8/24`, MAC `16/16/4/256`,
-MLE `256/64/8`, MM 7 actions, CMCE `16/16/40`, SDS `256/4`.
+MLE `256/64/8`, MM 7 actions, CMCE `16/1/40`, SDS `256/4`.
 `Mac<R>` and `IdentitySet` remain default aliases; custom storage uses
 `MacEngine<R, TRANSFERS, STOLEN, AUDIO, GROUPS>` and `GroupFilter<GROUPS>`.
 MLE keeps the concrete `MleAction` enum and its full 64-group output, including
@@ -380,7 +380,12 @@ These limits reduce concurrency/backlog, not the protocol vocabulary. Group
 and individual simplex calls, floor demand/cease, release/restoration,
 registration/affiliation/detach, speech and implemented SDS/status/reporting
 use the same engines. Calls beyond the two live slots return capacity errors;
-pending originations do not evict calls. LLC's two peer sequence records persist
+pending originations do not evict calls. One unidentified MO setup is admitted
+at a time. T303 is 60 seconds; T308 is bounded to 10 seconds. Correlated
+transfer failures, radio access loss and explicit cancellation retire the
+initial setup rather than leaking capacity. In the small action queue, an
+initial-setup timeout is processed before simultaneous known-call timer
+expiries; those remain due for the next tick. LLC's two peer sequence records persist
 until reset, so changing among more than two peers requires draining/cancelling
 and resetting LLC, or choosing a larger `LINKS` bound. Carrier lists are owned
 snapshots; replacing them with more than 16 entries is rejected atomically.

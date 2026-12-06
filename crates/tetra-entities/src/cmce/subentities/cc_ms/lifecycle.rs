@@ -10,6 +10,7 @@ impl CcMsSubentity {
             tx_intent: std::collections::HashSet::new(),
             called_parties: std::collections::HashMap::new(),
             outgoing_calls: std::collections::HashSet::new(),
+            origination_reporters: [None, None],
         }
     }
     pub fn new_with_config(config: SharedConfig, telemetry: Option<TelemetrySink>) -> Self {
@@ -55,7 +56,11 @@ impl CcMsSubentity {
         self.require_tx_intent = true;
         self.tx_intent.clear();
         self.audio.clear();
-        self.core.pending_originations = Default::default();
+        self.drain_actions(queue);
+        if let Err(error) = self.core.abandon_origination() {
+            tracing::warn!(?error, "could not retire controller-owned call setup");
+        }
+        self.drain_actions(queue);
         let calls: Vec<_> = self
             .core
             .calls

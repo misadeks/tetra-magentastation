@@ -96,12 +96,36 @@ represents a 48-bit identity: `(MNI << 24) | GSSI`, where
 `MNI = (MCC << 14) | MNC`.
 Call identifiers use `u16` in JSON but the call engine accepts only the 14-bit
 range 0..16383; select an existing reported call rather than allocating one.
+The one exception is `call_identifier:0` for an explicit TNCC release of the
+single outgoing setup before the network has assigned its call identifier.
 
 SDS Type-4 data is **packed**, most-significant bit first within each byte;
 the separate bit count says how much of the final byte is meaningful. The
 bearer limit is 2047 bits, not the `u16` maximum. An SDS-TL message body's
 limit in this implementation is 2023 bits because its header also occupies
 the Type-4 bearer. Speech is different: see section 10.
+
+### Outgoing call setup
+
+The MS admits one outgoing setup without a network call identifier at a time
+(TS 100 392-2 V3.10.1, clause 14.2.5). Further setup requests are rejected, not
+queued or automatically replayed. D-CALL PROCEEDING, D-ALERT or D-CONNECT
+assigns the identifier and releases that initial-setup slot.
+
+T303 starts with U-SETUP and runs for 60 seconds. A correlated lower-layer
+transfer failure retires the setup immediately and emits TNCC-RELEASE
+indication with dummy identifier 0. If T303 expires, the MS emits the release
+indication and sends U-DISCONNECT with identifier 0 and cause `ExpiryOfTimer`.
+Disconnection waits at most 10 seconds (T308), then retires locally and emits
+TNCC-RELEASE confirm. Late replies cannot create a call when no setup is pending
+or when that setup is already clearing.
+
+An explicit TNCC release can use identifier 0 while the setup is pending.
+Lost radio access and controller cleanup also retire unidentified setup state.
+Cancellation stops queued work/retries; it is not proof that an already
+offered radio frame was never transmitted. Physical ownership remains retained
+until its outcome is known. Neither a local setup acknowledgement nor
+D-CALL PROCEEDING grants the right to transmit speech.
 
 ## 2. Nested `ServerFrame`, snapshots and live state
 

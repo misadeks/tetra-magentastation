@@ -8,6 +8,7 @@ use crate::{
 };
 
 pub const MAX_CALLS: usize = 16;
+// Reserved C status slots remain stable; the engine admits one unidentified setup.
 pub const MAX_ORIGINATIONS: usize = 16;
 pub const MAX_ACTIONS: usize = 40;
 pub const DEFAULT_BASIC: BasicService = BasicService {
@@ -16,6 +17,23 @@ pub const DEFAULT_BASIC: BasicService = BasicService {
     communication: 1,
     parameter: 0,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OriginationTransfer {
+    pub token: u32,
+    pub disconnect: bool,
+}
+
+#[derive(Clone, Copy)]
+struct PendingSetup {
+    token: u32,
+    own: u32,
+    deadline: TdmaTime,
+    clearing: bool,
+    cause: u8,
+}
+const T303_SLOTS: i32 = (60 * 12_000 + 169) / 170;
+const T308_SLOTS: i32 = 10 * 12_000 / 170;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CallRoute {
@@ -103,6 +121,7 @@ pub struct SpeechRoute {
 #[derive(Clone, Debug)]
 #[allow(clippy::large_enum_variant)] // Bounded inline wire payloads, never Box/alloc.
 pub enum CmceAction {
+    TrackOriginationTransfer(OriginationTransfer),
     UplinkSuppressed {
         route: CallRoute,
     },
@@ -197,6 +216,10 @@ pub enum CmceEvent<'a> {
     Transmitted {
         id: u16,
     },
+    OriginationFailed {
+        transfer: OriginationTransfer,
+        cause: u8,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -236,10 +259,12 @@ pub struct CmceEngine<const CALLS: usize, const ORIGINATIONS: usize, const ACTIO
     pub dltime: TdmaTime,
     pub calls: CallTable<CmceCall, CALLS>,
     pub pending_originations: PendingStack<PendingOrigination<BasicService>, ORIGINATIONS>,
+    pending_setup: Option<PendingSetup>,
+    next_origination: u32,
     actions: Queue<CmceAction, ACTIONS>,
 }
 /// Hosted/default CMCE storage, retaining the original capacities.
-pub type CmceCore = CmceEngine<16, 16, 40>;
+pub type CmceCore = CmceEngine<MAX_CALLS, 1, MAX_ACTIONS>;
 
 const _: () = {
     assert!(!core::mem::needs_drop::<CmceCore>());
@@ -287,6 +312,8 @@ impl<const CALLS: usize, const ORIGINATIONS: usize, const ACTIONS: usize> CmceEn
             core::ptr::addr_of_mut!((*out).dltime).write(TdmaTime::default());
             CallTable::init_at(core::ptr::addr_of_mut!((*out).calls));
             PendingStack::init_at(core::ptr::addr_of_mut!((*out).pending_originations));
+            core::ptr::addr_of_mut!((*out).pending_setup).write(None);
+            core::ptr::addr_of_mut!((*out).next_origination).write(0);
             Queue::init_at(core::ptr::addr_of_mut!((*out).actions));
         }
     }
@@ -298,6 +325,8 @@ impl<const CALLS: usize, const ORIGINATIONS: usize, const ACTIONS: usize> CmceEn
             dltime: TdmaTime::default(),
             calls: CallTable::new(),
             pending_originations: PendingStack::new(),
+            pending_setup: None,
+            next_origination: 0,
             actions: Queue::new(),
         }
     }
@@ -311,11 +340,17 @@ impl<const CALLS: usize, const ORIGINATIONS: usize, const ACTIONS: usize> CmceEn
     }
     /// Clear identity, calls, pending originations, time and queued actions.
     pub fn reset(&mut self) {
-        self.own_issi = None;
-        self.dltime = TdmaTime::default();
-        self.calls = CallTable::new();
-        self.pending_originations = PendingStack::new();
-        self.actions.clear();
+        const {
+            assert!(!core::mem::needs_drop::<Self>());
+        }
+        let admission = self.admission;
+        let next_origination = self.next_origination;
+        // SAFETY: exclusive initialized storage has no Drop resources.
+        unsafe {
+            Self::init_at(core::ptr::from_mut(self));
+        }
+        self.admission = admission;
+        self.next_origination = next_origination;
     }
     pub fn pop_action(&mut self) -> Option<CmceAction> {
         self.actions.pop()
@@ -337,11 +372,17 @@ impl<const CALLS: usize, const ORIGINATIONS: usize, const ACTIONS: usize> CmceEn
             Ok(())
         }
     }
-    fn uplink(&mut self, sdu: PackedBits, mut route: CallRoute, stealing: bool) {
+    fn uplink(&mut self, sdu: PackedBits, route: CallRoute, stealing: bool) {
+        self.uplink_with_origination(sdu, route, stealing, None);
+    }
+    fn uplink_with_origination(&mut self, sdu: PackedBits, mut route: CallRoute, stealing: bool, origination: Option<OriginationTransfer>) {
         route.main_address = signalling_address(route.main_address, self.own_issi);
         if self.admission == AdmissionMode::ReceiveOnly {
             self.actions.push(CmceAction::UplinkSuppressed { route });
             return;
+        }
+        if let Some(transfer) = origination {
+            self.actions.push(CmceAction::TrackOriginationTransfer(transfer));
         }
         self.actions.push(CmceAction::Uplink {
             sdu,
@@ -349,6 +390,82 @@ impl<const CALLS: usize, const ORIGINATIONS: usize, const ACTIONS: usize> CmceEn
             stealing,
             repeats: stealing,
         });
+    }
+
+    pub fn origination_transfer(&self) -> Option<OriginationTransfer> {
+        self.pending_setup.map(|pending| OriginationTransfer {
+            token: pending.token,
+            disconnect: pending.clearing,
+        })
+    }
+
+    pub fn abandon_origination(&mut self) -> Result<(), CmceError> {
+        self.reserve(1)?;
+        if self.pending_setup.is_some() {
+            self.finish_pending(NoticeKind::ReleaseIndication, 1);
+        }
+        Ok(())
+    }
+
+    fn pending_notice(&mut self, kind: NoticeKind, cause: u8) {
+        if let (Some(pending), Some(setup)) = (self.pending_originations.iter().last(), self.pending_setup) {
+            self.actions.push(CmceAction::Notify(CmceNotice {
+                route: CallRoute {
+                    main_address: TetraAddress::new(setup.own, SsiType::Issi),
+                    handle: 0,
+                    endpoint_id: 0,
+                    link_id: 0,
+                },
+                kind,
+                id: 0,
+                fields: Downlink {
+                    kind: 6,
+                    cause,
+                    ..Default::default()
+                },
+                sdu: PackedBits::new(),
+                basic: pending.basic_service,
+                timeout: 0,
+                grant: 0,
+                speaker: None,
+                called_party: pending.called_party.ssi,
+            }));
+        }
+    }
+
+    fn finish_pending(&mut self, kind: NoticeKind, cause: u8) {
+        self.pending_notice(kind, cause);
+        self.pending_originations = PendingStack::new();
+        self.pending_setup = None;
+    }
+
+    fn disconnect_pending(&mut self, cause: u8, indication: bool) -> Result<(), CmceError> {
+        let pending = self.pending_setup.ok_or(CmceError::UnknownCall)?;
+        if pending.clearing {
+            return Err(CmceError::NotAllowed);
+        }
+        let sdu = encode_uplink(Uplink::Disconnect { id: 0, cause })?;
+        self.pending_setup = Some(PendingSetup {
+            clearing: true,
+            deadline: self.dltime.add_timeslots(T308_SLOTS),
+            cause,
+            ..pending
+        });
+        if indication {
+            self.pending_notice(NoticeKind::ReleaseIndication, cause);
+        }
+        self.uplink_with_origination(
+            sdu,
+            CallRoute {
+                main_address: TetraAddress::new(pending.own, SsiType::Issi),
+                handle: 0,
+                endpoint_id: 0,
+                link_id: 0,
+            },
+            false,
+            self.origination_transfer(),
+        );
+        Ok(())
     }
     /// Commit this call's requested state and emit the shared U-plane state.
     /// A degrant/teardown may emit another still-active call's configuration.
@@ -463,9 +580,19 @@ impl<const CALLS: usize, const ORIGINATIONS: usize, const ACTIONS: usize> CmceEn
             return Err(CmceError::ReceiveOnly);
         }
         let count = match event {
-            CmceEvent::Tick => 2 * self.calls.len(),
-            CmceEvent::Break => self.calls.len(),
-            CmceEvent::Reopen => 2 * self.calls.len(),
+            CmceEvent::Tick => {
+                if self.pending_setup.is_some_and(|pending| now.diff(pending.deadline) >= 0) {
+                    if self.pending_setup.is_some_and(|pending| pending.clearing) {
+                        1
+                    } else {
+                        3
+                    }
+                } else {
+                    2 * self.calls.values().filter(|call| call.timer_expiry_cause(now).is_some()).count()
+                }
+            }
+            CmceEvent::Break => self.calls.len() + usize::from(self.pending_setup.is_some()),
+            CmceEvent::Reopen => 2 * self.calls.len() + usize::from(self.pending_setup.is_some()),
             CmceEvent::Downlink { .. } => 4,
             _ => 2,
         };
@@ -503,9 +630,10 @@ impl<const CALLS: usize, const ORIGINATIONS: usize, const ACTIONS: usize> CmceEn
                 if own == 0 || own > 0xff_ffff {
                     return Err(CmceError::InvalidValue);
                 }
-                if self.pending_originations.is_full() {
-                    return Err(CmceError::Capacity);
+                if !self.pending_originations.is_empty() {
+                    return Err(CmceError::NotAllowed);
                 }
+                let token = self.next_origination.checked_add(1).ok_or(CmceError::Capacity)?;
                 let sdu = encode_uplink(Uplink::Setup {
                     called: called.ssi,
                     basic,
@@ -519,7 +647,15 @@ impl<const CALLS: usize, const ORIGINATIONS: usize, const ACTIONS: usize> CmceEn
                     basic_service: basic,
                     simplex_duplex_selection: duplex,
                 })?;
-                self.uplink(
+                self.next_origination = token;
+                self.pending_setup = Some(PendingSetup {
+                    token,
+                    own,
+                    deadline: self.dltime.add_timeslots(T303_SLOTS),
+                    clearing: false,
+                    cause: 0,
+                });
+                self.uplink_with_origination(
                     sdu,
                     CallRoute {
                         main_address: TetraAddress::new(own, SsiType::Issi),
@@ -528,6 +664,7 @@ impl<const CALLS: usize, const ORIGINATIONS: usize, const ACTIONS: usize> CmceEn
                         link_id: 0,
                     },
                     false,
+                    self.origination_transfer(),
                 );
             }
             CmceEvent::Alert { id, basic, duplex } => self.answer(id, basic, duplex, true)?,
@@ -593,6 +730,16 @@ impl<const CALLS: usize, const ORIGINATIONS: usize, const ACTIONS: usize> CmceEn
                 self.transmitted(id)?;
             }
             CmceEvent::Tick => {
+                if let Some(pending) = self.pending_setup
+                    && self.dltime.diff(pending.deadline) >= 0
+                {
+                    if pending.clearing {
+                        self.finish_pending(NoticeKind::ReleaseConfirm, pending.cause);
+                    } else {
+                        self.disconnect_pending(13, true)?;
+                    }
+                    return Ok(());
+                }
                 let mut ids = [None; CALLS];
                 for (slot, (id, call)) in ids.iter_mut().zip(self.calls.iter()) {
                     *slot = call.timer_expiry_cause(self.dltime).map(|cause| (*id, cause));
@@ -602,6 +749,16 @@ impl<const CALLS: usize, const ORIGINATIONS: usize, const ACTIONS: usize> CmceEn
                 }
             }
             CmceEvent::Break | CmceEvent::Reopen => {
+                if let Some(pending) = self.pending_setup {
+                    self.finish_pending(
+                        if pending.clearing {
+                            NoticeKind::ReleaseConfirm
+                        } else {
+                            NoticeKind::ReleaseIndication
+                        },
+                        8,
+                    );
+                }
                 let reopen = matches!(event, CmceEvent::Reopen);
                 let mut ids = [None; CALLS];
                 for (slot, id) in ids.iter_mut().zip(self.calls.keys()) {
@@ -619,6 +776,21 @@ impl<const CALLS: usize, const ORIGINATIONS: usize, const ACTIONS: usize> CmceEn
                             new_id: 0,
                         });
                     }
+                }
+            }
+            CmceEvent::OriginationFailed { transfer, cause } => {
+                if cause > 23 {
+                    return Err(CmceError::InvalidValue);
+                }
+                if self.origination_transfer() == Some(transfer) {
+                    self.finish_pending(
+                        if transfer.disconnect {
+                            NoticeKind::ReleaseConfirm
+                        } else {
+                            NoticeKind::ReleaseIndication
+                        },
+                        cause,
+                    );
                 }
             }
         }
@@ -649,6 +821,9 @@ impl<const CALLS: usize, const ORIGINATIONS: usize, const ACTIONS: usize> CmceEn
         Ok(())
     }
     fn clear(&mut self, id: u16, cause: u8, release: bool) -> Result<(), CmceError> {
+        if id == 0 && self.pending_setup.is_some() {
+            return self.disconnect_pending(cause, false);
+        }
         let sdu = encode_uplink(if release {
             Uplink::Release { id, cause }
         } else {
@@ -669,6 +844,27 @@ impl<const CALLS: usize, const ORIGINATIONS: usize, const ACTIONS: usize> CmceEn
     }
     fn downlink(&mut self, p: Downlink, sdu: &PackedBits, route: CallRoute) -> Result<(), CmceError> {
         let id = p.id;
+        if matches!(p.kind, 0..=2) && self.calls.get(&id).is_some_and(|call| call.locally_clearing()) {
+            return Err(CmceError::NotAllowed);
+        }
+        if id == 0 && matches!(p.kind, 4 | 6) && self.pending_setup.is_some() {
+            if p.cause > 23 {
+                return Err(CmceError::InvalidValue);
+            }
+            let clearing = self.pending_setup.is_some_and(|pending| pending.clearing);
+            if p.kind == 4 {
+                self.uplink(encode_uplink(Uplink::Release { id: 0, cause: p.cause })?, route, false);
+            }
+            self.finish_pending(
+                if clearing && p.kind == 6 {
+                    NoticeKind::ReleaseConfirm
+                } else {
+                    NoticeKind::ReleaseIndication
+                },
+                p.cause,
+            );
+            return Ok(());
+        }
         if matches!(p.kind, 2 | 3 | 7 | 11 | 13 | 14) {
             resolve_floor_grant(self.own_issi, p.grant, p.speaker)?;
         }
@@ -728,11 +924,14 @@ impl<const CALLS: usize, const ORIGINATIONS: usize, const ACTIONS: usize> CmceEn
                     }
                 }
             }
-            1 | 2 => {
+            0..=2 => {
                 if self.calls.is_full() && !self.calls.contains_key(&id) {
                     return Err(CmceError::Capacity);
                 }
                 if !self.calls.contains_key(&id) {
+                    if self.pending_setup.is_none_or(|pending| pending.clearing) {
+                        return Err(CmceError::UnknownCall);
+                    }
                     let pending = self.pending_originations.iter().last();
                     let (basic, duplex) = originating_service(p.basic, pending, p.duplex, DEFAULT_BASIC);
                     self.calls.insert(
@@ -747,6 +946,7 @@ impl<const CALLS: usize, const ORIGINATIONS: usize, const ACTIONS: usize> CmceEn
                         )?,
                     )?;
                     self.pending_originations.pop();
+                    self.pending_setup = None;
                     self.actions.push(CmceAction::Call {
                         change: CallChange::Created,
                         id,
@@ -755,7 +955,14 @@ impl<const CALLS: usize, const ORIGINATIONS: usize, const ACTIONS: usize> CmceEn
                 }
                 let call = self.calls.get_mut(&id).ok_or(CmceError::UnknownCall)?;
                 call.route = route;
-                if p.kind == 1 {
+                if p.kind == 0 {
+                    if let Some(basic) = p.basic {
+                        call.basic_service = basic;
+                    }
+                    let timeout = p.setup_timeout.unwrap_or(0);
+                    call.start_setup_timer(self.dltime, timeout, timeout)?;
+                    self.notify(NoticeKind::Alert, id, p, sdu, p.grant, None, route);
+                } else if p.kind == 1 {
                     let timeout = p.setup_timeout.unwrap_or(0);
                     call.proceed(self.dltime, timeout, timeout)?;
                     self.notify(NoticeKind::Proceed, id, p, sdu, p.grant, None, route);
@@ -765,17 +972,6 @@ impl<const CALLS: usize, const ORIGINATIONS: usize, const ACTIONS: usize> CmceEn
                     self.apply_grant(id, p.grant, None)?;
                     self.notify(NoticeKind::SetupConfirm, id, p, sdu, p.grant, None, route);
                 }
-            }
-            0 => {
-                if let Some(call) = self.calls.get_mut(&id) {
-                    call.route = route;
-                    if let Some(basic) = p.basic {
-                        call.basic_service = basic;
-                    }
-                    let timeout = p.setup_timeout.unwrap_or(0);
-                    call.start_setup_timer(self.dltime, timeout, timeout)?;
-                }
-                self.notify(NoticeKind::Alert, id, p, sdu, p.grant, None, route);
             }
             3 => {
                 if let Some(call) = self.calls.get_mut(&id) {

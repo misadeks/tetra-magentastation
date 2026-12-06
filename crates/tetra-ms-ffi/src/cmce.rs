@@ -10,7 +10,8 @@ use core::{
 };
 use tetra_ms_core::{
     cmce::{
-        BasicService, CallChange, CallRoute, CmceAction, CmceCore, CmceError, CmceEvent, MAX_CALLS, MAX_ORIGINATIONS, downlink::Downlink,
+        BasicService, CallChange, CallRoute, CmceAction, CmceCore, CmceError, CmceEvent, MAX_CALLS, MAX_ORIGINATIONS, OriginationTransfer,
+        downlink::Downlink,
     },
     types::{BitError, BitView, MAX_PDU_BITS, MAX_PDU_BYTES, PackedBits, SsiType, TdmaTime, TetraAddress, tdma_time::TIME_INT_WRAP},
 };
@@ -425,11 +426,9 @@ pub unsafe extern "C" fn tetra_cmce_reset(storage: *mut c_void, input: *const Co
         // SAFETY: caller supplies initialized, exclusive storage.
         let state = unsafe { state_ptr(storage)? };
         // SAFETY: State is initialized and exclusive.
-        let mode = unsafe { (*state).core.admission_mode() };
-        // SAFETY: fixed primitive state has no Drop; complete initialization is in-place.
-        unsafe { initialize(state, own) };
-        // SAFETY: Reinitialization leaves no outstanding work.
-        unsafe { (*state).core.set_admission_mode(mode) }.map_err(|_| crate::RECEIPT_BUSY)?;
+        let core = unsafe { &mut (*state).core };
+        core.reset();
+        core.own_issi = own;
         Ok(())
     })
 }
@@ -514,6 +513,7 @@ pub unsafe extern "C" fn tetra_cmce_set_admission(storage: *mut c_void, mode: u3
 
 fn action(out: &mut Action, next: CmceAction) {
     match next {
+        CmceAction::TrackOriginationTransfer(_) => unreachable!("transfer marker is consumed by poll_action"),
         CmceAction::UplinkSuppressed { route } => {
             out.kind = 6;
             out.route = native_route(route);
@@ -587,7 +587,14 @@ pub unsafe extern "C" fn tetra_cmce_poll_action(storage: *mut c_void, output: *m
             return Err(ABI_MISMATCH);
         }
         // SAFETY: caller supplies initialized exclusive state.
-        let next = unsafe { (&mut *state_ptr(storage)?).core.pop_action() }.ok_or(EMPTY)?;
+        let core = unsafe { &mut (*state_ptr(storage)?).core };
+        let mut transfer = None;
+        let next = loop {
+            match core.pop_action().ok_or(EMPTY)? {
+                CmceAction::TrackOriginationTransfer(value) => transfer = Some(value),
+                next => break next,
+            }
+        };
         // SAFETY: output contains only integers and arrays, so zero initializes it completely.
         let output = unsafe {
             ptr::write_bytes(output, 0, 1);
@@ -596,7 +603,43 @@ pub unsafe extern "C" fn tetra_cmce_poll_action(storage: *mut c_void, output: *m
         output.size = size_of::<Action>() as u32;
         output.abi_version = ABI_VERSION;
         action(output, next);
+        if let Some(transfer) = transfer {
+            output.route.handle = transfer.token;
+        }
         Ok(())
+    })
+}
+
+/// # Safety
+/// Storage is initialized, aligned and exclusively accessed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tetra_cmce_report_origination_failure(
+    storage: *mut c_void,
+    token: u32,
+    disconnect: u32,
+    cause: u32,
+    now: u32,
+) -> i32 {
+    boundary(|| {
+        if token == 0 || disconnect > 1 || cause > 23 {
+            return Err(ARGUMENT);
+        }
+        if now >= TIME_INT_WRAP as u32 {
+            return Err(INVALID_TIME);
+        }
+        // SAFETY: caller supplies exclusive initialized state.
+        let core = unsafe { &mut (*state_ptr(storage)?).core };
+        core.push_event(
+            TdmaTime::from_int(now as i32),
+            CmceEvent::OriginationFailed {
+                transfer: OriginationTransfer {
+                    token,
+                    disconnect: disconnect != 0,
+                },
+                cause: cause as u8,
+            },
+        )
+        .map_err(code)
     })
 }
 /// # Safety
@@ -709,6 +752,37 @@ mod tests {
         event.basic.communication = 1;
         event
     }
+
+    #[test]
+    fn origination_failure_tokens_preserve_abi_and_cannot_cancel_a_newer_setup() {
+        let mut bytes = std::vec![0u64; STORAGE_SIZE as usize / 8];
+        let storage = bytes.as_mut_ptr().cast::<c_void>();
+        let config = config();
+        let event = event();
+        // SAFETY: initialized, aligned integer-only input/output are disjoint.
+        unsafe {
+            assert_eq!(tetra_cmce_init(storage, STORAGE_SIZE, &config), 0);
+            assert_eq!(tetra_cmce_push_event(storage, &event), 0);
+            let mut action: Action = core::mem::zeroed();
+            action.size = size_of::<Action>() as u32;
+            action.abi_version = ABI_VERSION;
+            assert_eq!(tetra_cmce_poll_action(storage, &mut action), 0);
+            let first = action.route.handle;
+            assert_ne!(first, 0);
+            assert_eq!(tetra_cmce_report_origination_failure(storage, first, 0, 15, 1), 0);
+            assert_eq!(tetra_cmce_poll_action(storage, &mut action), 0);
+            assert_eq!((action.kind, action.id, action.notice_kind, action.fields.cause), (3, 0, 11, 15));
+            assert_eq!(tetra_cmce_reset(storage, &config), 0);
+            assert_eq!(tetra_cmce_push_event(storage, &event), 0);
+            assert_eq!(tetra_cmce_poll_action(storage, &mut action), 0);
+            assert_ne!(action.route.handle, first);
+            assert_eq!(tetra_cmce_report_origination_failure(storage, first, 0, 15, 1), 0);
+            assert_eq!(tetra_cmce_poll_action(storage, &mut action), EMPTY);
+            assert_eq!(tetra_cmce_report_origination_failure(storage, 0, 0, 15, 1), ARGUMENT);
+            assert_eq!(tetra_cmce_report_origination_failure(storage, first, 2, 15, 1), ARGUMENT);
+        }
+    }
+
     #[test]
     fn invalid_events_and_output_headers_preserve_state_and_action() {
         let mut bytes = std::vec![0u64;STORAGE_SIZE as usize/8];

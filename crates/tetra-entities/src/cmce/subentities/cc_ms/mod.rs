@@ -72,6 +72,7 @@ pub struct CcMsSubentity {
     tx_intent: std::collections::HashSet<u16>,
     called_parties: std::collections::HashMap<u16, (u32, Option<u32>)>,
     outgoing_calls: std::collections::HashSet<u16>,
+    origination_reporters: [Option<(tetra_ms_core::cmce::OriginationTransfer, tetra_core::TxReporter)>; 2],
 }
 
 #[cfg(test)]

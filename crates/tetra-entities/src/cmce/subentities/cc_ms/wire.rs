@@ -260,14 +260,52 @@ mod tests {
         assert!(!cc.originate_group_call(&mut queue, 91, invalid, true));
         assert_eq!(cc.pending_origination_count(), 0);
         assert!(queue.pop_front().is_none());
-        for _ in 0..16 {
-            assert!(cc.originate_group_call(&mut queue, 91, default_speech_basic_service(), true));
-        }
+        assert!(cc.originate_group_call(&mut queue, 91, default_speech_basic_service(), true));
         assert!(!cc.originate_group_call(&mut queue, 91, default_speech_basic_service(), true));
-        assert_eq!(cc.pending_origination_count(), 16);
-        for _ in 0..16 {
-            queue.pop_front().expect("accepted setup");
-        }
+        assert_eq!(cc.pending_origination_count(), 1);
+        queue.pop_front().expect("accepted setup");
         assert!(queue.pop_front().is_none());
+    }
+
+    #[test]
+    fn call_setup_failures_retire_pending_state_and_timeout_cancels_obsolete_work() {
+        for lost in [false, true] {
+            let mut cc = CcMsSubentity::new(None);
+            cc.own_issi = Some(123);
+            let mut queue = MessageQueue::new();
+            assert!(cc.originate_group_call(&mut queue, 91, default_speech_basic_service(), true));
+            let message = queue.pop_front().unwrap();
+            let SapMsgInner::LcmcMleUnitdataReq(request) = message.msg else {
+                panic!("setup request");
+            };
+            let reporter = request.tx_reporter.unwrap();
+            if lost {
+                reporter.try_mark_transmitted();
+                reporter.try_mark_lost();
+            } else {
+                reporter.try_mark_discarded();
+            }
+            cc.tick_start(&mut queue, TdmaTime::default().add_timeslots(1));
+            assert_eq!(cc.pending_origination_count(), 0);
+            assert!(!cc.has_active_calls());
+            assert!(queue.pop_front().is_none());
+        }
+        let mut cc = CcMsSubentity::new(None);
+        cc.own_issi = Some(123);
+        let mut queue = MessageQueue::new();
+        assert!(cc.originate_group_call(&mut queue, 91, default_speech_basic_service(), true));
+        let SapMsgInner::LcmcMleUnitdataReq(request) = queue.pop_front().unwrap().msg else {
+            panic!("setup request");
+        };
+        let old = request.tx_reporter.unwrap();
+        cc.tick_start(&mut queue, TdmaTime::default().add_timeslots(4236));
+        assert!(old.cancellation_requested());
+        let SapMsgInner::LcmcMleUnitdataReq(disconnect) = queue.pop_front().unwrap().msg else {
+            panic!("disconnect request");
+        };
+        assert_eq!(disconnect.sdu.peek_bits(5), Some(4));
+        disconnect.tx_reporter.unwrap().try_mark_discarded();
+        cc.tick_start(&mut queue, TdmaTime::default().add_timeslots(4237));
+        assert_eq!(cc.pending_origination_count(), 0);
     }
 }

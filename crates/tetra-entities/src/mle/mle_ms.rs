@@ -615,8 +615,21 @@ impl MleMs {
     fn rx_lcmc_prim(&mut self, queue: &mut MessageQueue, message: SapMsg) {
         match message.msg {
             SapMsgInner::LcmcMleUnitdataReq(prim) => {
+                if prim
+                    .tx_reporter
+                    .as_ref()
+                    .is_some_and(tetra_core::TxReporter::cancellation_requested)
+                {
+                    if let Some(reporter) = prim.tx_reporter {
+                        reporter.try_mark_discarded();
+                    }
+                    return;
+                }
                 let Ok(sdu) = remaining(&prim.sdu) else {
                     tracing::warn!("MLE-MS: CMCE uplink exceeds portable bit capacity");
+                    if let Some(reporter) = prim.tx_reporter {
+                        reporter.try_mark_discarded();
+                    }
                     return;
                 };
                 let actions = self.actions(MleEvent::Uplink {

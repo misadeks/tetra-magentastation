@@ -2,8 +2,8 @@
 //! depend on these bounds. The default aliases in each component remain hosted
 //! and ABI-v1 compatible.
 
-/// Two concurrent simplex calls and two pending originations.
-pub type HandsetCmce = crate::cmce::CmceEngine<2, 2, 4>;
+/// Two concurrent simplex calls and one unidentified outgoing setup.
+pub type HandsetCmce = crate::cmce::CmceEngine<2, 1, 4>;
 /// Two acknowledged commands, two unitdata commands, two ACKs and two peers.
 /// One tick reserves all six possible outputs before advancing any receipt.
 pub type HandsetLlc = crate::llc::LlcEngine<2, 2, 2, 2, 6>;

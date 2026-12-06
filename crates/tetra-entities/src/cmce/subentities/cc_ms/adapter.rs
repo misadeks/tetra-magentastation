@@ -66,7 +66,7 @@ impl CcMsSubentity {
     pub(super) fn dispatch(&mut self, queue: &mut MessageQueue, event: CmceEvent<'_>) -> bool {
         let called_party = if let CmceEvent::Downlink { sdu, route } = &event {
             tetra_ms_core::cmce::downlink::decode(*sdu).ok().and_then(|fields| {
-                if matches!(fields.kind, 1 | 2) && !self.core.calls.contains_key(&fields.id) {
+                if matches!(fields.kind, 0..=2) && !self.core.calls.contains_key(&fields.id) {
                     self.core.pending_originations.iter().last().map(|pending| CreationIdentity {
                         id: fields.id,
                         called: pending.called_party.ssi,
@@ -102,8 +102,10 @@ impl CcMsSubentity {
     }
 
     fn drain_actions_with_identity(&mut self, queue: &mut MessageQueue, creation: Option<CreationIdentity>) {
+        let mut next_origination = None;
         while let Some(action) = self.core.pop_action() {
             match action {
+                CmceAction::TrackOriginationTransfer(transfer) => next_origination = Some(transfer),
                 CmceAction::UplinkSuppressed { route } => {
                     tracing::info!(?route, "CMCE receive-only admission suppressed uplink");
                 }
@@ -112,25 +114,36 @@ impl CcMsSubentity {
                     route,
                     stealing,
                     repeats,
-                } => queue.push_back(SapMsg {
-                    sap: Sap::LcmcSap,
-                    src: TetraEntity::Cmce,
-                    dest: TetraEntity::Mle,
-                    msg: SapMsgInner::LcmcMleUnitdataReq(LcmcMleUnitdataReq {
-                        sdu: bitbuffer(&sdu),
-                        handle: route.handle,
-                        endpoint_id: route.endpoint_id,
-                        link_id: route.link_id,
-                        layer2service: Layer2Service::Todo,
-                        pdu_prio: 0,
-                        layer2_qos: 0,
-                        stealing_permission: stealing,
-                        stealing_repeats_flag: repeats,
-                        main_address: route.main_address,
-                        chan_alloc: None,
-                        tx_reporter: None,
-                    }),
-                }),
+                } => {
+                    let tx_reporter = next_origination.take().map(|transfer| {
+                        let slot = &mut self.origination_reporters[usize::from(transfer.disconnect)];
+                        if let Some((_, old)) = slot.take() {
+                            old.request_cancel();
+                        }
+                        let reporter = tetra_core::TxReporter::new();
+                        *slot = Some((transfer, reporter.clone()));
+                        reporter
+                    });
+                    queue.push_back(SapMsg {
+                        sap: Sap::LcmcSap,
+                        src: TetraEntity::Cmce,
+                        dest: TetraEntity::Mle,
+                        msg: SapMsgInner::LcmcMleUnitdataReq(LcmcMleUnitdataReq {
+                            sdu: bitbuffer(&sdu),
+                            handle: route.handle,
+                            endpoint_id: route.endpoint_id,
+                            link_id: route.link_id,
+                            layer2service: Layer2Service::Todo,
+                            pdu_prio: 0,
+                            layer2_qos: 0,
+                            stealing_permission: stealing,
+                            stealing_repeats_flag: repeats,
+                            main_address: route.main_address,
+                            chan_alloc: None,
+                            tx_reporter,
+                        }),
+                    });
+                }
                 CmceAction::Configure {
                     id,
                     route,
@@ -242,6 +255,49 @@ impl CcMsSubentity {
             }
             self.audio
                 .retain(|id, _| self.core.calls.get(id).is_some_and(|call| call.accepts_uplink()));
+        }
+        self.retire_origination_reporters();
+    }
+
+    fn retire_origination_reporters(&mut self) {
+        let current = self.core.origination_transfer();
+        for slot in &mut self.origination_reporters {
+            if slot.as_ref().is_some_and(|(transfer, _)| Some(*transfer) != current)
+                && let Some((_, reporter)) = slot.take()
+            {
+                reporter.request_cancel();
+            }
+        }
+    }
+
+    pub(super) fn poll_origination_reports(&mut self, queue: &mut MessageQueue, time: tetra_ms_types::TdmaTime) {
+        self.retire_origination_reporters();
+        for index in 0..self.origination_reporters.len() {
+            let Some((transfer, reporter)) = self.origination_reporters[index].clone() else {
+                continue;
+            };
+            let cause = match reporter.get_state() {
+                tetra_core::TxState::Discarded => 8,
+                tetra_core::TxState::Lost => 15,
+                tetra_core::TxState::Acknowledged => {
+                    self.origination_reporters[index] = None;
+                    continue;
+                }
+                _ => continue,
+            };
+            match self.core.push_event(time, CmceEvent::OriginationFailed { transfer, cause }) {
+                Ok(()) => {
+                    tracing::warn!(
+                        token = transfer.token,
+                        disconnect = transfer.disconnect,
+                        cause,
+                        "CMCE originating transfer failed"
+                    );
+                    self.origination_reporters[index] = None;
+                }
+                Err(error) => tracing::warn!(?error, "CMCE originating failure could not be processed"),
+            }
+            self.drain_actions(queue);
         }
     }
     fn emit_notice(&self, notice: CmceNotice) {

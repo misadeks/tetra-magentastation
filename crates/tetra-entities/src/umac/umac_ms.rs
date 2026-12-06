@@ -330,6 +330,27 @@ impl UmacMs {
         }
     }
 
+    fn cancel_requested_uplinks(&mut self) {
+        let cancelled: Vec<_> = self
+            .tx_reporters
+            .iter()
+            .filter_map(|(handle, reporter)| reporter.cancellation_requested().then_some(*handle))
+            .collect();
+        for handle in cancelled {
+            self.mac.cancel_uplink(handle);
+            if self.physical_handoff.receipt() == Some(handle) {
+                if let Some(authority) = &self.physical_authority {
+                    authority.revoke();
+                    if let Err(error) = self.physical_handoff.cancel(&mut self.mac, authority.id) {
+                        tracing::warn!(?error, "cancelled uplink physical ownership is inconsistent");
+                    }
+                }
+            } else {
+                self.tx_reporters.remove(&handle);
+            }
+        }
+    }
+
     fn discard_reporters(&mut self) {
         for (_, reporter) in std::mem::take(&mut self.tx_reporters) {
             reporter.try_mark_discarded();
@@ -1312,6 +1333,20 @@ impl UmacMs {
     }
 
     fn emit_retained(&mut self, queue: &mut MessageQueue, attempt: tetra_ms_core::physical::AttemptId) {
+        if self
+            .physical_handoff
+            .receipt()
+            .is_some_and(|handle| self.tx_reporters.get(&handle).is_some_and(TxReporter::cancellation_requested))
+        {
+            if let Some(handle) = self.physical_handoff.receipt() {
+                self.mac.cancel_uplink(handle);
+            }
+            self.apply_physical_feedback(PhysicalFeedback {
+                attempt,
+                disposition: Disposition::Refused,
+            });
+            return;
+        }
         let authority = match self.completion_policy {
             CompletionPolicy::Physical => TxAttempt::new(attempt),
             CompletionPolicy::LegacyGeneration => TxAttempt::new_legacy(attempt),
@@ -1499,6 +1534,12 @@ impl UmacMs {
         let SapMsgInner::TmaUnitdataReq(mut prim) = message.msg else {
             panic!("rx_tma_prim: unexpected primitive");
         };
+        if prim.tx_reporter.as_ref().is_some_and(TxReporter::cancellation_requested) {
+            if let Some(reporter) = prim.tx_reporter {
+                reporter.try_mark_discarded();
+            }
+            return;
+        }
 
         let bits = match pack::<512>(&prim.pdu) {
             Ok(bits) => bits,
@@ -2083,6 +2124,7 @@ impl TetraEntityTrait for UmacMs {
 
     fn tick_start(&mut self, queue: &mut MessageQueue, ts: TdmaTime) {
         self.synchronize_role();
+        self.cancel_requested_uplinks();
         // Advance the absolute downlink time to stay phase-locked to the slot
         // the PHY just demodulated. In MS mode the stack is receive-timed: the
         // router blocks on the downlink and drives `tick_start` with the

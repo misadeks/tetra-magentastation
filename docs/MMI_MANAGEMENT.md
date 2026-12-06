@@ -248,10 +248,12 @@ and Apply; Android-side validation is only helpful feedback.
 `mmi-examples.json`. It has nullable selected talkgroup/contact/folder IDs,
 `enabled_scanlists:[string]`, `manual_talkgroups:[string]`, and
 `selection_mode:"automatic"|"manual"`. Selected talkgroup and contact are
-mutually exclusive. A selected TX destination does not by itself mean the
-network accepted a group affiliation. Manual groups and enabled scanlists
-are the desired receive groups, combined with programmed base groups within
-the host's limit (never more than 63).
+mutually exclusive. The selected talkgroup is both a TX destination and a
+desired receive group. Changing it requests reception on the new group without
+removing explicit manual groups or scanlists. Manual groups, the selected
+talkgroup and enabled scanlists are combined with programmed base groups within
+the host's limit (never more than 63). Duplicate groups count once.
+Selection does not prove network affiliation or permission to transmit.
 
 Updates conflict on `expected_version`. Starting/stopping/applying states
 reject an update as `busy`. A newly selected external contact must have an

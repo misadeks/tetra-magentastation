@@ -13,6 +13,9 @@ impl CcMsSubentity {
     /// TNCC-SETUP request (Table 11.8, cl. 11.3.3.8) adapter: build U-SETUP
     /// through the Phase-1 CC engine; no call-control behaviour is duplicated.
     pub fn handle_tncc_setup_request(&mut self, queue: &mut MessageQueue, request: &tncc::TnccSetupRequest) -> Result<(), String> {
+        if self.core.origination_transfer().is_some() {
+            return Err("another outgoing call setup is pending; wait for its result or disconnect it using call identifier 0".into());
+        }
         let Some(called_party_ssi) = request.called_party_ssi else {
             return Err("TNCC-SETUP request without called party SSI is not supported by this MS CC engine".to_string());
         };

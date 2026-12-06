@@ -308,14 +308,15 @@ fn ms_originated_setup_pdus_decode_with_tetra_pdus() {
     let mut cc = CcMsSubentity::new_with_config(shared_ms_config(), None);
     let mut q = MessageQueue::new();
 
-    cc.originate_group_call(&mut q, GSSI, speech_service(CommunicationType::P2Mp), false);
+    assert!(cc.originate_group_call(&mut q, GSSI, speech_service(CommunicationType::P2Mp), false));
     let mut prim = pop_unitdata(&mut q);
     let pdu = USetup::from_bitbuf(&mut prim.sdu).unwrap();
     assert_eq!(pdu.called_party_type_identifier, PartyTypeIdentifier::Ssi);
     assert_eq!(pdu.called_party_ssi, Some(GSSI as u64));
     assert_eq!(pdu.basic_service_information.communication_type, CommunicationType::P2Mp);
 
-    cc.originate_individual_call(&mut q, ISSI, speech_service(CommunicationType::P2p), true, true);
+    let mut cc = CcMsSubentity::new_with_config(shared_ms_config(), None);
+    assert!(cc.originate_individual_call(&mut q, ISSI, speech_service(CommunicationType::P2p), true, true));
     let mut prim = pop_unitdata(&mut q);
     let pdu = USetup::from_bitbuf(&mut prim.sdu).unwrap();
     assert_eq!(pdu.called_party_ssi, Some(ISSI as u64));

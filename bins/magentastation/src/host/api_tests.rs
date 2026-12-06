@@ -3,6 +3,40 @@ use tetra_station::bootstrap::*;
 use tetra_station::compile;
 
 #[test]
+fn selected_group_follows_receive_intent_without_replacing_explicit_groups() {
+    let mut document: StationDocument = serde_json::from_str(include_str!("../../../../example_config/codeplug.json")).unwrap();
+    document.codeplug.startup.attach_talkgroups.clear();
+    document.codeplug.startup.raw_attach_groups.clear();
+    document.codeplug.talkgroups = serde_json::from_value(json!([
+        {"id":"a","name":"A","order":0,"gssi":101,"folder":null,"class_of_usage_hint":null},
+        {"id":"b","name":"B","order":1,"gssi":102,"folder":null,"class_of_usage_hint":null},
+        {"id":"c","name":"C","order":2,"gssi":103,"folder":null,"class_of_usage_hint":null}
+    ]))
+    .unwrap();
+    document.codeplug.scanlists = serde_json::from_value(json!([
+        {"id":"scan","name":"Scan","order":0,"talkgroups":["c"]}
+    ]))
+    .unwrap();
+    let mut state = tetra_station::shared::OperatorState {
+        selected_talkgroup: Some("a".into()),
+        manual_talkgroups: vec!["b".into()],
+        enabled_scanlists: vec!["scan".into()],
+        ..Default::default()
+    };
+    let first = runtime_intent(&document, &state, 3).unwrap();
+    assert_eq!(first.manual_groups, vec![101, 102]);
+    assert_eq!(first.enabled_scanlists, vec!["scan"]);
+    assert_eq!(runtime_intent(&document, &state, 2).unwrap_err().code, "validation_failed");
+    state.selected_talkgroup = Some("c".into());
+    assert_eq!(runtime_intent(&document, &state, 3).unwrap().manual_groups, vec![102, 103]);
+    state.manual_talkgroups.push("c".into());
+    assert_eq!(runtime_intent(&document, &state, 3).unwrap().manual_groups, vec![102, 103]);
+    state.selected_talkgroup = None;
+    state.manual_talkgroups = vec!["b".into()];
+    assert_eq!(runtime_intent(&document, &state, 3).unwrap().manual_groups, vec![102]);
+}
+
+#[test]
 fn durable_reports_use_recorded_context_and_read_receipts_commit_before_handoff() {
     let directory = std::env::temp_dir().join(format!("station-report-test-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&directory).unwrap();
