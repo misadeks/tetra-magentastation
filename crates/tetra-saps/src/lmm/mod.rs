@@ -225,11 +225,15 @@ pub struct LmmMleUnitdataInd {
 
 #[derive(Debug, Clone)]
 pub struct LmmMleUpdateReq {
-    pub mcc: Todo,
-    pub mnc: Todo,
-    pub ra: Todo,
-    pub cell_type_prefs: Option<Todo>,
-    pub registration_result: Todo,
+    pub mcc: u16,
+    pub mnc: u16,
+    pub ra: u16,
+    pub registration_result: LmmRegistrationResult,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LmmRegistrationResult {
+    LaRejection,
 }
 
 // ---------------------------------------------------------------------------
@@ -252,6 +256,7 @@ pub struct LmmMleUpdateReq {
 /// survey ([`LmmMleScanReq`]) and an explicit camp ([`LmmMleCampReq`]).
 #[derive(Debug, Clone)]
 pub struct LmmMleSelectionModeReq {
+    pub context: Option<tetra_core::control::OperatorContext>,
     pub manual: bool,
 }
 
@@ -262,6 +267,7 @@ pub struct LmmMleSelectionModeReq {
 /// progress. The survey transmits nothing and does not camp.
 #[derive(Debug, Clone)]
 pub struct LmmMleScanReq {
+    pub context: Option<tetra_core::control::OperatorContext>,
     pub start: bool,
 }
 
@@ -273,6 +279,7 @@ pub struct LmmMleScanReq {
 /// registration decision itself remains in MM (cl. 16.4).
 #[derive(Debug, Clone)]
 pub struct LmmMleCampReq {
+    pub context: Option<tetra_core::control::OperatorContext>,
     pub carrier_hz: u32,
     pub register: bool,
 }

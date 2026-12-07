@@ -25,9 +25,8 @@ use crate::tnmm::ServiceStatus;
 
 /// Frozen schema version of the MS external interface (**NON-STANDARD**,
 /// Plane A TNMM-SAP indications/requests + Plane B management), independent of
-/// the transport-level WebSocket subprotocol handshake string
-/// (`CONTROL_PROTOCOL_VERSION` / `TELEMETRY_PROTOCOL_VERSION`), which is shared
-/// with the BS and therefore intentionally NOT bumped here.
+/// the unified `magentastation-ms-v1` session transport or the explicitly selected
+/// legacy `CONTROL_PROTOCOL_VERSION` / `TELEMETRY_PROTOCOL_VERSION` strings.
 ///
 /// A UI discovers this at runtime via [`ManagementCommand::GetInterfaceVersion`]
 /// so it can gate on the message catalog it was built against. Bump this (and
@@ -122,6 +121,7 @@ pub struct MsRuntimeState {
 /// operational TNMM actions (group attach/detach, energy saving,
 /// register/deregister) are carried on Plane A (`crate::tnmm`) and apply live.
 #[derive(Debug, Clone, Encode, Decode, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum ManagementCommand {
     /// Read the current MS runtime state (live/anytime).
     GetState { handle: u32 },

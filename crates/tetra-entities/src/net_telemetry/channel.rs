@@ -1,7 +1,43 @@
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
-use std::time::Duration;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, Instant};
 
 use crate::net_telemetry::events::TelemetryEvent;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RecordingEvent {
+    SdsReport {
+        peer: u32,
+        group: bool,
+        protocol_id: Option<u8>,
+        reference: u8,
+        status: u8,
+        short: bool,
+        acknowledgement: bool,
+    },
+    Telemetry {
+        payload: TelemetryEvent,
+    },
+    Call {
+        change: CallChange,
+        call_identifier: u16,
+        new_call_identifier: u16,
+        outgoing: bool,
+        snapshot: Option<crate::ms_interface::CallSnapshot>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallChange {
+    Created,
+    Removed,
+    Rekeyed,
+}
 
 // ---------------------------------------------------------------------------
 // TelemetrySink  (cloneable, push‑only handle given to entities)
@@ -15,15 +51,41 @@ use crate::net_telemetry::events::TelemetryEvent;
 
 #[derive(Clone)]
 pub struct TelemetrySink {
-    tx: Sender<TelemetryEvent>,
+    tx: Sender<(Instant, TelemetryEvent)>,
+    overflow: Arc<AtomicBool>,
+    recording: Option<Sender<(Instant, RecordingEvent)>>,
+    recording_dropped: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl TelemetrySink {
-    /// Push a telemetry event. Lock‑free. Fire‑and‑forget: silently drops if the receiver is gone.
+    /// Nonblocking bounded admission. Speech is lossy; critical loss sets an
+    /// overflow marker so the unified gateway invalidates the controller.
     #[inline]
     pub fn send(&self, event: TelemetryEvent) {
-        if self.tx.try_send(event).is_err() {
-            tracing::warn!("Telemetry event rejected: output queue full or closed");
+        let critical = !matches!(event, TelemetryEvent::MsSpeechFrame { .. });
+        if critical {
+            self.record(RecordingEvent::Telemetry { payload: event.clone() });
+        }
+        self.publish(event, critical);
+    }
+
+    pub(crate) fn send_recorded(&self, event: TelemetryEvent, recording: RecordingEvent) {
+        self.record(recording);
+        self.publish(event, true);
+    }
+
+    fn publish(&self, event: TelemetryEvent, critical: bool) {
+        if self.tx.try_send((Instant::now(), event)).is_err() && critical {
+            self.overflow.store(true, Ordering::Release);
+            tracing::warn!("Critical telemetry overflow: controller must resnapshot");
+        }
+    }
+
+    pub fn record(&self, event: RecordingEvent) {
+        if let Some(recording) = &self.recording
+            && recording.try_send((Instant::now(), event)).is_err()
+        {
+            self.recording_dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -33,7 +95,8 @@ impl TelemetrySink {
 // ---------------------------------------------------------------------------
 
 pub struct TelemetrySource {
-    rx: Receiver<TelemetryEvent>,
+    rx: Receiver<(Instant, TelemetryEvent)>,
+    overflow: Arc<AtomicBool>,
 }
 
 /// Result of a receive-with-timeout operation.
@@ -47,15 +110,18 @@ pub enum RecvEvent {
 }
 
 impl TelemetrySource {
+    pub fn take_overflow(&self) -> bool {
+        self.overflow.swap(false, Ordering::AcqRel)
+    }
     /// Blocking receive.  Returns `None` when all sinks have been dropped.
     pub fn recv(&self) -> Option<TelemetryEvent> {
-        self.rx.recv().ok()
+        self.rx.recv().ok().map(|(_, event)| event)
     }
 
     /// Blocking receive with timeout, distinguishing timeout from channel close.
     pub fn recv_timeout(&self, timeout: Duration) -> RecvEvent {
         match self.rx.recv_timeout(timeout) {
-            Ok(event) => RecvEvent::Event(event),
+            Ok((_, event)) => RecvEvent::Event(event),
             Err(RecvTimeoutError::Timeout) => RecvEvent::Timeout,
             Err(RecvTimeoutError::Disconnected) => RecvEvent::Closed,
         }
@@ -63,6 +129,10 @@ impl TelemetrySource {
 
     /// Non-blocking try_recv.
     pub fn try_recv(&self) -> Option<TelemetryEvent> {
+        self.try_recv_timed().map(|(_, event)| event)
+    }
+
+    pub(crate) fn try_recv_timed(&self) -> Option<(Instant, TelemetryEvent)> {
         self.rx.try_recv().ok()
     }
 }
@@ -74,7 +144,44 @@ impl TelemetrySource {
 /// Create a linked (sink, source) pair.
 pub fn telemetry_channel() -> (TelemetrySink, TelemetrySource) {
     let (tx, rx) = bounded(256);
-    (TelemetrySink { tx }, TelemetrySource { rx })
+    let overflow = Arc::new(AtomicBool::new(false));
+    (
+        TelemetrySink {
+            tx,
+            overflow: overflow.clone(),
+            recording: None,
+            recording_dropped: Arc::default(),
+        },
+        TelemetrySource { rx, overflow },
+    )
+}
+
+/// A separate semantic recording queue, populated before subscriber delivery.
+/// The consumer must expose dropped records; this never blocks the RF thread.
+pub struct RecordingSource {
+    rx: Receiver<(Instant, RecordingEvent)>,
+    dropped: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl RecordingSource {
+    pub fn try_recv(&self) -> Option<(Instant, RecordingEvent)> {
+        self.rx.try_recv().ok()
+    }
+
+    pub fn take_dropped(&self) -> u64 {
+        self.dropped.swap(0, Ordering::AcqRel)
+    }
+}
+
+pub fn recorded_telemetry_channel() -> (TelemetrySink, TelemetrySource, RecordingSource) {
+    let (mut sink, source) = telemetry_channel();
+    let (tx, rx) = bounded(512);
+    sink.recording = Some(tx);
+    let recording = RecordingSource {
+        rx,
+        dropped: sink.recording_dropped.clone(),
+    };
+    (sink, source, recording)
 }
 
 // ---------------------------------------------------------------------------
@@ -84,6 +191,24 @@ pub fn telemetry_channel() -> (TelemetrySink, TelemetrySource) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recorder_precedes_lossy_subscriber_and_reports_its_own_overflow() {
+        let (sink, source, recording) = recorded_telemetry_channel();
+        for issi in 0..257 {
+            sink.send(TelemetryEvent::MsRegistration { issi });
+        }
+        assert!(source.take_overflow());
+        let recorded = std::iter::from_fn(|| recording.try_recv()).count();
+        assert_eq!(recorded, 257, "subscriber overflow must not erase a semantic record");
+        for issi in 0..513 {
+            sink.record(RecordingEvent::Telemetry {
+                payload: TelemetryEvent::MsRegistration { issi },
+            });
+        }
+        assert_eq!(recording.take_dropped(), 1);
+        assert_eq!(recording.take_dropped(), 0);
+    }
 
     #[test]
     fn test_send_two_events() {

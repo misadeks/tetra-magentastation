@@ -1,6 +1,7 @@
 use super::*;
 impl CcMsSubentity {
     pub fn tick_start(&mut self, queue: &mut MessageQueue, time: TdmaTime) {
+        self.poll_origination_reports(queue, time);
         if let Err(error) = self.core.push_event(time, tetra_ms_core::cmce::CmceEvent::Tick) {
             tracing::warn!(?error, "CMCE tick rejected");
         }

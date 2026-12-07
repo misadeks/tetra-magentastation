@@ -1,5 +1,18 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+#[derive(Debug)]
+struct ReceiptState {
+    value: AtomicU8,
+    cancel_requested: AtomicBool,
+}
+
+impl std::ops::Deref for ReceiptState {
+    type Target = AtomicU8;
+    fn deref(&self) -> &Self::Target {
+        &self.value
+    }
+}
 
 /// The states a transmit receipt can be in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,7 +66,7 @@ impl TxState {
 #[derive(Debug, Clone)]
 pub struct TxReporter {
     expects_ack: bool,
-    state: Arc<AtomicU8>,
+    state: Arc<ReceiptState>,
     // t_tx: Option<TdmaTime>,
     // t_ack: Option<TdmaTime>
 }
@@ -67,7 +80,10 @@ impl Default for TxReporter {
 impl TxReporter {
     /// Creates a clonable TxReporter for acknowledged service. All clones share the same internal state.
     pub fn new() -> Self {
-        let state = Arc::new(AtomicU8::new(TxState::Pending as u8));
+        let state = Arc::new(ReceiptState {
+            value: AtomicU8::new(TxState::Pending as u8),
+            cancel_requested: AtomicBool::new(false),
+        });
         Self { expects_ack: true, state }
     }
 
@@ -81,6 +97,16 @@ impl TxReporter {
     /// Returns the current state.
     pub fn get_state(&self) -> TxState {
         TxState::from_raw(self.state.load(Ordering::Relaxed))
+    }
+
+    /// Request cancellation of queued work/retries; this does not prove that an
+    /// already handed-off PDU was not transmitted.
+    pub fn request_cancel(&self) {
+        self.state.cancel_requested.store(true, Ordering::Release);
+    }
+
+    pub fn cancellation_requested(&self) -> bool {
+        self.state.cancel_requested.load(Ordering::Acquire)
     }
 
     /// True if the PDU was discarded by the Umac due to congestion
@@ -223,6 +249,19 @@ impl TxReporter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancellation_is_shared_but_never_claims_pre_emission_rejection() {
+        let reporter = TxReporter::new();
+        let other = reporter.clone();
+        reporter.request_cancel();
+        assert!(other.cancellation_requested());
+        assert_eq!(other.get_state(), TxState::Pending);
+        assert!(other.try_mark_transmitted());
+        assert_eq!(reporter.get_state(), TxState::Transmitted);
+        reporter.reset();
+        assert!(reporter.cancellation_requested());
+    }
 
     #[test]
     fn receipt_observes_signal_transitions() {

@@ -5,6 +5,118 @@ fn core() -> LlcCore {
 }
 
 #[test]
+fn outbound_fcs_roundtrips_without_leaking_checksum_bits_to_the_sdu() {
+    for service in [Service::Acknowledged, Service::Unacknowledged] {
+        let mut sender = core();
+        let now = TdmaTime::default();
+        let sdu = bits("101100011");
+        sender
+            .handle(
+                now,
+                &LlcEvent::Send(SendRequest {
+                    command: 1,
+                    address: TetraAddress::issi(1),
+                    service,
+                    fcs: true,
+                    sdu: sdu.view(),
+                }),
+            )
+            .unwrap();
+        tick(&mut sender, now);
+        let LlcAction::Transmit { pdu, .. } = sender.poll_action().unwrap() else {
+            panic!("transmit");
+        };
+        assert_ne!(pdu.view().read(0, 4).unwrap() & 4, 0);
+        let mut receiver = core();
+        receiver
+            .handle(
+                now,
+                &LlcEvent::Receive {
+                    tag: 1,
+                    address: TetraAddress::issi(1),
+                    pdu: pdu.view(),
+                },
+            )
+            .unwrap();
+        assert!(matches!(receiver.poll_action(), Some(LlcAction::Deliver { sdu: received, fcs: true, .. }) if received == sdu));
+        let mut damaged = pdu.clone();
+        let last = damaged.len() - 1;
+        let bit = damaged.view().read(last, 1).unwrap() ^ 1;
+        damaged.view_mut().write(last, 1, bit).unwrap();
+        assert_eq!(
+            core().handle(
+                now,
+                &LlcEvent::Receive {
+                    tag: 1,
+                    address: TetraAddress::issi(1),
+                    pdu: damaged.view()
+                }
+            ),
+            Err(LlcError::InvalidFcs)
+        );
+    }
+}
+
+#[test]
+fn fcs_capacity_is_checked_before_allocating_a_command() {
+    let mut core = core();
+    let mut payload = PackedBits::new();
+    for _ in 0..MAX_PDU_BITS - 5 {
+        payload.push(1, 0).unwrap();
+    }
+    assert_eq!(
+        core.handle(
+            TdmaTime::default(),
+            &LlcEvent::Send(SendRequest {
+                command: 1,
+                address: TetraAddress::issi(1),
+                service: Service::Acknowledged,
+                fcs: true,
+                sdu: payload.view(),
+            })
+        ),
+        Err(LlcError::CapacityExceeded)
+    );
+    assert_eq!(core.status().pending, 0);
+    assert_eq!(core.status().actions, 0);
+}
+
+#[test]
+fn cancelling_one_command_preserves_other_commands_and_rejects_late_feedback() {
+    let mut core = core();
+    send(&mut core, 1, 1, Service::Acknowledged).unwrap();
+    send(&mut core, 2, 2, Service::Acknowledged).unwrap();
+    tick(&mut core, TdmaTime::default());
+    let mut receipts = Vec::new();
+    while let Some(action) = core.poll_action() {
+        if let LlcAction::Transmit {
+            command,
+            receipt: Some(receipt),
+            ..
+        } = action
+        {
+            receipts.push((command, receipt));
+        }
+    }
+    let first = receipts.iter().find(|(command, _)| *command == 1).unwrap().1;
+    let second = receipts.iter().find(|(command, _)| *command == 2).unwrap().1;
+    assert_eq!(core.cancel_command(1), Some(Some(first)));
+    assert_eq!(core.status().pending, 1);
+    assert_eq!(
+        core.handle(
+            TdmaTime::default(),
+            &LlcEvent::Transmission {
+                receipt: first,
+                feedback: TxFeedback::Transmitted
+            }
+        ),
+        Err(LlcError::StaleReceipt)
+    );
+    assert_eq!(core.cancel_command(1), None);
+    assert_eq!(core.cancel_pending(), Some((2, Some(second))));
+}
+
+#[test]
 fn receive_only_delivers_acknowledged_data_without_automatic_ack_and_survives_reset() {
     use tetra_ms_core::admission::{AdmissionError, AdmissionMode};
     let mut core = core();

@@ -188,6 +188,58 @@ fn tncc_setup_request() -> tetra_saps::tncc::TnccSetupRequest {
 }
 
 #[test]
+fn unsupported_call_options_return_negative_ack_without_a_radio_request() {
+    let edits: [fn(&mut tncc::TnccSetupRequest); 10] = [
+        |r| r.call_priority = tncc::CallPriority::EmergencyPreEmptivePriority,
+        |r| r.access_priority = Some(tncc::AccessPriority::EmergencyPriority),
+        |r| r.area_selection = Some(tncc::AreaSelection::AllAreasInThisSystem),
+        |r| r.clir_control = Some(tncc::ClirControl::PresentationRestricted),
+        |r| r.called_party_extension = Some(123),
+        |r| r.called_party_sna = Some(123),
+        |r| r.traffic_stealing = Some(tncc::TrafficStealing::StealTraffic),
+        |r| r.basic_service_information.encryption_flag = tncc::EncryptionFlag::EncryptedEndToEndTransmission,
+        |r| r.basic_service_information.circuit_mode_service = tncc::CircuitModeService::DataService,
+        |r| r.simplex_duplex_selection = tncc::SimplexDuplexSelection::DuplexOperation,
+    ];
+    for edit in edits {
+        let (dispatcher, endpoint) = make_control_link();
+        let mut cmce = CmceMs::new(shared_ms_config(), None, Some(endpoint));
+        let mut request = tncc_setup_request();
+        edit(&mut request);
+        dispatcher.send(ControlCommand::TnccSetup {
+            handle: 44,
+            request: Box::new(request),
+        });
+        let mut queue = MessageQueue::new();
+        cmce.tick_start(&mut queue, TdmaTime::default());
+        assert!(
+            matches!(dispatcher.try_recv_response(), Some(tetra_entities::net_control::ControlResponse::TnccAck {
+            handle: 44, accepted: false, detail: Some(reason)
+        }) if !reason.is_empty())
+        );
+        assert!(queue.pop_front().is_none());
+    }
+}
+
+#[test]
+fn explicit_default_options_and_individual_hook_method_are_honored() {
+    let mut cc = CcMsSubentity::new_with_config(shared_ms_config(), None);
+    let mut queue = MessageQueue::new();
+    let mut request = tncc_setup_request();
+    request.access_priority = Some(tncc::AccessPriority::LowPriority);
+    request.area_selection = Some(tncc::AreaSelection::AreaNotDefined);
+    request.clir_control = Some(tncc::ClirControl::NotImplementedOrUseDefaultMode);
+    request.basic_service_information.communication_type = tncc::CommunicationType::PointToPoint;
+    cc.handle_tncc_setup_request(&mut queue, &request).unwrap();
+    let mut primitive = pop_unitdata(&mut queue);
+    let pdu = USetup::from_bitbuf(&mut primitive.sdu).unwrap();
+    assert!(
+        !pdu.hook_method_selection,
+        "direct-through private setup must not be changed to on/off-hook"
+    );
+}
+
+#[test]
 fn cmce_ms_tncc_setup_command_emits_decodable_u_setup() {
     let (dispatcher, endpoint) = make_control_link();
     let mut cmce = CmceMs::new(shared_ms_config(), None, Some(endpoint));
@@ -308,14 +360,15 @@ fn ms_originated_setup_pdus_decode_with_tetra_pdus() {
     let mut cc = CcMsSubentity::new_with_config(shared_ms_config(), None);
     let mut q = MessageQueue::new();
 
-    cc.originate_group_call(&mut q, GSSI, speech_service(CommunicationType::P2Mp), false);
+    assert!(cc.originate_group_call(&mut q, GSSI, speech_service(CommunicationType::P2Mp), false));
     let mut prim = pop_unitdata(&mut q);
     let pdu = USetup::from_bitbuf(&mut prim.sdu).unwrap();
     assert_eq!(pdu.called_party_type_identifier, PartyTypeIdentifier::Ssi);
     assert_eq!(pdu.called_party_ssi, Some(GSSI as u64));
     assert_eq!(pdu.basic_service_information.communication_type, CommunicationType::P2Mp);
 
-    cc.originate_individual_call(&mut q, ISSI, speech_service(CommunicationType::P2p), true, true);
+    let mut cc = CcMsSubentity::new_with_config(shared_ms_config(), None);
+    assert!(cc.originate_individual_call(&mut q, ISSI, speech_service(CommunicationType::P2p), true, true));
     let mut prim = pop_unitdata(&mut q);
     let pdu = USetup::from_bitbuf(&mut prim.sdu).unwrap();
     assert_eq!(pdu.called_party_ssi, Some(ISSI as u64));

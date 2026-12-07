@@ -120,11 +120,11 @@ impl SdsMsSubentity {
         )
     }
 
-    /// TNSDS-UNITDATA request carrying an SDS-TL SDS-TRANSFER (cl. 29.4.2.4).
+    /// Legacy local TLSDS-TRANSFER alias carrying an SDS-TL SDS-TRANSFER.
     /// Wraps the application message in an SDS-TRANSFER PDU (message reference +
     /// delivery-report request) and sends it as Type-4 user data in a
     /// U-SDS-DATA. When a report is requested the message reference is tracked
-    /// (for TNSDS-CANCEL and to correlate the returning report).
+    /// (for custom tracking cancellation and to correlate the returning report).
     pub fn send_message(&mut self, queue: &mut MessageQueue, req: &TnsdsMessageRequest) -> Result<(), SdsError> {
         let data = BitView::new(&req.user_data, req.user_data_bits)?;
         adapter::dispatch(
@@ -144,23 +144,33 @@ impl SdsMsSubentity {
         )
     }
 
-    /// TNSDS-REPORT request (Table 13.2, cl. 13.3.2.2): send an SDS-TL delivery/
+    /// Legacy local TLSDS-REPORT request alias (cl. 29.2.2): send an SDS-TL delivery/
     /// read report (SDS-REPORT) for a received message — e.g. a "consumed" report
     /// once the user application reads the message.
     pub fn send_report(&mut self, queue: &mut MessageQueue, req: &TnsdsReportRequest) -> Result<(), SdsError> {
+        self.send_report_with_protocol(queue, req, tetra_ms_core::sds::TEXT_PROTOCOL_ID)
+    }
+
+    pub(crate) fn send_report_with_protocol(
+        &mut self,
+        queue: &mut MessageQueue,
+        req: &TnsdsReportRequest,
+        protocol_id: u8,
+    ) -> Result<(), SdsError> {
         adapter::dispatch(
             &mut self.core,
             self.telemetry.as_ref(),
             queue,
             SdsEvent::Report {
                 destination: req.called_party_ssi,
+                protocol_id,
                 reference: req.message_reference,
                 status: req.delivery_status,
             },
         )
     }
 
-    /// TNSDS-CANCEL: stop tracking a locally-outstanding SDS-TL message. Returns
+    /// Custom tracking cancellation (not standardized TNSDS-CANCEL): returns
     /// `true` if a matching outstanding message reference was found.
     pub fn cancel(&mut self, req: &TnsdsCancelRequest) -> bool {
         self.core.cancel(req.message_reference)

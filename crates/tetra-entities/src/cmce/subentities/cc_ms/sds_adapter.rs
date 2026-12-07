@@ -100,15 +100,35 @@ pub(super) fn drain(core: &mut SdsCore, telemetry: Option<&TelemetrySink>, queue
             }),
             SdsAction::Report {
                 source,
+                group,
+                protocol_id,
+                acknowledgement,
                 reference,
                 status,
                 short,
-            } => TelemetryEvent::TnsdsReportIndication(TnsdsReportIndication {
-                calling_party_ssi: source,
-                message_reference: reference,
-                delivery_status: status,
-                short_form: short,
-            }),
+            } => {
+                let indication = TelemetryEvent::TnsdsReportIndication(TnsdsReportIndication {
+                    calling_party_ssi: source,
+                    message_reference: reference,
+                    delivery_status: status,
+                    short_form: short,
+                });
+                if let Some(sink) = telemetry {
+                    sink.send_recorded(
+                        indication,
+                        crate::net_telemetry::channel::RecordingEvent::SdsReport {
+                            peer: source,
+                            group,
+                            protocol_id,
+                            reference,
+                            status,
+                            short,
+                            acknowledgement,
+                        },
+                    );
+                }
+                continue;
+            }
         };
         if let Some(sink) = telemetry {
             sink.send(indication);

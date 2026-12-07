@@ -10,9 +10,71 @@ use super::*;
 // cc_bs `routes/ra.rs` application-ingress route (the BS's network-side call
 // control), keeping every CC ingress SAP under `routes/`.
 impl CcMsSubentity {
+    pub(crate) fn validate_tncc_options(
+        priority: Option<tncc::AccessPriority>,
+        stealing: Option<tncc::TrafficStealing>,
+    ) -> Result<(), String> {
+        if priority.is_some_and(|priority| priority != tncc::AccessPriority::LowPriority) {
+            return Err("non-default TNCC access priority is not implemented".into());
+        }
+        if stealing.is_some() {
+            return Err("explicit TNCC traffic-stealing policy is not implemented; omit traffic_stealing".into());
+        }
+        Ok(())
+    }
+
+    fn validate_speech_service(basic: &tncc::TnccBasicServiceInformation) -> Result<BasicServiceInformation, String> {
+        if basic.circuit_mode_service != tncc::CircuitModeService::SpeechService {
+            return Err("circuit-mode data calls are not implemented".into());
+        }
+        if basic.encryption_flag != tncc::EncryptionFlag::ClearEndToEndTransmission {
+            return Err("end-to-end encrypted calls are not implemented".into());
+        }
+        if basic.data_service.is_some() || basic.data_call_capacity.is_some() {
+            return Err("speech calls must not contain data service parameters".into());
+        }
+        pdu_basic_from_tncc(basic)
+    }
+
+    fn supported_basic(basic: &tncc::TnccBasicServiceInformation) -> Result<tetra_ms_core::cmce::BasicService, String> {
+        let basic = Self::validate_speech_service(basic)?;
+        adapter::basic_to_core(&basic).map_err(|error| format!("invalid basic service: {error:?}"))
+    }
+
+    fn accepted_options(result: Result<(), String>) -> bool {
+        if let Err(reason) = result {
+            tracing::warn!(%reason, "TNCC request rejected");
+            false
+        } else {
+            true
+        }
+    }
+
     /// TNCC-SETUP request (Table 11.8, cl. 11.3.3.8) adapter: build U-SETUP
     /// through the Phase-1 CC engine; no call-control behaviour is duplicated.
     pub fn handle_tncc_setup_request(&mut self, queue: &mut MessageQueue, request: &tncc::TnccSetupRequest) -> Result<(), String> {
+        Self::validate_tncc_options(request.access_priority, request.traffic_stealing)?;
+        if request.call_priority != tncc::CallPriority::PriorityNotDefined {
+            return Err("TNCC call priority and emergency/pre-emptive setup are not implemented".into());
+        }
+        if request
+            .area_selection
+            .is_some_and(|area| area != tncc::AreaSelection::AreaNotDefined)
+        {
+            return Err("TNCC area selection is not implemented".into());
+        }
+        if request
+            .clir_control
+            .is_some_and(|clir| clir != tncc::ClirControl::NotImplementedOrUseDefaultMode)
+        {
+            return Err("TNCC calling-party presentation control is not implemented".into());
+        }
+        if request.called_party_sna.is_some() || request.called_party_extension.is_some() {
+            return Err("TNCC short-number and extended called-party addresses are not implemented".into());
+        }
+        if self.core.origination_transfer().is_some() {
+            return Err("another outgoing call setup is pending; wait for its result or disconnect it using call identifier 0".into());
+        }
         let Some(called_party_ssi) = request.called_party_ssi else {
             return Err("TNCC-SETUP request without called party SSI is not supported by this MS CC engine".to_string());
         };
@@ -26,35 +88,34 @@ impl CcMsSubentity {
                 "TNCC-SETUP called party SSI {called_party_ssi} is out of range (cl. 7: a 24-bit SSI is 1..=16777215)"
             ));
         }
-        let basic = pdu_basic_from_tncc(&request.basic_service_information)?;
+        let basic = Self::supported_basic(&request.basic_service_information)?;
         match request.called_party_type_identifier {
             tncc::CalledPartyTypeIdentifier::Ssi => {
-                // External (PABX/PSTN) gateway call: an individual set-up to the
-                // gateway's ISSI (called_party_ssi) that also carries the dialled
-                // digits in the External subscriber number IE (cl. 14.8.20). The
-                // caller resolves the contact/gateway (incl. any access-code
-                // prefix) into the digit string before it reaches CC.
-                if let Some(digits) = &request.external_subscriber_number_called {
-                    return self.originate_external_call(
-                        queue,
-                        called_party_ssi,
-                        digits,
-                        basic,
-                        request.simplex_duplex_selection.as_bool(),
-                        request.request_to_transmit_send_data.as_bool(),
-                    );
+                let individual = request.basic_service_information.communication_type == tncc::CommunicationType::PointToPoint;
+                if !individual
+                    && (request.simplex_duplex_selection.as_bool()
+                        || request.hook_method_selection.as_bool()
+                        || request.external_subscriber_number_called.is_some())
+                {
+                    return Err("group setup supports simplex direct-through calls without external digits".into());
                 }
-                let accepted = if request.basic_service_information.communication_type == tncc::CommunicationType::PointToPoint {
-                    self.originate_individual_call(
-                        queue,
-                        called_party_ssi,
+                let external = request
+                    .external_subscriber_number_called
+                    .as_deref()
+                    .map(tetra_ms_core::cmce::encode_external_number)
+                    .transpose()
+                    .map_err(|error| format!("invalid external number: {error:?}"))?;
+                let accepted = self.dispatch(
+                    queue,
+                    tetra_ms_core::cmce::CmceEvent::Originate {
+                        called: TetraAddress::new(called_party_ssi, if individual { SsiType::Issi } else { SsiType::Gssi }),
                         basic,
-                        request.simplex_duplex_selection.as_bool(),
-                        request.request_to_transmit_send_data.as_bool(),
-                    )
-                } else {
-                    self.originate_group_call(queue, called_party_ssi, basic, request.request_to_transmit_send_data.as_bool())
-                };
+                        duplex: request.simplex_duplex_selection.as_bool(),
+                        request_tx: request.request_to_transmit_send_data.as_bool(),
+                        hook: request.hook_method_selection.as_bool(),
+                        external: external.as_ref().map(|bits| bits.view()),
+                    },
+                );
                 if accepted {
                     Ok(())
                 } else {
@@ -78,11 +139,32 @@ impl CcMsSubentity {
         call_identifier: u16,
         response: &tncc::TnccSetupResponse,
     ) -> bool {
-        let basic = response
-            .basic_service_information
-            .as_ref()
-            .and_then(|b| pdu_basic_from_tncc(b).ok())
-            .and_then(|b| adapter::basic_to_core(&b).ok());
+        let options = Self::validate_tncc_options(response.access_priority, response.traffic_stealing).and_then(|()| {
+            if response
+                .clir_control
+                .is_some_and(|clir| clir != tncc::ClirControl::NotImplementedOrUseDefaultMode)
+            {
+                Err("TNCC presentation control is not implemented".into())
+            } else {
+                Ok(())
+            }
+        });
+        if !Self::accepted_options(options) {
+            return false;
+        }
+        if self
+            .call(call_identifier)
+            .is_none_or(|call| call.state != MsCcState::MtCallSetup || call.hook_on_off != response.hook_method_selection.as_bool())
+        {
+            return Self::accepted_options(Err("TNCC answer must match the pending incoming call's hook method".into()));
+        }
+        let basic = match response.basic_service_information.as_ref().map(Self::supported_basic).transpose() {
+            Ok(value) => value,
+            Err(reason) => {
+                Self::accepted_options(Err(reason));
+                return false;
+            }
+        };
         self.dispatch(
             queue,
             tetra_ms_core::cmce::CmceEvent::Answer {
@@ -98,11 +180,27 @@ impl CcMsSubentity {
     /// called user has answered, so CC sends U-CONNECT and starts T301
     /// (cl. 14.5.1.1.1), remaining in MT-CALL-SETUP.
     pub fn handle_tncc_complete(&mut self, queue: &mut MessageQueue, call_identifier: u16, request: &tncc::TnccCompleteRequest) -> bool {
-        let basic = request
+        if !Self::accepted_options(Self::validate_tncc_options(request.access_priority, request.traffic_stealing)) {
+            return false;
+        }
+        if self
+            .call(call_identifier)
+            .is_none_or(|call| call.state != MsCcState::MtCallSetup || call.hook_on_off != request.hook_method.as_bool())
+        {
+            return Self::accepted_options(Err("TNCC completion must match the pending incoming call's hook method".into()));
+        }
+        let basic = match request
             .basic_service_information_offered
             .as_ref()
-            .and_then(|b| pdu_basic_from_tncc(b).ok())
-            .and_then(|b| adapter::basic_to_core(&b).ok());
+            .map(Self::supported_basic)
+            .transpose()
+        {
+            Ok(value) => value,
+            Err(reason) => {
+                Self::accepted_options(Err(reason));
+                return false;
+            }
+        };
         self.dispatch(
             queue,
             tetra_ms_core::cmce::CmceEvent::Answer {
@@ -116,6 +214,12 @@ impl CcMsSubentity {
 
     /// TNCC-TX request adapter (Table 11.9).
     pub fn handle_tncc_tx_request(&mut self, queue: &mut MessageQueue, call_identifier: u16, request: tncc::TnccTxRequest) -> bool {
+        if !Self::accepted_options(Self::validate_tncc_options(request.access_priority, request.traffic_stealing)) {
+            return false;
+        }
+        if request.encryption_flag != tncc::EncryptionFlag::ClearEndToEndTransmission {
+            return Self::accepted_options(Err("encrypted TNCC transmission is not implemented".into()));
+        }
         match request.transmission_condition {
             tncc::TransmissionCondition::RequestToTransmit => {
                 self.request_tx(queue, call_identifier, request.tx_demand_priority.into_raw())
@@ -131,6 +235,15 @@ impl CcMsSubentity {
         call_identifier: u16,
         request: tncc::TnccReleaseRequest,
     ) -> Result<(), String> {
+        Self::validate_tncc_options(request.access_priority, request.traffic_stealing)?;
+        if request.disconnect_type == tncc::DisconnectType::LeaveCallTemporarily {
+            return Err("temporary call leave/rejoin is not implemented".into());
+        }
+        if request.disconnect_type == tncc::DisconnectType::LeaveCallWithoutDisconnection
+            && self.call(call_identifier).is_none_or(|call| call.kind == MsCallKind::Individual)
+        {
+            return Err("leaving without disconnection requires an existing group call".into());
+        }
         let cause = pdu_disconnect_cause_from_tncc(request.disconnect_cause)?;
         let acted = match request.disconnect_type {
             tncc::DisconnectType::DisconnectCall => self.disconnect_call(queue, call_identifier, cause),

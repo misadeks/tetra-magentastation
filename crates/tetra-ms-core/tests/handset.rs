@@ -119,7 +119,10 @@ fn registration_ack_and_full_group_affiliation_keep_wire_capacity() {
     };
     mm.handle(mm::Event::Downlink(sdu.view())).unwrap();
     assert_eq!(mm.state().reg_state, RegState::Registered);
-    assert_eq!(mm.state().attached_gssis.as_slice(), groups);
+    assert!(
+        mm.state().attached_gssis.is_empty(),
+        "registration did not confirm the requested groups"
+    );
     let mut count = 0;
     let mut affiliation = None;
     while let Some(action) = mm.poll_action() {
@@ -139,6 +142,9 @@ fn registration_ack_and_full_group_affiliation_keep_wire_capacity() {
         Err(BitError::Capacity)
     );
     assert!(mm.state().pending_group_op.is_some());
+    mm.handle(mm::Event::Downlink(BitView::new(&[0xb0], 7).unwrap())).unwrap();
+    assert_eq!(mm.state().attached_gssis.as_slice(), groups);
+    while mm.poll_action().is_some() {}
     mle.handle(
         policy(),
         MleEvent::Identities {

@@ -1,8 +1,8 @@
 # Portable MS libraries
 
-The portable libraries provide allocator-free `no_std` protocol components
-and logical-channel coding. The caller supplies time, entropy, transport
-completion, configuration and action routing.
+These libraries run protocol and channel-coding code without an OS or heap.
+The caller supplies time, random choices, settings, device results and I/O.
+Choose only the components you need; none starts a thread or opens a device.
 
 | Crate | Contents |
 | --- | --- |
@@ -11,11 +11,10 @@ completion, configuration and action routing.
 | `tetra-phy-core` | CRC, scrambling, interleaving, convolutional/Viterbi, RM coding and traffic reorder |
 | `tetra-ms-ffi` | Optional C ABI for seven independently owned components |
 
-Default portable builds use neither `std` nor `alloc`, sockets, filesystem,
-audio, a logger, locks or an OS scheduler. Optional `desktop-codecs` on types
-enables serde/bitcode representations; `std` enables host conveniences/examples.
-Application adapters own SAP/BitBuffer conversion, logging, RNG, reporter sidecars,
-speech FIFOs, TOML and platform I/O. See the [source map](MS_MODE.md#source-map).
+Default builds need neither `std` nor `alloc`. Optional `desktop-codecs`
+adds serde/bitcode encoding; `std` adds host helpers and examples.
+The application adapter handles buffers, logs, randomness, speech queues,
+settings and I/O. See the [source map](MS_MODE.md#source-map).
 
 ## Dependencies
 
@@ -43,19 +42,17 @@ tetra-core   -> tetra-ms-types [desktop-codecs]
 | `tetra-saps`, `tetra-pdus`, `tetra-config` | Application SAP/PDU representations and TOML/codeplug support; they depend on `tetra-core` and other `std`-based libraries |
 | `tetra-entities` and `magentastation` | Host/platform integration: entity routing, sockets, threads, persistence and SoapySDR sample I/O |
 
-`std`-based does not mean graphical-desktop-only. These crates support headless
-and embedded-Linux processes as well as workstation applications. Some wire
-vocabulary is shared, but its allocating application representation is distinct
-from the bounded core representation.
+Using `std` does not require a graphical desktop. The same adapters can run
+in a headless service. Their application buffers are separate from the
+fixed-size buffers used by the portable cores.
 
 The existing feature name `desktop-codecs` is retained for compatibility. It
 adds serialization through the workspace's serde/bitcode dependencies; it is
 not the default allocator-free build and does not add a GUI or another protocol
 implementation. The `desktop` Rust example name is also retained.
 
-On an OS-less target, depend on the portable libraries and provide HAL/sample
-transport, scheduling, entropy and other platform services outside them.
-Using `no_std` libraries does not by itself supply a device driver.
+Without an OS, supply your own device I/O, scheduling and random source.
+`no_std` does not provide a device driver.
 
 ## Rust components
 
@@ -297,13 +294,14 @@ without claiming voice. Retries remain minimal.
 | MAC queued transfers / reserved slots | 16 / 6 |
 | MAC audio frames / stolen blocks / filter groups | 4 / 16 / 256 |
 | Downlink fragment chains | 4, each 4096 bits |
-| MM groups / actions | 63 / 8 |
+| MM groups / actions | 63 / 7 |
 | MLE candidates / identities / actions | 256 / 64 / 8 |
-| CMCE calls / originations / actions | 16 / 16 / 40 |
+| CMCE calls / originations / actions | 16 / 1 / 40 |
 | SDS actions / tracked references | 4 / 256 |
 
-LLC PDU capacity includes the header. Maximum SDUs are 2683 bits for BL-DATA,
-2682 for piggybacked BL-ADATA and 2684 for BL-UDATA. Capacity and queue errors
+LLC PDU capacity includes the header and any requested 32-bit FCS. Without FCS,
+maximum SDUs are 2683 bits for BL-DATA, 2682 for piggybacked BL-ADATA and 2684
+for BL-UDATA; requesting FCS reduces each limit by 32 bits. Capacity and queue errors
 are explicit; drain actions before retrying. MAC's drop-oldest queue policy
 returns the displaced handle so the adapter can notify its owner.
 
@@ -316,10 +314,10 @@ PDUs, capacity, queue exhaustion and stale receipts have distinct errors.
 Check them at every boundary. Unmatched network ACKs are counted in status;
 stale local transport receipts are errors.
 
-LLC still delivers duplicate downlink data, and an outbound FCS flag does not
-append an FCS. Empty FCS calculation returns the all-ones initial value;
-truncated received FCS is an error. These are behavior details callers should
-not replace with assumptions.
+LLC still delivers duplicate downlink data. An outbound FCS request appends the
+checksum; receive verifies and removes it before delivering the SDU. Empty FCS
+calculation returns the all-ones initial value; truncated received FCS is an
+error. These are behavior details callers should not replace with assumptions.
 
 ### Host and embedded Rust callers
 
@@ -334,11 +332,11 @@ cargo run -p tetra-ms-core --features std --example desktop
 
 The [embedded example](../crates/tetra-ms-core/examples/embedded.rs) is a
 `#![no_std]` library with initialization, input/feedback, ticks and action
-polling. It does not impose a board runtime or panic handler:
+polling. It does not impose a board runtime or panic handler.
+Replace `YOUR_RUST_TARGET` with the target supplied by your toolchain:
 
 ```sh
-rustup target add thumbv8m.main-none-eabihf
-cargo build -p tetra-ms-core --no-default-features --example embedded --target thumbv8m.main-none-eabihf
+cargo build -p tetra-ms-core --no-default-features --example embedded --target YOUR_RUST_TARGET
 ```
 
 Give `init_in_place` exclusive, aligned `MaybeUninit` storage in task-owned or
@@ -366,12 +364,12 @@ smaller inline queues already meet the measured component budget.
 | `HandsetHandoff` | `mac::ownership::Handoff<u32, 4, 4, 4, 64>` | 1 externally retained physical attempt; excluded from the component sum |
 | `HandsetMle` | `mle::MleEngine<16, 4>` | Separate 16-carrier scan/survey snapshots, full 64-entry identity output, 4 actions |
 | `HandsetMm` | `mm::MmEngine<5>` | 5 actions; group sets and wire-order lists still hold 63 elements |
-| `HandsetCmce` | `cmce::CmceEngine<2, 2, 4>` | 2 calls, 2 pending originations, 4 actions |
+| `HandsetCmce` | `cmce::CmceEngine<2, 1, 4>` | 2 calls, 1 unidentified outgoing setup, 4 actions |
 | `HandsetSds` | `sds::SdsEngine<8, 2>` | 8 concurrent report references, 2 actions; all 256 reference values remain usable |
 | `HandsetReassembly`, `HandsetRandomAccess`, `HandsetAccessParams` | Existing reassembly, RA and parameter types | Unchanged four 4096-bit chains, one strict RA procedure, all four access codes |
 
 The default types remain LLC `8/8/8/8/24`, MAC `16/16/4/256`,
-MLE `256/64/8`, MM 8 actions, CMCE `16/16/40`, SDS `256/4`.
+MLE `256/64/8`, MM 7 actions, CMCE `16/1/40`, SDS `256/4`.
 `Mac<R>` and `IdentitySet` remain default aliases; custom storage uses
 `MacEngine<R, TRANSFERS, STOLEN, AUDIO, GROUPS>` and `GroupFilter<GROUPS>`.
 MLE keeps the concrete `MleAction` enum and its full 64-group output, including
@@ -383,7 +381,15 @@ These limits reduce concurrency/backlog, not the protocol vocabulary. Group
 and individual simplex calls, floor demand/cease, release/restoration,
 registration/affiliation/detach, speech and implemented SDS/status/reporting
 use the same engines. Calls beyond the two live slots return capacity errors;
-pending originations do not evict calls. LLC's two peer sequence records persist
+pending originations do not evict calls. One unidentified MO setup is admitted
+at a time. T303 is 60 seconds; T308 is bounded to 10 seconds. Correlated
+transfer failures, radio access loss and explicit cancellation retire the
+initial setup rather than leaking capacity. Assigned-call disconnects also
+retire on T308, a network release or a matching transfer-failure token.
+Network D-DISCONNECT sends U-RELEASE and retires immediately; leaving a group
+locally sends no disconnect PDU. Initial-setup expiry is handled first, then
+one assigned-call timer expiry per tick so a complete result fits the small
+action queue; other expired calls stay due. LLC's two peer sequence records persist
 until reset, so changing among more than two peers requires draining/cancelling
 and resetting LLC, or choosing a larger `LINKS` bound. Carrier lists are owned
 snapshots; replacing them with more than 16 entries is rejected atomically.
@@ -491,8 +497,12 @@ if candidate.mle.mcc == 238 && candidate.mle.mnc == 6 {
 queue constants plus separately borrowed in-place initialization wrappers.
 `profile::HANDSET_COMPONENT_STATE_BYTES` enforces a separate 24576-byte
 aggregate ceiling; component ceilings are LLC 4096, MAC 6144, MLE 2560,
-MM 3072, CMCE 2048 and SDS 1024 bytes. Default aggregate/buffer/ABI ceilings
-remain independent and unchanged.
+MM 3584, CMCE 2048 and SDS 1024 bytes. MM keeps desired registration groups
+separate from confirmed affiliation and retains at most 63 packed pending
+group requests for implicit acknowledgement outcomes. Its default action
+backlog is seven rather than eight slots so the existing 4608-byte C ABI
+storage and 65536-byte default aggregate ceilings remain unchanged. The
+five-output event burst and 24576-byte handset aggregate bound are unchanged.
 
 ## Versioned C ABI
 
@@ -549,7 +559,7 @@ The optional `standalone` feature supplies a halting handler for a freestanding
 archive; do not combine it with the firmware's own handler:
 
 ```sh
-cargo rustc -p tetra-ms-ffi --lib --release --target thumbv8m.main-none-eabihf --features standalone --crate-type staticlib -- -C panic=abort
+cargo rustc -p tetra-ms-ffi --lib --release --target YOUR_RUST_TARGET --features standalone --crate-type staticlib -- -C panic=abort
 ```
 
 The protocol/types/PHY rlibs supply no panic handler. The final application
@@ -579,71 +589,15 @@ private Rust size.
 
 ## Native memory and coding scratch
 
-The following compiler-IR measurements use `nightly-2026-11-22`
-(`bdf712ee8`, LLVM 23.1.6), release opt-level 2, codegen-units 1 and panic abort.
-CK803S uses abiv2/little-endian/soft-float/no-high-registers and the target JSON
-SHA-256 `48cbb294b0721185f30569846a8b3027e8a81597bc64267a380e4e35578fc814`.
-M33 uses `thumbv8m.main-none-eabihf`; i686 uses `i686-unknown-linux-gnu`.
-The defaults were rebuilt from `7610b0d3f88aef9528fbb77bf884ba084ca45463`
-before storage changes and are unchanged in the new build. Rust private padding
-is not stable ABI; other compiler/target layouts require measurement.
+Choose the default or smaller handset capacity profile, then measure the
+actual build. `DEFAULT_COMPONENT_STATE_BYTES`, `MEMORY_FOOTPRINT` and the
+`memory_layout` example report component sizes and queue storage.
+Private Rust padding depends on the compiler and target; it is not a stable ABI.
 
-| Component | CK803S / i686 default | CK803S / i686 handset | M33 default | M33 handset |
-| --- | ---: | ---: | ---: | ---: |
-| LLC | 14920 / 4 | 3760 / 4 | 14920 / 4 | 3760 / 4 |
-| MAC | 14316 / 4 | 5964 / 4 | 14316 / 4 | 5964 / 4 |
-| Random access | 24 / 4 | 24 / 4 | 24 / 4 | 24 / 4 |
-| Access parameters | 104 / 4 | 104 / 4 | 104 / 4 | 104 / 4 |
-| Four fragment chains | 2208 / 4 | 2208 / 4 | 2208 / 4 | 2208 / 4 |
-| MLE | 6416 / 4 | 2352 / 4 | 6416 / 4 | 2352 / 4 |
-| MM | 4524 / 4 | 2952 / 4 | 4524 / 4 | 2952 / 4 |
-| CMCE | 19548 / 4 | 2020 / 4 | 19548 / 4 | 2020 / 4 |
-| SDS | 3464 / 4 | 776 / 4 | 3472 / 8 | 784 / 8 |
-| **Component sum** | **65524** | **20160** | **65532** | **20168** |
-| Grouped `repr(C)` storage / alignment | 65524 / 4 | 20160 / 4 | 65536 / 8 | 20168 / 8 |
-| Grouped padding beyond sum | 0 | 0 | 4 | 0 |
-
-Sizes are bytes / alignment. The grouped probe uses LLC, MAC, RA, access
-parameters, reassembly, MLE, MM, CMCE, SDS in that order. The handset saves
-**45364 component bytes** on all three targets (about 69.2%), with 4416 bytes
-remaining below the exact CK803S component ceiling. No pool storage is hidden
-or excluded to achieve this number.
-
-Queue/filter storage includes its counters and padding, not just payload arrays:
-
-| Storage | CK803S / i686 default -> handset | M33 default -> handset |
-| --- | ---: | ---: |
-| LLC pending / unitdata | 3012 / 2852 -> 756 / 716 | same |
-| LLC ACKs / links / actions | 100 / 100 / 8836 -> 28 / 28 / 2212 | same |
-| MAC transfers / stolen / speech | 9348 / 772 / 180 -> 2340 / 196 / 180 | same |
-| MAC group filter | 1028 -> 260 | same |
-| MLE actions / scan / survey | 4292 / 1024 / 1024 -> 2148 / 64 / 64 | same |
-| MM actions | 4196 -> 2624 | same |
-| CMCE calls / originations / actions | 1348 / 260 / 17924 -> 172 / 36 / 1796 | same |
-| SDS references / actions | 2048 / 1412 -> 64 / 708 | 2048 / 1416 -> 64 / 712 |
-
-These queues/filters align to 4 except M33 SDS actions, which align to 8.
-MAC's complete 256-entry usage-marker map remains 2048 bytes in both profiles.
-Payload buffers are still inline, immutable in a retained handoff, and unchanged
-in size; report references use a checked bounded sparse table, not payload handles.
-
-| Object | CK803S bytes / alignment | M33 bytes / alignment |
-| --- | ---: | ---: |
-| LLC event / action | 28 / 4; 368 / 4 | 28 / 4; 368 / 4 |
-| Packed bits / fragment bits | 340 / 4; 516 / 4 | 340 / 4; 516 / 4 |
-| Coding workspace / SB1 workspace | 2880 / 4; 1728 / 4 | 2880 / 4; 1728 / 4 |
-
-`tetra_ms_core::DEFAULT_COMPONENT_STATE_BYTES` measures **65524 bytes** on
-CK803S and **65532 bytes** on M33. The 64 KiB aggregate ceiling, LLC ceilings,
-fixed buffer checks and fixed-width pointer-free C layout/storage budgets
-remain enforced on every target. Private reference equalities are not
-pointer-width portability requirements. Before these API changes the same
-compiler measured M33's component sum as 65476. The old architecture-specific
-reference checks have already been replaced with ceilings. Both sums exclude
-inter-object alignment, caller config/events/actions, coding workspace,
-physical handoffs/block tracking, audio/DMA buffers and task stacks.
-On both measured targets, a caller-owned `Handoff<u32>` is 120 bytes and a
-`BlockTracker` is 20 bytes, each aligned to 4; neither is included in the sum.
+A component sum is not the application's RAM budget. Also count alignment,
+caller settings/events, coding workspaces, retained physical blocks, audio/DMA
+buffers and task stacks. The fixed C storage budgets above are separate from
+private Rust sizes. Keep both within their checked limits.
 
 Initialize `tetra_phy_core::errorcontrol::Workspace` and
 `tetra_phy_core::viterbi::Sb1Workspace` in caller-owned storage with their
@@ -651,29 +605,12 @@ in-place `initialize` functions. Host adapters own boxed workspaces outside
 the portable crate. Viterbi converts hard bits during metric accumulation
 without a separate soft-bit array.
 
-Fresh `.stack_sizes` records for the handset probe's initializer wrappers
-are below. They show individual static frames, **not** transitive call-chain,
-ISR or task-watermark bounds; runtime helpers and platform callers are additional.
-No wrapper constructs a complete second component:
+Initializer frame records cover individual functions, not complete call
+chains or interrupts. Measure stack high-water use in the real application.
+Do not put large C storage/status objects on a small task stack.
 
-| Function | CK803S | M33 | i686 |
-| --- | ---: | ---: | ---: |
-| `initialize_llc`, `initialize_cmce`, `initialize_sds` | 0 | 0 | 0 |
-| `initialize_mac` | 8 | 16 | 12 |
-| MAC's out-of-line `initialize` helper | 16 | 24 | 12 |
-| `initialize_mle` | 12 | 16 | 12 |
-| `initialize_mm` | 288 | 296 | 284 |
-
-A **16 KiB stack** is a working full-protocol/C-boundary estimate, not a proven
-worst case or hardware watermark. Include runtime helpers, callers and nested
-interrupts, and remeasure for your compiler/settings. Large C storage/status
-objects should not be automatic variables on a small task stack.
-
-The all-component freestanding M33 smoke link with Clang/LLD has measured
-144677 bytes text, zero data and 48540 bytes BSS with no undefined symbols.
-It is a link fixture, not bootable firmware; some caller objects are automatic,
-so BSS is not its whole RAM budget. This is not a CK803S C/codec/runtime link
-or a current firmware flash/RAM/stack fit proof.
+A successful freestanding link proves that symbols resolve. It does not
+prove that a complete firmware image fits or meets radio timing.
 
 The packed-bit implementation has a bit-at-a-time reference and byte-chunk
 implementation. Run its host microbenchmark with:
@@ -694,7 +631,7 @@ cargo test -p tetra-phy-core
 cargo test -p tetra-ms-ffi --features c-smoke
 cargo test -p tetra-ms-ffi --features std,c-smoke
 cargo clippy -p tetra-ms-types -p tetra-ms-core -p tetra-ms-ffi -p tetra-phy-core --all-targets --all-features -- -D warnings
-cargo build -p tetra-ms-core -p tetra-ms-ffi -p tetra-phy-core --no-default-features --target thumbv8m.main-none-eabihf
+cargo build -p tetra-ms-core -p tetra-ms-ffi -p tetra-phy-core --no-default-features
 cargo fmt --all -- --check
 ```
 
@@ -702,25 +639,17 @@ Focused profile and layout compilation:
 
 ```sh
 cargo test -p tetra-ms-core --test handset --test llc --test cmce_entity --locked
-cargo rustc -p tetra-ms-core --example memory_layout --release --target thumbv8m.main-none-eabihf -- --emit=llvm-ir
-cargo rustc -p tetra-ms-core --example memory_layout --release --target i686-unknown-linux-gnu -- --emit=llvm-ir
+cargo rustc -p tetra-ms-core --example memory_layout --release -- --emit=llvm-ir
 ```
 
-Read the `DEFAULT_LAYOUT`, `HANDSET_LAYOUT`, `DEFAULT_QUEUES` and
-`HANDSET_QUEUES` constants from the emitted IR. No target executable is run.
-For the exact supplied CK803S JSON, use the pinned compiler, its matching
-`rust-src`, opt-level 2, codegen-units 1, panic abort and:
+Add `--target` with the intended Rust target and matching toolchain when
+cross-compiling. Keep toolchain-specific setup in the deployment project.
+Read `DEFAULT_LAYOUT`, `HANDSET_LAYOUT`, `DEFAULT_QUEUES` and `HANDSET_QUEUES`
+from the emitted IR; the probe does not run on a device.
 
-```sh
-RUSTFLAGS="-C force-unwind-tables=no -Z emit-stack-sizes" cargo +nightly-2026-11-22 rustc --locked --release -Zjson-target-spec -Zbuild-std=core,compiler_builtins --target ck803s.json -p tetra-ms-core --example memory_layout -- --emit=llvm-ir
-```
-
-Use a separate target/build directory for each measurement. On Windows set
-the flags with PowerShell environment assignments and pass the JSON's actual
-absolute path. Do not infer stack high-water marks from static frame records:
-call-chain/ISR/runtime/codec/platform costs and real firmware integration remain
-unmeasured by this probe. The smaller component sum alone is not a firmware-fit
-claim, and no consumer memory regions, HAL, RF or flashing are involved.
+Use separate build directories for different measurements. Static frame sizes
+do not include complete call stacks, interrupts, the codec or device code.
+They do not prove that the full application fits or meets radio timing.
 
 The inspect-then-apply Rust example above is checked as a Markdown doctest:
 
@@ -728,8 +657,8 @@ The inspect-then-apply Rust example above is checked as a Markdown doctest:
 cargo test -p tetra-ms-core --doc --locked
 ```
 
-Application tests require native SoapySDR linkage, but the offline fixtures use no
-device. Windows child-process tests also need its DLL directory on `PATH`:
+Application tests need matching SoapySDR libraries on the runtime search path.
+Their offline fixtures open no device:
 
 ```sh
 cargo test --workspace --locked
@@ -740,21 +669,19 @@ cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 ```
 
-After building the standalone archive, a freestanding C link can be checked
-with Clang, LLD and LLVM tools:
+Use the target's freestanding C compiler/linker to link the standalone archive
+with `tests/all_smoke_main.c` and the component smoke callers. Inspect the result:
 
 ```sh
-clang --target=arm-none-eabihf -mcpu=cortex-m33 -mthumb -mfloat-abi=hard -mfpu=fpv5-sp-d16 -Os -ffunction-sections -fdata-sections -ffreestanding -std=c11 -Icrates/tetra-ms-ffi/include -nostdlib -fuse-ld=lld -Wl,-e,main -Wl,--gc-sections crates/tetra-ms-ffi/tests/all_smoke_main.c crates/tetra-ms-ffi/tests/*smoke.c target/thumbv8m.main-none-eabihf/release/libtetra_ms_ffi.a -o portable-ms-smoke.elf
 llvm-size portable-ms-smoke.elf
 llvm-nm --undefined-only portable-ms-smoke.elf
 ```
 
 The [portable workflow](../.github/workflows/portable-ms.yml) includes C11 and
-C++11 header-layout checks for every component. On Windows, use native path
-separators and explicitly expand the smoke-source glob. Additional targets,
-such as `x86_64-pc-windows-msvc`, need their Rust target and linker installed.
+C++11 header-layout checks for every component. Use the same checks with the
+intended target, its headers and its linker.
 
 Firmware must supply HAL/sample transport, scheduling, audio and panic policy.
 The portable components consume logical-channel data; building/linking them
 does not establish RF interoperability or target stack margins. See
-[capabilities and limits](MS_MODE.md#capabilities-and-limits).
+[capabilities and limits](MS_MODE.md#what-is-supported).

@@ -1,0 +1,48 @@
+# Persistent host. Copy to config.toml; paths resolve relative to that file.
+# Provision station-data/management.token before starting.
+schema_version = 1
+
+[device]
+# Physical SDR setup belongs here, never in the codeplug document.
+# None is explicit offline management, not a radio simulator.
+backend = "None"
+
+[storage]
+database = "station-data/station.sqlite"
+binding = "station-data/station.binding.json"
+
+[management]
+bind = "127.0.0.1"
+port = 9100
+editor_enabled = true
+# Keep false for encrypted remote access; private-link HTTP requires explicit opt-in.
+# allow_insecure_http = false
+# Passwordless private/link-local access only; omit token_file if enabled.
+# Anyone who reaches the listener can manage/control the station.
+# allow_unauthenticated = false
+served_authorities = ["127.0.0.1:9100", "localhost:9100"]
+allowed_origins = ["http://127.0.0.1:9100", "http://localhost:9100"]
+token_file = "station-data/management.token"
+
+# Discovery defaults to enabled; a loopback-only listener is not advertised.
+# [management.discovery]
+# enabled = true
+# name = "MagentaStation"
+# authority must already be present in management.served_authorities.
+
+# Non-loopback access requires TLS by default and an explicitly trusted authority.
+# [management.tls]
+# certificate_file = "station-data/server.crt"
+# private_key_file = "station-data/server.key"
+
+[logging]
+filter = "info"
+
+[recovery]
+allow_last_good_fallback = false
+backup_directory = "station-data/backups"
+
+[supervisor]
+max_fault_restarts = 3
+restart_delay_ms = 1000
+init_timeout_ms = 30000

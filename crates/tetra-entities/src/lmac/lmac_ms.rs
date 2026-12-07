@@ -487,6 +487,14 @@ impl LmacMs {
             SapMsgInner::TmvTxTuneReq(_) => {
                 self.rx_tmv_tx_tune_req(queue, message);
             }
+            SapMsgInner::TmvTxInhibitReq => {
+                queue.push_back(SapMsg {
+                    sap: Sap::TpcSap,
+                    src: TetraEntity::Lmac,
+                    dest: TetraEntity::Phy,
+                    msg: SapMsgInner::TpcTxInhibitReq,
+                });
+            }
             _ => {
                 panic!();
             }

@@ -7,9 +7,12 @@ use super::{
 use tetra_ms_types::bits::{BitError, BitView, MAX_PDU_BITS, PackedBits};
 
 pub(super) enum Downlink<'a> {
+    Authentication(super::authentication::Message),
     Accept {
         temporary: bool,
         groups: Option<GroupElements<'a>>,
+        default_group_lifetime: u8,
+        authentication: Option<super::authentication::Message>,
     },
     Command {
         report: bool,
@@ -19,6 +22,7 @@ pub(super) enum Downlink<'a> {
         cause: u8,
     },
     GroupAck {
+        all_accepted: bool,
         groups: GroupElements<'a>,
     },
 }
@@ -155,13 +159,17 @@ impl<'a> Reader<'a> {
 pub(super) fn decode(bits: BitView<'_>) -> Result<Downlink<'_>, Error> {
     let mut r = Reader::new(bits);
     match r.read(4)? as u8 {
+        1 => Ok(Downlink::Authentication(super::authentication::decode(bits)?)),
         5 => {
             let temporary = r.read(3)? == 1;
             let obit = r.read(1)? != 0;
             for width in [24, 24, 16, 14, 6] {
                 r.type2(obit, width)?;
             }
-            r.generic(obit, 2, true)?;
+            let security = r
+                .element(obit, 2)?
+                .map(|element| super::authentication::registration_result(element.bits, true))
+                .transpose()?;
             r.generic(obit, 3, false)?;
             let groups = if let Some(mut item) = r.element(obit, 5)? {
                 item.skip(2)?;
@@ -177,13 +185,31 @@ pub(super) fn decode(bits: BitView<'_>) -> Result<Downlink<'_>, Error> {
             } else {
                 None
             };
-            r.generic(obit, 1, false)?;
-            r.generic(obit, 10, false)?;
+            let default_group_lifetime = match r.element(obit, 1)? {
+                Some(mut item) => {
+                    let lifetime = item.read(2)? as u8;
+                    item.exact_end()?;
+                    lifetime
+                }
+                None => 0,
+            };
+            let authentication = r
+                .element(obit, 10)?
+                .map(|element| super::authentication::registration_result(element.bits, false))
+                .transpose()?;
+            if authentication.is_some() && security.is_some() {
+                return Err(Error::InvalidPdu);
+            }
             r.generic(obit, 12, true)?;
             r.generic(obit, 13, false)?;
             r.generic(obit, 15, false)?;
             r.end(obit)?;
-            Ok(Downlink::Accept { temporary, groups })
+            Ok(Downlink::Accept {
+                temporary,
+                groups,
+                default_group_lifetime,
+                authentication: authentication.or(security),
+            })
         }
         6 | 7 => {
             let kind = bits.read(0, 4)?;
@@ -208,7 +234,8 @@ pub(super) fn decode(bits: BitView<'_>) -> Result<Downlink<'_>, Error> {
             }
         }
         11 => {
-            r.skip(2)?;
+            let all_accepted = r.read(1)? == 0;
+            r.skip(1)?;
             let obit = r.read(1)? != 0;
             r.generic(obit, 15, false)?;
             let groups = if let Some(groups) = r.element(obit, 7)? {
@@ -218,7 +245,7 @@ pub(super) fn decode(bits: BitView<'_>) -> Result<Downlink<'_>, Error> {
             };
             r.generic(obit, 12, true)?;
             r.end(obit)?;
-            Ok(Downlink::GroupAck { groups })
+            Ok(Downlink::GroupAck { all_accepted, groups })
         }
         other => Err(Error::UnsupportedPdu(other)),
     }

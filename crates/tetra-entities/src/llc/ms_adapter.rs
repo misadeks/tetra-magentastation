@@ -147,6 +147,13 @@ impl MsLlcAdapter {
     }
 
     fn submit(&mut self, mut request: TmaUnitdataReq, service: Service, fcs: bool) -> Result<(), LlcError> {
+        if request.tx_reporter.as_ref().is_some_and(TxReporter::cancellation_requested) {
+            if let Some(reporter) = request.tx_reporter {
+                reporter.try_mark_discarded();
+            }
+            tracing::debug!("MS LLC discarded cancelled transmit request");
+            return Ok(());
+        }
         let result = self.stage(&mut request, service, fcs);
         if result.is_err()
             && let Some(reporter) = request.tx_reporter
@@ -186,6 +193,35 @@ impl MsLlcAdapter {
     }
 
     pub(super) fn tick_end(&mut self, queue: &mut MessageQueue) -> bool {
+        let cancelled: Vec<_> = self
+            .metadata
+            .iter()
+            .filter_map(|(command, entry)| {
+                entry
+                    .request
+                    .tx_reporter
+                    .as_ref()
+                    .is_some_and(TxReporter::cancellation_requested)
+                    .then_some(*command)
+            })
+            .collect();
+        for command in cancelled {
+            let Some(entry) = self.metadata.remove(&command) else { continue };
+            if self.core.cancel_command(command).is_none() {
+                tracing::warn!(command, "cancelled LLC command has no retained state");
+            }
+            let unsubmitted = entry.active.is_none();
+            if let Some((_, mac)) = entry.active.as_ref() {
+                mac.request_cancel();
+            }
+            if let Some(upper) = entry.request.tx_reporter {
+                if upper.is_transmitted() {
+                    upper.try_mark_lost();
+                } else if unsubmitted {
+                    upper.try_mark_discarded();
+                }
+            }
+        }
         for entry in self.metadata.values_mut() {
             if entry.reported {
                 continue;
@@ -279,9 +315,6 @@ impl MsLlcAdapter {
                         let mut request = entry.request.clone();
                         request.pdu = desktop(&pdu);
                         if let Some(receipt) = receipt {
-                            if let Some(upper) = &request.tx_reporter {
-                                upper.reset();
-                            }
                             let reporter = TxReporter::new();
                             request.tx_reporter = Some(reporter.clone());
                             entry.active = Some((receipt, reporter));
@@ -324,7 +357,9 @@ impl MsLlcAdapter {
                                 }
                             }
                             Completion::RetryExhausted => {
-                                reporter.try_mark_lost();
+                                if !reporter.try_mark_lost() {
+                                    reporter.try_mark_discarded();
+                                }
                                 tracing::warn!(command, "MS LLC exhausted retransmissions");
                             }
                         }
@@ -373,5 +408,88 @@ impl MsLlcAdapter {
             }
         }
         activity
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(reporter: TxReporter) -> TmaUnitdataReq {
+        TmaUnitdataReq {
+            req_handle: 0,
+            pdu: BitBuffer::from_bitstr("101"),
+            main_address: tetra_core::TetraAddress::new(1, tetra_core::SsiType::Issi),
+            link_id: 0,
+            endpoint_id: 0,
+            pdu_priority: None,
+            is_emergency: false,
+            stealing_permission: false,
+            subscriber_class: 0,
+            air_interface_encryption: None,
+            stealing_repeats_flag: None,
+            data_category: None,
+            chan_alloc: None,
+            tx_reporter: Some(reporter),
+        }
+    }
+
+    fn mac_reporter(queue: &mut MessageQueue) -> TxReporter {
+        let SapMsgInner::TmaUnitdataReq(request) = queue.pop_front().unwrap().msg else {
+            panic!("MAC request");
+        };
+        request.tx_reporter.unwrap()
+    }
+
+    #[test]
+    fn retry_retains_prior_transmission_evidence_and_cancel_is_not_false_rejection() {
+        let mut adapter = MsLlcAdapter::new(1).unwrap();
+        let mut queue = MessageQueue::new();
+        let upper = TxReporter::new();
+        adapter.submit(request(upper.clone()), Service::Acknowledged, false).unwrap();
+        adapter.tick_end(&mut queue);
+        let first = mac_reporter(&mut queue);
+        first.try_mark_transmitted();
+        adapter.tick_end(&mut queue);
+        assert_eq!(upper.get_state(), TxState::Transmitted);
+        adapter.tick_start(TdmaTime::default().add_timeslots(1000));
+        adapter.tick_end(&mut queue);
+        let retry = mac_reporter(&mut queue);
+        assert_eq!(upper.get_state(), TxState::Transmitted);
+        assert_eq!(retry.get_state(), TxState::Pending);
+        upper.request_cancel();
+        adapter.tick_end(&mut queue);
+        assert!(retry.cancellation_requested());
+        assert_eq!(upper.get_state(), TxState::Lost);
+        assert!(adapter.metadata.is_empty());
+        assert_eq!(adapter.core.status().pending, 0);
+    }
+
+    #[test]
+    fn cancellation_of_offered_unknown_work_does_not_claim_no_emission() {
+        let mut adapter = MsLlcAdapter::new(1).unwrap();
+        let mut queue = MessageQueue::new();
+        let upper = TxReporter::new();
+        adapter.submit(request(upper.clone()), Service::Acknowledged, false).unwrap();
+        adapter.tick_end(&mut queue);
+        let mac = mac_reporter(&mut queue);
+        upper.request_cancel();
+        adapter.tick_end(&mut queue);
+        assert_eq!(upper.get_state(), TxState::Pending);
+        assert!(mac.cancellation_requested());
+        assert!(adapter.metadata.is_empty());
+        assert_eq!(adapter.core.status().pending, 0);
+    }
+
+    #[test]
+    fn pre_cancelled_requests_never_reach_the_mac() {
+        let mut adapter = MsLlcAdapter::new(1).unwrap();
+        let mut queue = MessageQueue::new();
+        let upper = TxReporter::new();
+        upper.request_cancel();
+        adapter.submit(request(upper.clone()), Service::Acknowledged, false).unwrap();
+        adapter.tick_end(&mut queue);
+        assert!(upper.is_discarded());
+        assert!(queue.pop_front().is_none());
     }
 }

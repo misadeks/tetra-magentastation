@@ -48,7 +48,7 @@ pub struct Demodulator {
     /// Slot counter
     current_slot: TdmaTime,
 
-    next_input_sample_count: SampleCount,
+    next_input_sample_count: Option<SampleCount>,
 
     /// Used to track timing in downlink demodulation.
     averaged_timing_error: RealSample,
@@ -83,7 +83,7 @@ impl Demodulator {
             slot_ready_time: 0, // will be set by set_slot_ready_time
             current_slot: TdmaTime::default(),
 
-            next_input_sample_count: 0,
+            next_input_sample_count: None,
             averaged_timing_error: 0.0,
             slots_since_last_valid_burst: 0,
 
@@ -133,19 +133,25 @@ impl Demodulator {
 
     /// Process one input sample
     pub fn sample(&mut self, input: ComplexSample, sample_counter: SampleCount) {
+        let expected = *self.next_input_sample_count.get_or_insert_with(|| {
+            self.reference_time = sample_counter;
+            let slot_begin_time = self.reference_time + self.current_slot.to_int() as SampleCount * SAMPLES_SLOT;
+            self.slot_ready_time = slot_begin_time + Self::slot_ready_from_begin(self.mode);
+            sample_counter
+        });
         // Lost samples during a slot would cause some symbols to be
         // in the wrong position in the history buffer.
         // For up to 1 slot of lost samples, feed zeros into the demodulator,
         // so it will only corrupt a part of the slot.
         // This also avoids skipping demodulation of a slot
         // due to a small number of lost samples.
-        let samples_lost = sample_counter - self.next_input_sample_count;
+        let samples_lost = sample_counter - expected;
         let samples_to_add = samples_lost.clamp(0, SAMPLES_SLOT);
         for i in -samples_to_add..0 {
             self.process_sample(ComplexSample::ZERO, sample_counter + i);
         }
         self.process_sample(input, sample_counter);
-        self.next_input_sample_count = sample_counter + 1;
+        self.next_input_sample_count = Some(sample_counter + 1);
     }
 
     pub fn process_sample(&mut self, input: ComplexSample, sample_counter: SampleCount) {
@@ -165,8 +171,15 @@ impl Demodulator {
             // div_euclid always rounds towards negative numbers,
             // so use it with negations to round up to the next slot.
             let slots_to_skip = -(-tdiff).div_euclid(SAMPLES_SLOT) as i32;
-            tracing::warn!("Skipping demodulation of {} slots due to lost samples", slots_to_skip);
-            self.add_slots(slots_to_skip);
+            if self.mode == Mode::DlUnsynchronized {
+                let search_step = SAMPLES_SYMBOL * 100;
+                let windows_to_skip = -(-tdiff).div_euclid(search_step);
+                tracing::warn!(samples = tdiff, "RX sample discontinuity while searching for synchronization");
+                self.slot_ready_time += windows_to_skip * search_step;
+            } else {
+                tracing::warn!("Skipping demodulation of {} slots due to lost samples", slots_to_skip);
+                self.add_slots(slots_to_skip);
+            }
         }
 
         if sample_counter == self.slot_ready_time {
@@ -552,6 +565,41 @@ impl SlotBurstFinder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_stream_and_retune_reset_anchor_to_the_first_input_sample() {
+        let mut demod = Demodulator::new(Mode::DlUnsynchronized);
+        for origin in [20_000_000, 500_000_000] {
+            demod.reset(Mode::DlUnsynchronized);
+            demod.sample(ComplexSample::ZERO, origin);
+            assert_eq!(demod.reference_time, origin);
+            assert_eq!(demod.current_slot, TdmaTime::default());
+            assert_eq!(demod.next_input_sample_count, Some(origin + 1));
+            for count in origin + 1..origin + 5_000 {
+                demod.sample(ComplexSample::ZERO, count);
+            }
+            assert!(
+                demod.dl_rssi_dbfs().is_some(),
+                "overlapping sync search continues at the new absolute sample origin"
+            );
+            assert!(demod.slot_ready_time > origin + 4_900 && demod.slot_ready_time < origin + 5_500);
+        }
+    }
+
+    #[test]
+    fn actual_search_gap_does_not_rebase_onto_a_stale_slot_counter() {
+        let mut demod = Demodulator::new(Mode::DlUnsynchronized);
+        let origin = 20_000_000;
+        for count in origin..origin + 5_000 {
+            demod.sample(ComplexSample::ZERO, count);
+        }
+        let next = origin + 20_000;
+        demod.sample(ComplexSample::ZERO, next);
+        let filtered_next = next - CHANNEL_FILTER_TAPS.len() as SampleCount;
+        assert!(demod.slot_ready_time > filtered_next);
+        assert!(demod.slot_ready_time <= filtered_next + SAMPLES_SYMBOL * 100);
+        assert_eq!(demod.reference_time, origin);
+    }
 
     /// Fill the entire magnitude history with a constant amplitude so any slot
     /// window reads that amplitude, then measure. `mean(|s|^2) = amp^2`, so the

@@ -7,7 +7,7 @@ pub type MsCallTimers = tetra_ms_core::cmce::MsCallTimers<u8, u8>;
 
 #[derive(Clone, Debug, Default)]
 pub struct AudioSource {
-    pub frames: VecDeque<Vec<u8>>,
+    pub frames: VecDeque<(std::time::Instant, Vec<u8>)>,
 }
 
 #[cfg(test)]

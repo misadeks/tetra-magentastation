@@ -68,6 +68,11 @@ pub struct CcMsSubentity {
     core: tetra_ms_core::cmce::CmceCore,
     audio: std::collections::HashMap<u16, state::AudioSource>,
     telemetry: Option<TelemetrySink>,
+    require_tx_intent: bool,
+    tx_intent: std::collections::HashSet<u16>,
+    called_parties: std::collections::HashMap<u16, (u32, Option<u32>)>,
+    outgoing_calls: std::collections::HashSet<u16>,
+    origination_reporters: std::collections::BTreeMap<u32, (tetra_ms_core::cmce::OriginationTransfer, tetra_core::TxReporter)>,
 }
 
 #[cfg(test)]
@@ -537,6 +542,34 @@ mod tests {
         assert_eq!(prim.link_id, 2, "must use the TCH-associated basic link");
     }
 
+    #[test]
+    fn controller_loss_preserves_receive_call_but_blocks_audio_and_late_tx_grants() {
+        let mut cc = CcMsSubentity::new(None);
+        let mut queue = MessageQueue::new();
+        active_individual_call(&mut cc, 7);
+        active_individual_call(&mut cc, 8);
+        cc.apply_transmission_grant(&mut queue, 8, TransmissionGrant::GrantedToOtherUser, Some(99));
+        cc.apply_transmission_grant(&mut queue, 7, TransmissionGrant::Granted, None);
+        cc.push_uplink_speech(7, 274, &[0; 274]);
+        assert!(!cc.audio.is_empty());
+        cc.controller_lost(&mut queue);
+        assert!(cc.audio.is_empty());
+        assert_eq!(cc.call_count(), 2);
+        assert!(cc.call(8).unwrap().accepts_downlink(), "receive-only call must be unaffected");
+        while queue.pop_front().is_some() {}
+        cc.apply_transmission_grant(&mut queue, 7, TransmissionGrant::Granted, None);
+        cc.push_uplink_speech(7, 274, &[0; 274]);
+        cc.drive_uplink_source(&mut queue);
+        assert!(cc.audio.is_empty());
+        assert!(queue.iter().all(|message| !matches!(&message.msg,
+                    SapMsgInner::LcmcMleConfigureReq(config) if config.tx_grant)));
+        assert!(cc.request_tx(&mut queue, 7, 0));
+        cc.apply_transmission_grant(&mut queue, 7, TransmissionGrant::Granted, None);
+        cc.push_uplink_speech(7, 274, &[0; 274]);
+        cc.drive_uplink_source(&mut queue);
+        assert!(queue.iter().any(|message| matches!(message.msg, SapMsgInner::TmdCircuitDataReq(_))));
+    }
+
     /// U-TX-DEMAND raised while listening on the traffic channel is likewise
     /// stolen from the TCH (the MS is not the current talker but owns the U-plane
     /// receive path, cl. 14.5.1.4), on the TCH-associated basic link.
@@ -991,12 +1024,12 @@ mod tests {
         }
     }
 
-    fn setup_response() -> tncc::TnccSetupResponse {
+    fn setup_response(hook: bool) -> tncc::TnccSetupResponse {
         tncc::TnccSetupResponse {
             access_priority: None,
             basic_service_information: None,
             clir_control: None,
-            hook_method_selection: tncc::HookMethodSelection::NoHookSignallingDirectThroughConnect,
+            hook_method_selection: tncc::HookMethodSelection::from_bool(hook),
             simplex_duplex_selection: tncc::SimplexDuplexSelection::SimplexOperation,
             traffic_stealing: None,
         }
@@ -1037,7 +1070,7 @@ mod tests {
         cc.rx_d_setup(&mut q, d_setup(7, true), route());
         assert!(cc.call(7).unwrap().hook_on_off, "D-SETUP hook method must be recorded");
 
-        let ok = cc.handle_tncc_setup_response(&mut q, 7, &setup_response());
+        let ok = cc.handle_tncc_setup_response(&mut q, 7, &setup_response(true));
         assert!(ok);
         assert_eq!(drain_ul_pdu_types(&mut q), vec![CmcePduTypeUl::UAlert]);
         assert_eq!(cc.call(7).unwrap().state, MsCcState::MtCallSetup);
@@ -1052,7 +1085,7 @@ mod tests {
         // Simulate a provisioned/D-INFO Call time-out set-up phase value (cl. 14.8.17)
         // so T301 arms a real deadline; without one, predefined is not invented.
         cc.calls.get_mut(&7).unwrap().timers.setup_timeout = Some(CallTimeoutSetupPhase::T5s as u8);
-        let _ = cc.handle_tncc_setup_response(&mut q, 7, &setup_response());
+        let _ = cc.handle_tncc_setup_response(&mut q, 7, &setup_response(true));
         assert_eq!(drain_ul_pdu_types(&mut q), vec![CmcePduTypeUl::UAlert]);
 
         let ok = cc.handle_tncc_complete(&mut q, 7, &complete_request());
@@ -1072,7 +1105,7 @@ mod tests {
         cc.rx_d_setup(&mut q, d_setup(7, false), route());
         assert!(!cc.call(7).unwrap().hook_on_off);
 
-        let ok = cc.handle_tncc_setup_response(&mut q, 7, &setup_response());
+        let ok = cc.handle_tncc_setup_response(&mut q, 7, &setup_response(false));
         assert!(ok);
         assert_eq!(drain_ul_pdu_types(&mut q), vec![CmcePduTypeUl::UConnect]);
         let call = cc.call(7).unwrap();
@@ -1089,7 +1122,7 @@ mod tests {
         let mut q = MessageQueue::new();
         cc.rx_d_setup(&mut q, d_setup(7, true), route());
         cc.calls.get_mut(&7).unwrap().timers.setup_timeout = Some(CallTimeoutSetupPhase::T5s as u8);
-        let _ = cc.handle_tncc_setup_response(&mut q, 7, &setup_response());
+        let _ = cc.handle_tncc_setup_response(&mut q, 7, &setup_response(true));
         let _ = cc.handle_tncc_complete(&mut q, 7, &complete_request());
         let _ = drain_ul_pdu_types(&mut q);
         assert!(cc.call(7).unwrap().timers.setup_phase_deadline.is_some(), "T301 running");
@@ -1605,7 +1638,7 @@ mod tests {
     }
 
     #[test]
-    fn uplink_source_fifo_bounded_drop_oldest() {
+    fn uplink_source_fifo_bounded_drop_oldest_and_expire_stale_frames() {
         // Overflow protection (not a jitter buffer): the per-call source FIFO is
         // bounded, dropping the oldest frame so transmit latency stays capped.
         let mut cc = CcMsSubentity::new(None);
@@ -1634,5 +1667,12 @@ mod tests {
             super::uplane::UPLINK_SOURCE_MAX_FRAMES,
             "FIFO bounded to the drop-oldest limit"
         );
+        for (created, _) in &mut cc.audio.get_mut(&7).unwrap().frames {
+            *created = std::time::Instant::now() - std::time::Duration::from_millis(crate::ms_interface::SPEECH_MAX_AGE_MS);
+        }
+        while q.pop_front().is_some() {}
+        cc.drive_uplink_source(&mut q);
+        assert!(q.pop_front().is_none(), "expired frames must not reach the MAC");
+        assert!(cc.audio.get(&7).unwrap().frames.is_empty());
     }
 }

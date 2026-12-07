@@ -83,6 +83,7 @@ struct tetra_sds_status {
  * DOWNLINK pdu is a complete CMCE D-SDS-DATA/D-STATUS. MESSAGE pdu is opaque
  * application data (<=2023 bits); protocol_id, reference and report_request0..3
  * form the SDS-TL header. REPORT uses destination ssi, reference/delivery_status.
+ * REPORT protocol_id is 128..255; zero preserves the legacy text PID 130.
  * CANCEL uses reference and returns EMPTY if it was not tracked.
  * Actions: UPLINK has complete CMCE PDU plus ssi/type; UNITDATA_INDICATION
  * contains raw user data/type; MESSAGE_INDICATION contains stripped application

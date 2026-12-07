@@ -54,8 +54,39 @@ fn bitbuffer(bits: &PackedBits) -> BitBuffer {
     buffer.seek(0);
     buffer
 }
+#[derive(Clone, Copy)]
+struct CreationIdentity {
+    id: u16,
+    called: u32,
+    calling: Option<u32>,
+    outgoing: bool,
+}
+
 impl CcMsSubentity {
     pub(super) fn dispatch(&mut self, queue: &mut MessageQueue, event: CmceEvent<'_>) -> bool {
+        let called_party = if let CmceEvent::Downlink { sdu, route } = &event {
+            tetra_ms_core::cmce::downlink::decode(*sdu).ok().and_then(|fields| {
+                if matches!(fields.kind, 0..=2) && !self.core.calls.contains_key(&fields.id) {
+                    self.core.pending_originations.iter().last().map(|pending| CreationIdentity {
+                        id: fields.id,
+                        called: pending.called_party.ssi,
+                        calling: self.core.own_issi,
+                        outgoing: true,
+                    })
+                } else if fields.kind == 7 {
+                    Some(CreationIdentity {
+                        id: fields.id,
+                        called: route.main_address.ssi,
+                        calling: fields.speaker,
+                        outgoing: false,
+                    })
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
         let accepted = match self.core.push_event(self.core.dltime, event) {
             Ok(()) => true,
             Err(error) => {
@@ -63,12 +94,18 @@ impl CcMsSubentity {
                 false
             }
         };
-        self.drain_actions(queue);
+        self.drain_actions_with_identity(queue, if accepted { called_party } else { None });
         accepted
     }
     pub(super) fn drain_actions(&mut self, queue: &mut MessageQueue) {
+        self.drain_actions_with_identity(queue, None);
+    }
+
+    fn drain_actions_with_identity(&mut self, queue: &mut MessageQueue, creation: Option<CreationIdentity>) {
+        let mut next_origination = None;
         while let Some(action) = self.core.pop_action() {
             match action {
+                CmceAction::TrackOriginationTransfer(transfer) => next_origination = Some(transfer),
                 CmceAction::UplinkSuppressed { route } => {
                     tracing::info!(?route, "CMCE receive-only admission suppressed uplink");
                 }
@@ -77,26 +114,52 @@ impl CcMsSubentity {
                     route,
                     stealing,
                     repeats,
-                } => queue.push_back(SapMsg {
-                    sap: Sap::LcmcSap,
-                    src: TetraEntity::Cmce,
-                    dest: TetraEntity::Mle,
-                    msg: SapMsgInner::LcmcMleUnitdataReq(LcmcMleUnitdataReq {
-                        sdu: bitbuffer(&sdu),
-                        handle: route.handle,
-                        endpoint_id: route.endpoint_id,
-                        link_id: route.link_id,
-                        layer2service: Layer2Service::Todo,
-                        pdu_prio: 0,
-                        layer2_qos: 0,
-                        stealing_permission: stealing,
-                        stealing_repeats_flag: repeats,
-                        main_address: route.main_address,
-                        chan_alloc: None,
-                        tx_reporter: None,
-                    }),
-                }),
-                CmceAction::Configure { id, route, basic, state } => {
+                } => {
+                    let tx_reporter = next_origination.take().map(|transfer| {
+                        self.retire_origination_reporters();
+                        if let Some((_, old)) = self.origination_reporters.remove(&transfer.token) {
+                            old.request_cancel();
+                        }
+                        let reporter = tetra_core::TxReporter::new();
+                        self.origination_reporters.insert(transfer.token, (transfer, reporter.clone()));
+                        reporter
+                    });
+                    queue.push_back(SapMsg {
+                        sap: Sap::LcmcSap,
+                        src: TetraEntity::Cmce,
+                        dest: TetraEntity::Mle,
+                        msg: SapMsgInner::LcmcMleUnitdataReq(LcmcMleUnitdataReq {
+                            sdu: bitbuffer(&sdu),
+                            handle: route.handle,
+                            endpoint_id: route.endpoint_id,
+                            link_id: route.link_id,
+                            layer2service: Layer2Service::Todo,
+                            pdu_prio: 0,
+                            layer2_qos: 0,
+                            stealing_permission: stealing,
+                            stealing_repeats_flag: repeats,
+                            main_address: route.main_address,
+                            chan_alloc: None,
+                            tx_reporter,
+                        }),
+                    });
+                }
+                CmceAction::Configure {
+                    id,
+                    route,
+                    basic,
+                    mut state,
+                } => {
+                    if self.require_tx_intent && !self.tx_intent.contains(&id) {
+                        state.tx_grant = false;
+                        if let Some(call) = self.core.calls.get_mut(&id) {
+                            call.pending_tx_request = false;
+                            if call.tx_grant_state == MsTxGrantState::GrantedSelf {
+                                call.tx_grant_state = MsTxGrantState::None;
+                            }
+                            call.last_uplane = Some(state);
+                        }
+                    }
                     if !state.switch_u_plane || !state.tx_grant {
                         self.audio.remove(&id);
                     }
@@ -124,8 +187,17 @@ impl CcMsSubentity {
                 CmceAction::Call { change, id, new_id } => {
                     use tetra_ms_core::cmce::CallChange;
                     match change {
-                        CallChange::Created | CallChange::Removed => {
+                        CallChange::Created => {
                             self.audio.remove(&id);
+                            self.tx_intent.remove(&id);
+                            self.called_parties.remove(&id);
+                            self.outgoing_calls.remove(&id);
+                            if let Some(identity) = creation.filter(|identity| identity.id == id) {
+                                self.called_parties.insert(id, (identity.called, identity.calling));
+                                if identity.outgoing {
+                                    self.outgoing_calls.insert(id);
+                                }
+                            }
                         }
                         CallChange::Rekeyed => {
                             let audio = self.audio.remove(&id);
@@ -133,12 +205,96 @@ impl CcMsSubentity {
                             if let Some(audio) = audio {
                                 self.audio.insert(new_id, audio);
                             }
+                            let tx = self.tx_intent.remove(&id);
+                            self.tx_intent.remove(&new_id);
+                            if tx {
+                                self.tx_intent.insert(new_id);
+                            }
+                            let parties = self.called_parties.remove(&id);
+                            self.called_parties.remove(&new_id);
+                            if let Some(parties) = parties {
+                                self.called_parties.insert(new_id, parties);
+                            }
+                            let outgoing = self.outgoing_calls.remove(&id);
+                            self.outgoing_calls.remove(&new_id);
+                            if outgoing {
+                                self.outgoing_calls.insert(new_id);
+                            }
                         }
+                        CallChange::Removed => {}
+                    }
+                    if let Some(sink) = &self.telemetry {
+                        use crate::net_telemetry::channel::{CallChange as RecordChange, RecordingEvent};
+                        let record_change = match change {
+                            CallChange::Created => RecordChange::Created,
+                            CallChange::Removed => RecordChange::Removed,
+                            CallChange::Rekeyed => RecordChange::Rekeyed,
+                        };
+                        let snapshot = self
+                            .interface_calls()
+                            .0
+                            .into_iter()
+                            .find(|call| call.call_identifier == if matches!(change, CallChange::Rekeyed) { new_id } else { id });
+                        sink.record(RecordingEvent::Call {
+                            change: record_change,
+                            call_identifier: id,
+                            new_call_identifier: new_id,
+                            outgoing: self
+                                .outgoing_calls
+                                .contains(&if matches!(change, CallChange::Rekeyed) { new_id } else { id }),
+                            snapshot,
+                        });
+                    }
+                    if matches!(change, CallChange::Removed) {
+                        self.audio.remove(&id);
+                        self.tx_intent.remove(&id);
+                        self.called_parties.remove(&id);
+                        self.outgoing_calls.remove(&id);
                     }
                 }
             }
             self.audio
                 .retain(|id, _| self.core.calls.get(id).is_some_and(|call| call.accepts_uplink()));
+        }
+        self.retire_origination_reporters();
+    }
+
+    fn retire_origination_reporters(&mut self) {
+        self.origination_reporters.retain(|_, (transfer, reporter)| {
+            let current = self.core.transfer_is_current(*transfer);
+            if !current {
+                reporter.request_cancel();
+            }
+            current
+        });
+    }
+
+    pub(super) fn poll_origination_reports(&mut self, queue: &mut MessageQueue, time: tetra_ms_types::TdmaTime) {
+        self.retire_origination_reporters();
+        let reports: Vec<_> = self.origination_reporters.values().cloned().collect();
+        for (transfer, reporter) in reports {
+            let cause = match reporter.get_state() {
+                tetra_core::TxState::Discarded => 8,
+                tetra_core::TxState::Lost => 15,
+                tetra_core::TxState::Acknowledged => {
+                    self.origination_reporters.remove(&transfer.token);
+                    continue;
+                }
+                _ => continue,
+            };
+            match self.core.push_event(time, CmceEvent::OriginationFailed { transfer, cause }) {
+                Ok(()) => {
+                    tracing::warn!(
+                        token = transfer.token,
+                        disconnect = transfer.disconnect,
+                        cause,
+                        "CMCE originating transfer failed"
+                    );
+                    self.origination_reporters.remove(&transfer.token);
+                }
+                Err(error) => tracing::warn!(?error, "CMCE originating failure could not be processed"),
+            }
+            self.drain_actions(queue);
         }
     }
     fn emit_notice(&self, notice: CmceNotice) {

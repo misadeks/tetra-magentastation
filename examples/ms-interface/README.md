@@ -1,163 +1,87 @@
-# MagentaStation MS external interface
+# MagentaStation host interface
 
-The application schema is **`bluestation-ms-interface-6`**, discovered
-through `Management::GetInterfaceVersion`. The transport subprotocols remain
-`bluestation-control-v1` and `bluestation-telemetry-v1` for compatibility.
-These strings identify the wire contract independently of the executable name.
+The MS host serves the browser editor and native-client API on one
+configured listener. The WebSocket endpoint is `/ms`, with subprotocol
+**`magentastation-host-v1`** and JSON text frames.
 
-## Connection direction and encoding
+The operation, role, restart, speech and history contract is
+[`HOST_API.md`](../../bins/magentastation/HOST_API.md). The radio programming
+document is
+[`tetra_station::model::StationDocument`](../../crates/tetra-station/src/model.rs).
+Their format versions are separate from the ETSI primitive catalogue.
 
-**The stack is a client. The external application listens on two WebSocket
-servers.** Configure them with `[command]` and `[telemetry]` respectively.
-The `magentastation` executable uses UTF-8 JSON carried in **binary WebSocket frames**,
-not JSON text frames or a binary bitcode payload. The crates also retain
-bitcode codecs for library users; the executable's workers use JSON.
+## Read-only reference client
 
-Enum JSON is externally tagged: `{"Variant": {...}}`. Plane B requests/responses
-have a `Management` wrapper. Transport Ping/Pong handles heartbeats separately
-from application commands. TLS and HTTP Basic authentication are configurable.
+Run this tool on a development machine, not as a device runtime dependency.
+Start a host using the [setup guide](../../docs/MS_GETTING_STARTED.md), then:
 
-The [Slint MMI](https://github.com/misadeks/tetra-bluestation-mmi) implements the
-application side, including audio and PTT. See the [setup guide](../../docs/MS_GETTING_STARTED.md)
-to build it, populate its codec tables and connect the two processes.
-
-## Read-only reference server
-
-`reference-client.py` listens on the application side despite its filename:
-
-```sh
-python -m pip install "websockets>=14"
-python examples/ms-interface/reference-client.py
+```powershell
+python -m pip install "websockets>=15"
+$env:MS_INTERFACE_TOKEN = (Get-Content -Raw station-data\management.token).Trim()
+python examples\ms-interface\reference-client.py --once
 ```
 
-In another terminal:
+The client requests management access only. It receives the initial snapshot,
+reads status, health and saved programming, and prints the actual responses.
+It never acquires the RF lease, submits SDS, changes settings or generates
+speech. Omit `--once` to watch events and reconnect with a fresh snapshot.
+Use `--status-only` while the database is uninitialized or unavailable.
 
-```sh
-cargo run -p magentastation -- example_config/config-offline.toml
-```
+`--url` changes the listener URL. Use `wss://` for a TLS listener and
+`--ca-cert` when an explicitly trusted deployment CA is required. There is no
+certificate-verification bypass. The environment credential is not placed in
+the URL, output, or browser storage. Printed programming/history can still
+contain private operator data; protect captured output.
 
-It binds only `127.0.0.1`, negotiates the existing subprotocols, reads schema,
-state and redacted configuration, and prints telemetry. It never writes
-configuration, starts a radio procedure or generates audio. `--control-port`
-and `--telemetry-port` may be changed together with the TOML endpoints.
+Run its focused protocol checks with
+`python -m unittest discover -s examples\ms-interface -p test_reference_client.py`.
 
-The offline backend instantiates no PHY and produces no TDMA ticks. Requests
-requiring protocol time remain deferred until a real downlink exists; offline
-management is not a radio simulator.
+## Sessions and ownership
 
-Each entity admits at most 64 queued control commands. MM also defers at most
-64 unsynchronized requests; excess requests receive a correlated negative
-acknowledgement (or a management `Error`). Speech remains fire-and-forget.
-WebSocket messages are limited to one MiB. These ingress bounds are not a
-whole-process memory bound.
+A client authenticates with `hello`, requests roles, and uses only the roles
+granted in `welcome`. Management readers/editors can coexist with the single
+RF controller. Opening or closing a browser editor does not take or release
+that controller's lease.
 
-## Plane B: non-standard management/provisioning
+Editors read the **saved** version, keep a local draft, then save against that
+version. An outdated base causes a conflict. Apply uses the exact saved
+version, not a later edit. The host compares actual radio settings to decide
+whether a restart is needed. A name-only change leaves the radio running.
 
-These are implementation-defined, not standardized TETRA PEI commands.
-The authoritative payload definitions are
-[`management/mod.rs`](../../crates/tetra-entities/src/management/mod.rs).
+Reconnection restores state, not permission to replay PTT or uncertain writes.
+Controller commands and speech carry fresh engine/lease identities. A native
+client must stop capture on lease/generation loss and require fresh transmit
+intent and an actual floor grant.
 
-| Command | Payload | Response / behavior |
-| --- | --- | --- |
-| `GetInterfaceVersion` | `{handle}` | `InterfaceVersion {handle, version}` |
-| `GetState` | `{handle}` | `State {handle, state}` |
-| `GetConfig` | `{handle}` | `Config {handle, toml}` with redacted secrets |
-| `SetConfig` | `{handle, toml}` | Validates and persists; `Ack` |
-| `ApplyConfig` | `{handle}` | If a structural edit is pending: detach drain and exit 75 for supervisor restart; otherwise an acknowledgement without restart |
-| `ActivateScanlist` | `{handle, name, active}` | Reconciles desired group affiliation |
-| `SetCellSelectionMode` | `{handle, manual}` | Automatic/manual selection; rejects unsafe call-time changes |
-| `StartCellScan`, `StopCellScan` | `{handle}` | Receive-only carrier survey; emits results/completion |
-| `CampOnCell` | `{handle, carrier_hz, register}` | Operator-selected camp, optionally forced registration |
+## History and SDS
 
-`Ack` carries `{handle, accepted, restart_required, message}`. `Error` carries
-`{handle, message}`. Live state contains registration/service status, own ISSI,
-home MCC/MNC, serving LA, optional RSSI, colour code, attached groups, active
-scanlists, pending-restart state and manual-selection state.
+The station owns contacts, messages, call history, read/delete state and
+operator choices. Clients keep views or caches, not separate authoritative
+copies. Contact edits use their own API; they do not save or apply a codeplug.
+History's cursor is separate from the WebSocket event counter. After restore
+or cursor expiry, reload the data.
 
-Examples (shown as JSON; encode to bytes before WebSocket send):
+A saved outgoing job is not proof of transmission. This backend cannot match
+every local or remote report to a send, especially across restarts. It does
+not turn acceptance into "sent" or "delivered." Unknown results and restored
+pending sends are never blindly retried.
 
-```json
-{"Management":{"GetInterfaceVersion":{"handle":1}}}
-```
+The [SAP inventory](../../docs/MS_USER_SAP.md) and
+[supplementary-service catalog](../../docs/MS_TNSS_CATALOG.md) distinguish
+standard names, implemented procedures, old aliases and custom messages.
+Management, storage, health, sessions and speech framing are MagentaStation
+features, not standardized TETRA PEI.
 
-```json
-{"Management":{"InterfaceVersion":{"handle":1,"version":"bluestation-ms-interface-6"}}}
-```
+## Native MMI integration
 
-**Hybrid apply:** changes confined to the operational codeplug apply live.
-Structural changes (radio, network identity, ISSI, endpoints, duplex settings)
-are staged and require `ApplyConfig`; a supervisor reloads the same TOML after
-exit 75. Examples are
-[`magentastation.service`](../../example_config/magentastation.service) and
-[`magentastation-supervisor.sh`](../../example_config/magentastation-supervisor.sh).
-`GetConfig` replaces endpoint passwords with `"********"`; posting an unchanged
-sentinel preserves the corresponding active secret. Disk TOML still stores the
-real password. The radio must have write access to its startup TOML; write-back
-normalizes formatting/comments. See [persistence](../../docs/MS_GETTING_STARTED.md#provisioning-and-persistence).
+The native MMI is a separate consumer; this repository does not modify it.
+Implement the host contract, including granted roles, revision conflicts,
+engine-generation changes, RF leases, durable history cursors and explicit
+unknown outcomes. The browser's
+[`api.js`](../../bins/magentastation/web/api.js) is a working management
+consumer; the Python client is a minimal read-only example.
 
-Shutdown joins the control worker after its final responses are flushed.
-Connection/handshake and writes have bounded timeouts; an undeliverable response
-is reported as a shutdown delivery failure, not silently treated as delivered.
-
-These management calls work without synchronization. Other commands wait for
-real protocol ticks, so the offline backend is useful for provisioning but
-not for testing registration, floor grants or voice.
-
-## Plane A: TNMM / TNCC / TNSDS
-
-These application payloads model ETSI TS 100 392-2 SAP primitives; the WebSocket
-wrapper, correlation `handle` and call selector are local transport details.
-
-| Family | Inbound control variants | Outbound telemetry |
-| --- | --- | --- |
-| TNMM, clause 15.3 | `TnmmRegistration`, `TnmmDeregistration`, `TnmmAttachDetachGroupIdentity`, `TnmmStatus`, `TnmmEnergySaving` | Registration, service, group identity, report, status and energy indications/confirms |
-| TNCC, clause 11.3.3 | `TnccSetup`, `TnccSetupResponse`, `TnccComplete`, `TnccTx`, `TnccDtmf`, `TnccRelease` | Setup, proceed, alert, complete, floor/Tx, notify, DTMF and release indications/confirms |
-| TNSDS, clause 13.3 | `TnsdsUnitdata`, `TnsdsStatus`, `TnsdsSendMessage`, `TnsdsSendReport`, `TnsdsCancel` | Unitdata, status, message and delivery/read-report indications |
-
-`TnmmAck`, `TnccAck` and `TnsdsAck` report **acceptance for processing**, not
-on-air success. Their `{handle, accepted, detail}` is distinct from the eventual
-asynchronous protocol outcome. Status/energy procedures that are not implemented
-remain explicitly dormant/rejected; a schema entry is not a support claim.
-
-Exact payload types:
-[control commands](../../crates/tetra-entities/src/net_control/commands.rs),
-[telemetry](../../crates/tetra-entities/src/net_telemetry/events.rs),
-[TNMM](../../crates/tetra-entities/src/tnmm/mod.rs),
-[TNCC](../../crates/tetra-saps/src/tncc/mod.rs),
-[TNSDS](../../crates/tetra-saps/src/tnsds/mod.rs).
-Use these definitions rather than guessing omitted optional fields.
-
-For example, after registration an application can switch to one talkgroup:
-
-```json
-{"TnmmAttachDetachGroupIdentity":{"handle":31,"request":{"group_identity_attach_detach_mode":"DetachTheCurrentlyActiveGroupIdentities","group_identity_request":[{"gtsi":101,"group_identity_attach_detach_type_identifier":"Attachment","class_of_usage":"ClassOfUsage1","group_identity_detachment_request":null}],"group_identity_report":null}}}
-```
-
-The control reply is `TnmmAck`; the result arrives as
-`TnmmAttachDetachGroupIdentityConfirm` on telemetry. A bare GSSI is accepted
-in the low 24 bits of `gtsi`; a full GTSI also contains the network identity.
-`Amendment` changes only the listed identities, whereas
-`DetachTheCurrentlyActiveGroupIdentities` replaces the affiliation set.
-
-## Speech and survey streams
-
-`MsSpeechFrame` emits decoded downlink type-1 bits:
-`{call_identifier, timeslot, sequence, transmitting_party_ssi, frame_bits,
-bad_frame, data}`. TCH/S is 274 bits (two 137-bit ACELP frames), **one bit per
-byte**, not packed PCM. The application owns the vocoder and bad-frame concealment.
-`MsUplinkSpeech {call_identifier, frame_bits, data}` supplies the corresponding
-uplink bits; the stack gates them by call/floor state. It is fire-and-forget,
-not a per-frame acknowledged control procedure.
-
-To transmit, send a TNCC setup or floor request, wait for the corresponding
-grant, and send speech only for that call while its transmit permission is
-active. Release the floor on PTT-up. A transport acceptance acknowledgement
-is not a floor grant. The radio handles timing and burst scheduling; the
-application handles 8 kHz PCM capture, 60 ms codec blocks and playback.
-
-`MsScanResult` carries carrier, MCC/MNC, optional LA/colour/RSSI/registration
-requirement and late-entry support. `MsScanComplete {found, scanned}` terminates
-a survey. Radio access and decoded measurements require an actual PHY.
-
-Legacy external enum slots remain codec-compatible even where the MS does not
-implement their old use. See [capabilities and limits](../../docs/MS_MODE.md#capabilities-and-limits).
+Old MMI builds do not implement this contract. The
+[legacy interfaces](LEGACY_PROTOCOL.md) remain available only through the
+legacy radio-TOML runtime. They do not gain SQLite transactions, shared durable
+history, management roles or persistent-host lifecycle by changing a URL.

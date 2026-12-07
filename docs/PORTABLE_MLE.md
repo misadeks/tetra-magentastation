@@ -1,26 +1,26 @@
 # Portable MS MLE
 
-`tetra-ms-core::mle` owns the implemented MS Mobile Link Entity protocol.
-`tetra-entities::mle::mle_ms` is its `std`-based application adapter, not another state machine.
-The portable module depends only on `tetra-ms-types`; it requires neither
-`std`, `alloc`, application PDU/SAP crates, a logger, nor a clock.
+`tetra-ms-core::mle` handles cell selection, scanning and the supported MLE
+protocol. `tetra-entities::mle::mle_ms` connects it to the host application;
+it does not implement a second copy of that logic.
+The core depends only on `tetra-ms-types` and needs no OS or heap.
 
 ## Calling the component
 
 Create `MleCore`, then call `handle(config, event)` with a borrowed `MleConfig`
-snapshot. The caller enumerates codeplug carriers and supplies the home network,
-allowed networks and optional subscriber class. The core decides network/class
-suitability itself; the home network remains allowed independently of the list.
-Policy slices are borrowed only during `handle`, not retained.
+snapshot. Supply the codeplug carriers, home/allowed networks and subscriber
+class. The core checks whether a cell is suitable. The home network stays
+allowed even if it is not repeated in the allowed list.
+The core borrows those lists only during the call.
 
 Drain `pop_action()` after successful events. Actions describe retunes, MAC
 configuration, MM/CMCE service notifications, survey results, and uplink/downlink
-data. The application adapter translates these into SAP messages, preserves
-transmission reporters/channel-allocation metadata, and logs explicit errors.
+data. The adapter turns them into SAP messages, keeps the associated transmission
+and channel information, and logs errors.
 
 The PHY/caller owns time and supplies `Dwell` expiry and `Monitor` heartbeat
-events. No timer is started internally. Survey SYSINFO waiting retains the
-existing bounds: four repeated SYNCs after the first SYNC, or eight monitoring
+events. The core starts no timer itself. A survey waits for SYSINFO for at most
+four repeated SYNCs after the first SYNC, or eight monitoring
 heartbeats since the last decodable SYNC. Survey carriers are visited once;
 automatic selection wraps its cached candidate set.
 
@@ -61,20 +61,18 @@ cursor representation, including the consumed discriminator.
 | Downlink delivered payload | 4096 bits (`FragmentBits`) |
 | Uplink PDU including discriminator | 2688 bits (`PackedBits`) |
 
-On the Windows x64 development target, `MEMORY_FOOTPRINT` reports 6,412 bytes
-for `MleCore`, 536 per action, 40 per event, and 68 for `MleState`. The action
-queue occupies 4,292 bytes; each candidate array occupies 1,024 bytes. These
-are target-specific measurements, not ABI layout promises.
-ARM `thumbv8m.main-none-eabihf` code generation confirms the same core/action/state
-sizes and a 24-byte event.
+Measured layouts use 6,412 bytes for `MleCore`, 536 per action, 24 or 40 per
+event, and 68 for `MleState`. The action queue uses 4,292 bytes; each candidate
+array uses 1,024 bytes. These sizes depend on the build ABI. Use
+`MEMORY_FOOTPRINT` from the actual build, not these examples, for a memory budget.
 
-Candidate order is caller-owned and preserved. Lists are snapshotted at scan or
-survey start; later policy updates do not replace an in-progress carrier list.
-Oversized candidate/group/bit buffers return `CapacityExceeded`, never truncate.
-`QueueFull` is backpressure: drain actions, then retry the same input. Reservation
-uses the event's worst-case action count (four for monitoring, two for broadcast
-or dwell, one for other emitting events). All failures leave protocol state and
-queued actions unchanged, including dwell/monitor counters.
+The caller chooses candidate order. A scan/survey keeps the list it started
+with; later edits do not replace it halfway through. Oversized input returns
+`CapacityExceeded`, never a shortened list.
+On `QueueFull`, drain actions and retry the same input. A failed operation
+leaves state, queued actions and timer counts unchanged.
+Space is reserved for the event's worst case: four actions for monitoring,
+two for broadcast/dwell, one for other events that emit actions.
 
 Malformed/truncated discriminators and broadcast PDUs return explicit errors.
 Existing unsupported internal MLE PDUs and management traffic return
@@ -86,12 +84,10 @@ marks rejected uplink reporters discarded.
 
 ### Application-adapter responsibilities
 
-Only configuration/codeplug enumeration, logging, BitBuffer representation,
-SAP representation and opaque reporter/channel-allocation correlation remain.
-There is no serving-cell, selection, survey, service-state, timer/counter,
-discriminator encoding or protocol-dispatch decision retained in the adapter.
-The previously unsupported TLMC/TLPD input stubs remain there; unsupported
-internal MLE/management PDUs are explicitly rejected in the portable core.
+The adapter loads settings, handles application buffers/SAPs, connects device
+work and logs results. Cell selection, surveys, service state and protocol
+decisions stay in the core. Unsupported TLMC/TLPD inputs remain adapter stubs;
+unsupported MLE/management PDUs are rejected rather than forwarded.
 
 ## Focused validation
 
@@ -104,5 +100,6 @@ correlation.
 cargo test -p tetra-ms-core --test mle --no-default-features
 cargo test -p tetra-entities mle::mle_ms::tests --lib
 cargo clippy -p tetra-ms-core --no-default-features -- -D warnings
-cargo check -p tetra-ms-core --no-default-features --target thumbv8m.main-none-eabihf
 ```
+
+Also cross-check with the intended Rust target and matching toolchain.

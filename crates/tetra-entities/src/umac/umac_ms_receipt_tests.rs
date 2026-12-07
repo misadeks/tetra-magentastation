@@ -151,6 +151,51 @@ fn physical_ready_transport_closes_only_on_explicit_mock_completion() {
 }
 
 #[test]
+fn cancellation_drops_only_its_queued_uplink_and_retains_other_requests() {
+    let mut umac = ms_umac();
+    umac.scrambling_code = Some(123);
+    let first = TxReporter::new();
+    let second = TxReporter::new();
+    let mut queue = MessageQueue::new();
+    umac.rx_tma_prim(&mut queue, tma_uplink_req(&first, &"1".repeat(100)));
+    umac.rx_tma_prim(&mut queue, tma_uplink_req(&second, "101"));
+    let second_handle = umac.next_tx_reporter;
+    first.request_cancel();
+    umac.cancel_requested_uplinks();
+    assert!(first.cancellation_requested() && !first.is_transmitted());
+    assert!(!second.is_discarded() && !second.is_transmitted());
+    assert_eq!(umac.tx_reporters.len(), 1);
+    assert!(umac.tx_reporters.contains_key(&second_handle));
+    assert!(
+        umac.pending_uplink
+            .as_ref()
+            .is_none_or(|pending| pending.tx_reporter == Some(second_handle))
+    );
+    assert!(
+        umac.pending_fragment
+            .as_ref()
+            .is_none_or(|fragment| fragment.tx_reporter == Some(second_handle))
+    );
+    while let Some(queued) = umac.uplink_queue.pop_front() {
+        assert_eq!(queued.pending.tx_reporter, Some(second_handle));
+    }
+}
+
+#[test]
+fn cancellation_of_offered_work_waits_for_physical_outcome_without_claiming_emission() {
+    let mut fixture = PhysicalFixture::new(true);
+    fixture.reporter.request_cancel();
+    fixture.umac.cancel_requested_uplinks();
+    assert!(fixture.umac.physical_handoff.payload().is_some());
+    assert!(!fixture.reporter.is_discarded() && !fixture.reporter.is_transmitted());
+    fixture.phy.drive_rx(&mut fixture.queue);
+    fixture.return_feedback();
+    assert!(fixture.state.lock().unwrap().bursts.is_empty());
+    assert!(fixture.umac.physical_handoff.payload().is_none());
+    assert!(fixture.reporter.is_discarded());
+}
+
+#[test]
 fn default_desktop_generation_feedback_progresses_without_queued_receipts_or_physical_complete() {
     let mut fixture = PhysicalFixture::with_policy(true, CompletionPolicy::LegacyGeneration);
     assert!(!fixture.reporter.is_transmitted(), "queuing is not legacy generation completion");

@@ -2,8 +2,8 @@
 //!
 //! Time, MAC receipts and SAP metadata belong to the caller. The wire encoding,
 //! ACK ownership, per-SSI sequencing, stop-and-wait and T251/N252 live here.
-//! Existing behavior is intentional: duplicate downlink SDUs are delivered and
-//! outbound FCS flags do not cause an FCS to be appended by LLC.
+//! Duplicate downlink SDUs remain deliverable. Requested FCS bytes are generated
+//! on send, checked on receive and removed before delivering the SDU.
 
 use tetra_ms_types::{BitError, BitView, MAX_PDU_BITS, PackedBits, SsiType, TdmaTime, TetraAddress};
 
@@ -324,6 +324,37 @@ impl<const PENDING: usize, const UDATA: usize, const ACKS: usize, const LINKS: u
         Ok(())
     }
 
+    /// Cancel a specific caller-owned command without removing other traffic.
+    pub fn cancel_command(&mut self, command: u32) -> Option<Option<Receipt>> {
+        let pending = self.pending.iter().position(|entry| entry.command == command);
+        let unitdata = self.udata.iter().position(|entry| entry.command == command);
+        let queued = self.actions.iter().any(|action| {
+            matches!(
+                action,
+                LlcAction::Transmit { command: key, ack_slot: None, .. } | LlcAction::Completed { command: key, .. } if *key == command
+            )
+        });
+        if pending.is_none() && unitdata.is_none() && !queued {
+            return None;
+        }
+        let receipt = pending
+            .and_then(|index| self.pending.remove(index as u16))
+            .and_then(|entry| entry.receipt);
+        if let Some(index) = unitdata {
+            self.udata.remove(index as u16);
+        }
+        self.actions.retain(|action| match action {
+            LlcAction::Transmit {
+                command: key,
+                ack_slot: None,
+                ..
+            }
+            | LlcAction::Completed { command: key, .. } => *key != command,
+            _ => true,
+        });
+        Some(receipt)
+    }
+
     /// Cancel one caller-owned command, returning its key and current receipt
     /// (if still held). Pending commands, queued unitdata and unpolled command
     /// actions are included. Its queued Transmit/Completed actions are removed.
@@ -437,16 +468,20 @@ impl<const PENDING: usize, const UDATA: usize, const ACKS: usize, const LINKS: u
             return Err(LlcError::ReceiptBusy);
         }
         let group_data = request.service == Service::Acknowledged && request.address.ssi_type == SsiType::Gssi;
+        let checksum_bits = if request.fcs { 32 } else { 0 };
         if request.service == Service::Unacknowledged || group_data {
             if self.udata.free() == 0 {
                 return Err(LlcError::QueueFull);
             }
-            if request.sdu.len() > MAX_PDU_BITS - 4 {
+            if request.sdu.len() > MAX_PDU_BITS - 4 - checksum_bits {
                 return Err(LlcError::CapacityExceeded);
             }
             let mut pdu = PackedBits::new();
-            pdu.push(4, 0b0010)?;
+            pdu.push(4, 0b0010 | (u32::from(request.fcs) << 2))?;
             pdu.append(request.sdu)?;
+            if request.fcs {
+                pdu.push(32, fcs::compute(request.sdu)?)?;
+            }
             self.udata.push(Udata {
                 command: request.command,
                 address: request.address,
@@ -460,7 +495,7 @@ impl<const PENDING: usize, const UDATA: usize, const ACKS: usize, const LINKS: u
         }
         let ack_index = self.acks.iter().position(|ack| ack.address.ssi == request.address.ssi);
         let header_len = if ack_index.is_some() { 6 } else { 5 };
-        if request.sdu.len() > MAX_PDU_BITS - header_len {
+        if request.sdu.len() > MAX_PDU_BITS - header_len - checksum_bits {
             return Err(LlcError::CapacityExceeded);
         }
         if !self.links.iter().any(|link| link.ssi == request.address.ssi) && self.links.free() == 0 {
@@ -481,6 +516,9 @@ impl<const PENDING: usize, const UDATA: usize, const ACKS: usize, const LINKS: u
         }
         pdu.push(1, u32::from(ns))?;
         pdu.append(request.sdu)?;
+        if request.fcs {
+            pdu.push(32, fcs::compute(request.sdu)?)?;
+        }
         if !self.links.iter().any(|link| link.ssi == request.address.ssi) {
             self.links.push(Link {
                 ssi: request.address.ssi,
@@ -542,6 +580,11 @@ impl<const PENDING: usize, const UDATA: usize, const ACKS: usize, const LINKS: u
         if fcs_present && !fcs::check(payload)? {
             return Err(LlcError::InvalidFcs);
         }
+        let payload = if fcs_present {
+            payload.window(0, payload.len() - 32)?
+        } else {
+            payload
+        };
         let owe_ack = ns.is_some() && self.should_acknowledge(address);
         if owe_ack && self.acks.free() == 0 {
             return Err(LlcError::QueueFull);

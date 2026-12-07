@@ -94,12 +94,35 @@ impl CmceMs {
     fn poll_control(&mut self, queue: &mut MessageQueue) {
         let mut commands = Vec::new();
         if let Some(cep) = &self.control {
-            while let Some(cmd) = cep.try_recv() {
+            while commands.len() < crate::net_control::channel::CONTROL_QUEUE_CAPACITY {
+                let Some(cmd) = cep.try_recv_owned() else { break };
                 commands.push(cmd);
             }
         }
         for cmd in commands {
-            self.handle_control_command(queue, cmd);
+            let gate = self.control.as_ref().and_then(|endpoint| endpoint.gate.clone());
+            let active = gate.as_ref().map(|gate| gate.active.read().expect("session gate poisoned"));
+            if gate
+                .as_ref()
+                .is_some_and(|gate| gate.fault.load(std::sync::atomic::Ordering::Acquire))
+            {
+                continue;
+            }
+            if active.as_ref().is_some_and(|active| **active == 0 || **active != cmd.session)
+                && !crate::net_control::channel::station_submission(&cmd.command, cmd.session)
+            {
+                continue;
+            }
+            if matches!(cmd.command, ControlCommand::MsUplinkSpeech { .. })
+                && cmd.received.elapsed().as_millis() > u128::from(crate::ms_interface::SPEECH_MAX_AGE_MS)
+            {
+                continue;
+            }
+            if let Some(endpoint) = &self.control {
+                endpoint.select_session(cmd.session);
+                endpoint.select_report_protocol(cmd.report_protocol);
+            }
+            self.handle_control_command(queue, cmd.command);
         }
     }
 
@@ -141,7 +164,7 @@ impl CmceMs {
                     if accepted {
                         None
                     } else {
-                        Some("unknown call identifier".to_string())
+                        Some("TNCC answer rejected: unsupported options, invalid service or call state".to_string())
                     },
                 );
             }
@@ -157,7 +180,7 @@ impl CmceMs {
                     if accepted {
                         None
                     } else {
-                        Some("unknown call identifier".to_string())
+                        Some("TNCC completion rejected: unsupported options, invalid service or call state".to_string())
                     },
                 );
             }
@@ -173,7 +196,7 @@ impl CmceMs {
                     if accepted {
                         None
                     } else {
-                        Some("TX request rejected by CC state".to_string())
+                        Some("TNCC TX rejected: unsupported options, encryption or call state".to_string())
                     },
                 );
             }
@@ -244,7 +267,7 @@ impl CmceMs {
                     self.tnsds_admission(handle, result);
                 }
             }
-            // TNSDS-UNITDATA request carrying an SDS-TL SDS-TRANSFER (cl. 29.4.2.4):
+            // Legacy TLSDS-TRANSFER alias carrying an SDS-TL SDS-TRANSFER:
             // text/user message with a message reference + delivery reporting.
             ControlCommand::TnsdsSendMessage { handle, request } => {
                 if ssi_out_of_range(request.called_party_ssi) {
@@ -261,7 +284,7 @@ impl CmceMs {
                     self.tnsds_admission(handle, result);
                 }
             }
-            // TNSDS-REPORT request (Table 13.2, cl. 13.3.2.2): send an SDS-TL
+            // Legacy TLSDS-REPORT alias (cl. 29.2.2): send an SDS-TL
             // delivery/read report (SDS-REPORT) for a received message.
             ControlCommand::TnsdsSendReport { handle, request } => {
                 if ssi_out_of_range(request.called_party_ssi) {
@@ -274,11 +297,16 @@ impl CmceMs {
                         )),
                     );
                 } else {
-                    let result = self.sds.send_report(queue, &request);
+                    let protocol_id = self
+                        .control
+                        .as_ref()
+                        .and_then(ControlEndpoint::selected_report_protocol)
+                        .unwrap_or(tetra_ms_core::sds::TEXT_PROTOCOL_ID);
+                    let result = self.sds.send_report_with_protocol(queue, &request, protocol_id);
                     self.tnsds_admission(handle, result);
                 }
             }
-            // TNSDS-CANCEL: stop tracking a locally-outstanding SDS-TL message.
+            // Custom SDS-TL tracking cancellation, not before-send bearer cancellation.
             ControlCommand::TnsdsCancel { handle, request } => {
                 let found = self.sds.cancel(&request);
                 self.tnsds_ack(
@@ -297,6 +325,41 @@ impl CmceMs {
 }
 
 impl TetraEntityTrait for CmceMs {
+    fn has_active_calls(&self) -> bool {
+        self.cc.has_active_calls()
+    }
+
+    fn controller_lost(&mut self, queue: &mut MessageQueue) {
+        self.cc.controller_lost(queue);
+    }
+
+    fn interface_calls(&self) -> (Vec<crate::ms_interface::CallSnapshot>, usize) {
+        self.cc.interface_calls()
+    }
+
+    fn drive_offline_control(&mut self, _queue: &mut MessageQueue) {
+        if self.control.as_ref().is_none_or(|endpoint| endpoint.gate.is_none()) {
+            return;
+        }
+        for _ in 0..crate::net_control::channel::CONTROL_QUEUE_CAPACITY {
+            let Some(endpoint) = &self.control else { break };
+            let Some(queued) = endpoint.try_recv_owned() else { break };
+            let gate = endpoint.gate.clone().unwrap();
+            let active = gate.active.read().expect("session gate poisoned");
+            if gate.fault.load(std::sync::atomic::Ordering::Acquire) {
+                continue;
+            }
+            if (*active == 0 || *active != queued.session)
+                && !crate::net_control::channel::station_submission(&queued.command, queued.session)
+            {
+                continue;
+            }
+            endpoint.select_session(queued.session);
+            if let Some(response) = queued.command.rejection("radio not synchronized") {
+                self.respond(response);
+            }
+        }
+    }
     fn entity(&self) -> TetraEntity {
         TetraEntity::Cmce
     }

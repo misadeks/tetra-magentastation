@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tetra_config::magentastation::SharedConfig;
+use tetra_core::control::{OperatorAction, OperatorContext, OperatorOutcome, OperatorStatus, SurveyPhase, SurveyProgress};
 use tetra_core::tetra_entities::TetraEntity;
 use tetra_core::{BitBuffer, Layer2Service, Sap, TdmaTime, TetraAddress, TxReporter, TxState};
 use tetra_saps::lmm::{LmmMleActivateConf, LmmMleCampReq, LmmMleIdentitiesReq, LmmMleScanReq, LmmMleSelectionModeReq, LmmMleUnitdataReq};
@@ -43,16 +44,25 @@ pub struct MmMs {
     telemetry: Option<TelemetrySink>,
     control: Option<ControlEndpoint>,
     core: MmCore,
+    authentication: tetra_ms_core::mm::authentication::State,
+    authentication_reselection: Option<AuthenticationReselection>,
     detach_reporter: Option<TxReporter>,
     serving_rssi_dbfs: Option<f32>,
     mgmt_ctx: Option<ManagementContext>,
     restart_required: bool,
     active_scanlists: BTreeSet<String>,
-    deferred_control: Vec<crate::net_control::ControlCommand>,
+    host_manual_groups: BTreeSet<u32>,
+    deferred_control: Vec<crate::net_control::channel::QueuedCommand>,
     selection_mode_manual: bool,
     camp_force_register: bool,
     pending_scan_after_detach: bool,
     last_tick: Option<TdmaTime>,
+}
+
+struct AuthenticationReselection {
+    cell: CellId,
+    reporter: TxReporter,
+    remaining: u32,
 }
 
 impl core::ops::Deref for MmMs {
@@ -107,10 +117,8 @@ impl MmMs {
 
     pub fn new(config: SharedConfig, telemetry: Option<TelemetrySink>, control: Option<ControlEndpoint>) -> Self {
         let serving_la = config.config().cell.location_area;
-        // Seed the runtime attached-group set from config (cl. 16.8). Before any
-        // registration this is the set the MS will request; after registration it
-        // holds the SwMI-confirmed attached set. The desired set is the base
-        // `[ms].attach_groups` union the GSSIs of every scan list whose
+        // Seed requested groups, not network-confirmed affiliation (cl. 16.8).
+        // The desired set is base `[ms].attach_groups` union every scan list whose
         // programmed default is `active` (Plane B), so default-active scan lists
         // are affiliated at the first registration.
         let attached_gssis = config.config().initial_groups().expect("validated initial affiliations");
@@ -138,24 +146,20 @@ impl MmMs {
             telemetry,
             control,
             core,
+            authentication: tetra_ms_core::mm::authentication::State::new(),
+            authentication_reselection: None,
             detach_reporter: None,
             serving_rssi_dbfs: None,
             mgmt_ctx: None,
             restart_required: false,
             active_scanlists,
+            host_manual_groups: BTreeSet::new(),
             deferred_control: Vec::new(),
             selection_mode_manual: false,
             camp_force_register: false,
             pending_scan_after_detach: false,
             last_tick: None,
         }
-    }
-
-    #[cfg(test)]
-    fn seed_group(&mut self, gssi: u32) {
-        let mut groups = self.attach_groups();
-        groups.push(gssi);
-        self.core.configure_groups(&groups).unwrap();
     }
 
     fn core_error_detail(error: MmError) -> String {
@@ -167,11 +171,24 @@ impl MmMs {
             MmError::AlreadyRegistered => "already registered".to_string(),
             MmError::Detaching => "de-registration in progress".to_string(),
             MmError::LeftSystem => "MS left the system (N351); registration requires a restart".to_string(),
+            MmError::AuthenticationPending => "radio authentication has not completed successfully".to_string(),
+            MmError::EntropyUnavailable => "radio authentication has no secure random challenge source".to_string(),
+            MmError::UnsupportedSecurityElement => "requested security data is not supported in clear-mode authentication".to_string(),
             other => format!("portable MM rejected operation: {other:?}"),
         }
     }
 
     fn core_event(&mut self, queue: &mut MessageQueue, event: MmEvent<'_>) -> Result<(), MmError> {
+        if let Some(pending) = &self.authentication_reselection {
+            match event {
+                MmEvent::Activate { cell, .. } if cell != pending.cell => self.authentication_reselection = None,
+                MmEvent::LinkBreak => self.authentication_reselection = None,
+                MmEvent::Register => return Err(MmError::AuthenticationPending),
+                MmEvent::Downlink(bits) if matches!(bits.read(0, 4), Ok(1 | 5 | 6)) => return Err(MmError::AuthenticationPending),
+                _ => {}
+            }
+        }
+        let previous_authentication = self.authentication.status();
         let registration = self
             .config
             .config()
@@ -180,7 +197,37 @@ impl MmMs {
             .expect("MS config section required in MS mode")
             .registration
             .to_core()?;
-        let result = self.core.handle_with_registration(event, &registration);
+        let authentication = self.config.radio_authentication();
+        let mut nonce = [0u8; 10];
+        if authentication
+            .as_ref()
+            .is_some_and(|authentication| authentication.authenticate_network)
+            && self.core.authentication_nonce_needed(event, &self.authentication)
+        {
+            use rand::TryRngCore;
+            rand::rngs::OsRng.try_fill_bytes(&mut nonce).map_err(|error| {
+                tracing::error!("MM authentication entropy unavailable: {error}");
+                MmError::EntropyUnavailable
+            })?;
+        }
+        let context = authentication
+            .as_ref()
+            .map(|authentication| tetra_ms_core::mm::authentication::Context {
+                key: &authentication.key,
+                nonce,
+                authenticate_network: authentication.authenticate_network,
+            });
+        let result = self
+            .core
+            .handle_with_authentication(event, &registration, &mut self.authentication, context);
+        if self.authentication.status() != previous_authentication {
+            let status = self.authentication.status();
+            if let Some(failure) = status.failure {
+                tracing::warn!("MM authentication failed: {failure:?}");
+            } else {
+                tracing::debug!("MM authentication status: {status:?}");
+            }
+        }
         if let Err(error) = &result {
             tracing::warn!("MM: portable event rejected: {:?}", error);
         }
@@ -202,7 +249,18 @@ impl MmMs {
                         pos += u16::from(width);
                     }
                     buffer.seek(0);
-                    let reporter = if detach_receipt {
+                    let reporter = if sdu.view().read(0, 6) == Ok(2)
+                        && sdu.view().read(6, 1) == Ok(0)
+                        && let Some(cell) = self.current_cell
+                    {
+                        let reporter = TxReporter::new();
+                        self.authentication_reselection = Some(AuthenticationReselection {
+                            cell,
+                            reporter: reporter.clone(),
+                            remaining: tetra_ms_core::mm::authentication::T354_SLOTS,
+                        });
+                        Some(reporter)
+                    } else if detach_receipt {
                         let reporter = TxReporter::new();
                         self.detach_reporter = Some(reporter.clone());
                         Some(reporter)
@@ -236,7 +294,21 @@ impl MmMs {
                 }),
                 MmAction::RegistrationSuccess { attached } => self.emit_registration_success(&attached),
                 MmAction::RegistrationFailure { cause } => {
-                    self.emit_registration_failure(cause.and_then(|cause| RejectCause::try_from(u64::from(cause)).ok()))
+                    self.emit_registration_failure(cause.and_then(|cause| RejectCause::try_from(u64::from(cause)).ok()));
+                    if cause == Some(19)
+                        && matches!(
+                            self.authentication.status().failure,
+                            Some(
+                                tetra_ms_core::mm::authentication::Failure::InvalidResponse
+                                    | tetra_ms_core::mm::authentication::Failure::Rejected
+                                    | tetra_ms_core::mm::authentication::Failure::MutualUnavailable
+                            )
+                        )
+                        && let Some(cell) = self.current_cell
+                        && self.authentication_reselection.is_none()
+                    {
+                        self.reject_authenticated_cell(queue, cell);
+                    }
                 }
                 MmAction::Identities { attached, detached } => {
                     queue.push_back(SapMsg {
@@ -262,7 +334,12 @@ impl MmMs {
                 }
                 MmAction::DetachComplete => {
                     if std::mem::take(&mut self.pending_scan_after_detach) {
-                        self.send_lmm_to_mle(queue, SapMsgInner::LmmMleScanReq(LmmMleScanReq { start: true }));
+                        let context = {
+                            let mut state = self.config.state_write();
+                            state.survey.phase = SurveyPhase::Starting;
+                            state.survey.context
+                        };
+                        self.send_lmm_to_mle(queue, SapMsgInner::LmmMleScanReq(LmmMleScanReq { context, start: true }));
                     }
                 }
             }
@@ -270,6 +347,17 @@ impl MmMs {
         result
     }
 
+    fn reject_authenticated_cell(&self, queue: &mut MessageQueue, cell: CellId) {
+        self.send_lmm_to_mle(
+            queue,
+            SapMsgInner::LmmMleUpdateReq(tetra_saps::lmm::LmmMleUpdateReq {
+                mcc: cell.mcc,
+                mnc: cell.mnc,
+                ra: cell.la,
+                registration_result: tetra_saps::lmm::LmmRegistrationResult::LaRejection,
+            }),
+        );
+    }
     /// Install the Plane B management context (**NON-STANDARD**): the config
     /// file path to persist `SetConfig` writes to, plus the shared restart /
     /// running flags `main` uses to drive a controlled restart on `ApplyConfig`.
@@ -296,11 +384,7 @@ impl MmMs {
             .issi
     }
 
-    /// Group identities (GSSIs) this MS currently intends to have attached
-    /// (ETSI TS 100 392-2 cl. 16.8 group identity attachment). Returns the live
-    /// runtime set (seeded from config, updated by attach/detach), sorted for
-    /// deterministic PDU ordering. On an initial registration this equals the
-    /// configured set; on a re-registration it reflects the current attachments.
+    /// Network-confirmed GSSIs (cl. 16.8), sorted for deterministic PDU ordering.
     fn attach_groups(&self) -> Vec<u32> {
         self.attached_gssis.iter().copied().collect()
     }
@@ -336,8 +420,100 @@ impl MmMs {
     /// GSSIs of every active scan list (**NON-STANDARD**, Plane B superset control).
     fn desired_affiliation_set(&self) -> BTreeSet<u32> {
         let mut set = self.base_attach_groups();
+        set.extend(&self.host_manual_groups);
         set.extend(self.active_scanlist_gssis());
         set
+    }
+
+    pub fn set_initial_operator_intent(&mut self, intent: &crate::net_control::channel::HostOperatorIntent) -> Result<(), String> {
+        let desired = self.validate_host_intent(intent)?;
+        self.core
+            .configure_groups(&desired.iter().copied().collect::<Vec<_>>())
+            .map_err(Self::core_error_detail)?;
+        self.active_scanlists = intent.enabled_scanlists.iter().cloned().collect();
+        self.host_manual_groups = intent.manual_groups.iter().copied().collect();
+        self.selection_mode_manual = intent.manual_selection;
+        Ok(())
+    }
+
+    fn validate_host_intent(&self, intent: &crate::net_control::channel::HostOperatorIntent) -> Result<BTreeSet<u32>, String> {
+        let lists = intent.enabled_scanlists.iter().collect::<BTreeSet<_>>();
+        let manual = intent.manual_groups.iter().collect::<BTreeSet<_>>();
+        if lists.len() != intent.enabled_scanlists.len()
+            || manual.len() != intent.manual_groups.len()
+            || manual.iter().any(|g| **g == 0 || **g > 0xff_ffff)
+        {
+            return Err("duplicate or invalid host operator intent identities".into());
+        }
+        let mut desired = self.base_attach_groups();
+        desired.extend(intent.manual_groups.iter().copied());
+        let cfg = self.config.config();
+        for id in &intent.enabled_scanlists {
+            let list = cfg
+                .codeplug
+                .scanlist(id)
+                .ok_or_else(|| format!("operator intent references deleted scanlist '{id}'"))?;
+            desired.extend(list.talkgroups.iter().copied());
+        }
+        if desired.len() > 63 {
+            return Err("operator intent exceeds affiliation capacity".into());
+        }
+        Ok(desired)
+    }
+
+    fn poll_host_intent(&mut self, queue: &mut MessageQueue) {
+        let request = self.control.as_ref().and_then(ControlEndpoint::try_intent);
+        let Some(request) = request else {
+            return;
+        };
+        let result = if std::time::Instant::now() > request.deadline {
+            Err("host intent expired before radio admission".into())
+        } else {
+            self.apply_host_intent(&request.intent, queue)
+        };
+        let _ = request.response.try_send(result);
+    }
+
+    fn apply_host_intent(
+        &mut self,
+        intent: &crate::net_control::channel::HostOperatorIntent,
+        queue: &mut MessageQueue,
+    ) -> Result<(), String> {
+        let desired = self.validate_host_intent(intent)?;
+        let mode_changed = self.selection_mode_manual != intent.manual_selection;
+        if mode_changed {
+            self.manual_selection_allowed()?;
+            if self.config.state_read().survey.is_active() {
+                return Err("stop the current survey before changing selection mode".into());
+            }
+        }
+        let attached = self.attached_gssis.iter().copied().collect::<BTreeSet<_>>();
+        let attach = desired.difference(&attached).copied().collect::<Vec<_>>();
+        let detach = attached.difference(&desired).copied().collect::<Vec<_>>();
+        let detach_for_manual = mode_changed && intent.manual_selection && self.reg_state == RegState::Registered;
+        if self.reg_state == RegState::Registered && !detach_for_manual && (!attach.is_empty() || !detach.is_empty()) {
+            self.begin_group_amendment(queue, &attach, &detach, 0)?;
+        } else if self.reg_state != RegState::Registered || detach_for_manual {
+            if detach_for_manual && !self.begin_deregistration(queue) {
+                return Err("could not deregister before changing host selection intent".into());
+            }
+            self.core
+                .configure_groups(&desired.iter().copied().collect::<Vec<_>>())
+                .map_err(Self::core_error_detail)?;
+        }
+        self.active_scanlists = intent.enabled_scanlists.iter().cloned().collect();
+        self.host_manual_groups = intent.manual_groups.iter().copied().collect();
+        if mode_changed {
+            self.selection_mode_manual = intent.manual_selection;
+            self.send_lmm_to_mle(
+                queue,
+                SapMsgInner::LmmMleSelectionModeReq(LmmMleSelectionModeReq {
+                    context: None,
+                    manual: intent.manual_selection,
+                }),
+            );
+        }
+        Ok(())
     }
 
     /// Own Mobile Network Identity (MNI) as the 24-bit value carried in the
@@ -587,11 +763,12 @@ impl MmMs {
         use crate::management::ManagementResponse;
         use crate::net_control::ControlResponse;
 
+        let restart_required = self.restart_required;
         let ack = |accepted: bool, message: String| {
             ControlResponse::Management(ManagementResponse::Ack {
                 handle,
                 accepted,
-                restart_required: false,
+                restart_required,
                 message,
             })
         };
@@ -638,7 +815,7 @@ impl MmMs {
             tracing::info!(
                 "MM(MS): scanlist '{name}' {} (not registered); desired groups now {:?}",
                 if active { "activated" } else { "deactivated" },
-                self.attach_groups()
+                desired
             );
             self.respond(ack(true, "scanlist state updated; will affiliate at next registration".to_string()));
             return;
@@ -686,14 +863,27 @@ impl MmMs {
     /// #4). These operations retune the SDR / change the serving cell, which
     /// would disrupt an active call, so they must be blocked while a call is up.
     ///
-    /// MM does not yet hold CMCE call state (there is no CMCE->MM call-active
-    /// signalling primitive in the stack). Rather than invent one or guess, the
-    /// guard is intentionally conservative-but-honest: it is a single chokepoint
-    /// so that, once a CMCE->MM "call active" indication is wired, only this
-    /// method changes. Today it returns `Ok(())` (no known active call visible to
-    /// MM). Documented as a follow-up; the survey itself is receive-only.
+    /// The router refreshes application call activity from CMCE before control
+    /// execution. This is local coordination, not an invented ETSI SAP primitive.
     fn manual_selection_allowed(&self) -> Result<(), String> {
-        Ok(())
+        if self.config.state_read().call_active {
+            Err("a call is active or being established".to_string())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn operator_context(&self, handle: u32) -> OperatorContext {
+        OperatorContext {
+            handle,
+            controller_generation: self.control.as_ref().map_or(0, ControlEndpoint::selected_session),
+        }
+    }
+
+    fn record_operator_outcome(&self, outcome: OperatorOutcome) {
+        if !self.config.record_operator_outcome(outcome) {
+            tracing::error!("Operator outcome queue overflow; host must report an operation gap");
+        }
     }
 
     /// Send an LMM-SAP request primitive to the MLE (**NON-STANDARD**, Plane B
@@ -712,17 +902,23 @@ impl MmMs {
     fn handle_set_cell_selection_mode(&mut self, handle: u32, manual: bool, queue: &mut MessageQueue) {
         use crate::management::ManagementResponse;
         use crate::net_control::ControlResponse;
+        let restart_required = self.restart_required;
         let ack = |accepted: bool, message: String| {
             ControlResponse::Management(ManagementResponse::Ack {
                 handle,
                 accepted,
-                restart_required: false,
+                restart_required,
                 message,
             })
         };
 
         if let Err(reason) = self.manual_selection_allowed() {
             self.respond(ack(false, format!("cell-selection mode change rejected: {reason}")));
+            return;
+        }
+
+        if self.config.state_read().survey.is_active() {
+            self.respond(ack(false, "stop the current survey before changing selection mode".to_string()));
             return;
         }
 
@@ -740,7 +936,13 @@ impl MmMs {
         }
 
         self.selection_mode_manual = manual;
-        self.send_lmm_to_mle(queue, SapMsgInner::LmmMleSelectionModeReq(LmmMleSelectionModeReq { manual }));
+        self.send_lmm_to_mle(
+            queue,
+            SapMsgInner::LmmMleSelectionModeReq(LmmMleSelectionModeReq {
+                context: Some(self.operator_context(handle)),
+                manual,
+            }),
+        );
         tracing::info!("MM(MS): cell-selection mode -> {}", if manual { "manual" } else { "automatic" });
         self.respond(ack(
             true,
@@ -752,11 +954,12 @@ impl MmMs {
     fn handle_cell_scan(&mut self, handle: u32, start: bool, queue: &mut MessageQueue) {
         use crate::management::ManagementResponse;
         use crate::net_control::ControlResponse;
+        let restart_required = self.restart_required;
         let ack = |accepted: bool, message: String| {
             ControlResponse::Management(ManagementResponse::Ack {
                 handle,
                 accepted,
-                restart_required: false,
+                restart_required,
                 message,
             })
         };
@@ -766,6 +969,19 @@ impl MmMs {
                 self.respond(ack(false, format!("cell scan rejected: {reason}")));
                 return;
             }
+            if self.config.state_read().survey.is_active() {
+                self.respond(ack(false, "a cell survey is already active".to_string()));
+                return;
+            }
+            if self.config.config().codeplug.scan_candidate_frequencies().len() > tetra_ms_core::mle::CANDIDATE_CAPACITY {
+                self.respond(ack(false, "programmed survey exceeds the MLE candidate capacity".to_string()));
+                return;
+            }
+            self.config.state_write().survey = SurveyProgress {
+                context: Some(self.operator_context(handle)),
+                phase: SurveyPhase::Starting,
+                ..Default::default()
+            };
             // A receive-only survey abandons the serving cell (it tunes across
             // candidate carriers), so a registration bound to that cell must be
             // torn down first. If the MS is registered, begin a clean
@@ -780,21 +996,52 @@ impl MmMs {
             }
             if self.deregistration_pending() {
                 self.pending_scan_after_detach = true;
+                self.config.state_write().survey.phase = SurveyPhase::WaitingForDetach;
                 tracing::info!("MM(MS): survey deferred until de-registration drain completes");
                 self.respond(ack(true, "cell survey will start after de-registration".to_string()));
                 return;
             }
-            self.send_lmm_to_mle(queue, SapMsgInner::LmmMleScanReq(LmmMleScanReq { start }));
+            self.send_lmm_to_mle(
+                queue,
+                SapMsgInner::LmmMleScanReq(LmmMleScanReq {
+                    context: Some(self.operator_context(handle)),
+                    start,
+                }),
+            );
             tracing::info!("MM(MS): start cell survey");
             self.respond(ack(true, "cell survey started".to_string()));
             return;
         }
 
         // Stop: cancel any survey and drop a not-yet-launched deferred survey.
-        self.pending_scan_after_detach = false;
-        self.send_lmm_to_mle(queue, SapMsgInner::LmmMleScanReq(LmmMleScanReq { start }));
+        if std::mem::take(&mut self.pending_scan_after_detach) {
+            let context = {
+                let mut state = self.config.state_write();
+                state.survey.phase = SurveyPhase::Cancelled;
+                state.survey.context
+            };
+            if let Some(context) = context {
+                self.record_operator_outcome(OperatorOutcome {
+                    context,
+                    action: OperatorAction::StartSurvey,
+                    status: OperatorStatus::Cancelled,
+                    detail: Some("survey cancelled before detach completed".to_string()),
+                    found: Some(0),
+                    scanned: Some(0),
+                });
+            }
+        } else if self.config.state_read().survey.is_active() {
+            self.config.state_write().survey.phase = SurveyPhase::Stopping;
+        }
+        self.send_lmm_to_mle(
+            queue,
+            SapMsgInner::LmmMleScanReq(LmmMleScanReq {
+                context: Some(self.operator_context(handle)),
+                start,
+            }),
+        );
         tracing::info!("MM(MS): stop cell survey");
-        self.respond(ack(true, "cell survey stopped".to_string()));
+        self.respond(ack(true, "cell survey stop requested".to_string()));
     }
 
     /// Camp on (and optionally register to) an operator-selected carrier
@@ -802,11 +1049,12 @@ impl MmMs {
     fn handle_camp_on_cell(&mut self, handle: u32, carrier_hz: u32, register: bool, queue: &mut MessageQueue) {
         use crate::management::ManagementResponse;
         use crate::net_control::ControlResponse;
+        let restart_required = self.restart_required;
         let ack = |accepted: bool, message: String| {
             ControlResponse::Management(ManagementResponse::Ack {
                 handle,
                 accepted,
-                restart_required: false,
+                restart_required,
                 message,
             })
         };
@@ -816,39 +1064,104 @@ impl MmMs {
             return;
         }
 
+        let candidates = self.config.config().codeplug.scan_candidate_frequencies();
+        if let Err(reason) = self.config.check_frequency(carrier_hz) {
+            self.respond(ack(false, reason));
+            return;
+        }
+        if carrier_hz == 0 || (!candidates.is_empty() && !candidates.contains(&carrier_hz)) {
+            self.respond(ack(
+                false,
+                "carrier must be positive and belong to the programmed acquisition list".to_string(),
+            ));
+            return;
+        }
+        {
+            let state = self.config.state_read();
+            if state.survey.is_active() {
+                drop(state);
+                self.respond(ack(false, "another selection operation is still pending".to_string()));
+                return;
+            }
+        }
+
         // Remember the operator's force-register intent; it is consumed on the
         // resulting LMM-ACTIVATE confirmation (see rx_activate_conf).
         self.camp_force_register = register;
-        self.send_lmm_to_mle(queue, SapMsgInner::LmmMleCampReq(LmmMleCampReq { carrier_hz, register }));
+        let context = self.operator_context(handle);
+        let previous = self.config.state_write().pending_camp.replace(tetra_core::control::PendingCamp {
+            context,
+            carrier_hz,
+            force_register: register,
+        });
+        if let Some(previous) = previous {
+            self.record_operator_outcome(OperatorOutcome {
+                context: previous.context,
+                action: OperatorAction::Camp {
+                    carrier_hz: previous.carrier_hz,
+                    force_register: previous.force_register,
+                },
+                status: OperatorStatus::Cancelled,
+                detail: Some("superseded by another carrier request".to_string()),
+                found: None,
+                scanned: None,
+            });
+        }
+        self.send_lmm_to_mle(
+            queue,
+            SapMsgInner::LmmMleCampReq(LmmMleCampReq {
+                context: Some(context),
+                carrier_hz,
+                register,
+            }),
+        );
         tracing::info!("MM(MS): camp on {} Hz (register={})", carrier_hz, register);
         self.respond(ack(true, format!("camping on {carrier_hz} Hz")));
     }
 
-    /// Begin a standalone group-identity amendment (cl. 16.8.2) that attaches
-    /// `attach` and detaches `detach` GSSIs in a single U-ATTACH/DETACH GROUP
-    /// IDENTITY (amendment mode), WITHOUT emitting any control-plane response.
-    /// Used internally for scan-list-driven affiliation changes. Returns `Err`
-    /// with a human-readable reason when it cannot start (not registered, an op
-    /// already outstanding, or an empty delta).
+    /// Send a group delta in one bounded PDU, using replacement for a large delta.
+    /// Internal callers handle admission errors; this emits no control response.
     fn begin_group_amendment(&mut self, queue: &mut MessageQueue, attach: &[u32], detach: &[u32], handle: u32) -> Result<(), String> {
-        let requests: Vec<GroupRequest> = attach
-            .iter()
-            .map(|&gssi| GroupRequest {
-                gssi,
-                operation: GroupOperation::Attach {
-                    class_of_usage: GROUP_CLASS_OF_USAGE,
-                },
-            })
-            .chain(detach.iter().map(|&gssi| GroupRequest {
-                gssi,
-                operation: GroupOperation::Detach { reason: 0b10 },
-            }))
-            .collect();
+        let replacement = attach.len() + detach.len() > tetra_ms_core::mm::MAX_GROUPS;
+        let requests: Vec<GroupRequest> = if replacement {
+            self.manual_selection_allowed()?;
+            let mut desired = self.attached_gssis.iter().copied().collect::<BTreeSet<_>>();
+            for group in detach {
+                desired.remove(group);
+            }
+            desired.extend(attach.iter().copied());
+            if desired.len() > tetra_ms_core::mm::MAX_GROUPS {
+                return Err("replacement receive groups exceed affiliation capacity".into());
+            }
+            desired
+                .into_iter()
+                .map(|gssi| GroupRequest {
+                    gssi,
+                    operation: GroupOperation::Attach {
+                        class_of_usage: GROUP_CLASS_OF_USAGE,
+                    },
+                })
+                .collect()
+        } else {
+            attach
+                .iter()
+                .map(|&gssi| GroupRequest {
+                    gssi,
+                    operation: GroupOperation::Attach {
+                        class_of_usage: GROUP_CLASS_OF_USAGE,
+                    },
+                })
+                .chain(detach.iter().map(|&gssi| GroupRequest {
+                    gssi,
+                    operation: GroupOperation::Detach { reason: 0b10 },
+                }))
+                .collect()
+        };
         self.core_event(
             queue,
             MmEvent::Groups {
                 handle,
-                detach_all: false,
+                detach_all: replacement,
                 report_requested: false,
                 requests: &requests,
             },
@@ -923,18 +1236,18 @@ impl MmMs {
         if !self.deferred_control.is_empty() {
             let deferred = std::mem::take(&mut self.deferred_control);
             for cmd in deferred {
-                self.handle_control_command(queue, cmd);
+                self.execute_queued_control(queue, cmd);
             }
         }
         let mut commands = Vec::new();
         if let Some(cep) = &self.control {
             while commands.len() < crate::net_control::channel::CONTROL_QUEUE_CAPACITY {
-                let Some(cmd) = cep.try_recv() else { break };
+                let Some(cmd) = cep.try_recv_owned() else { break };
                 commands.push(cmd);
             }
         }
         for cmd in commands {
-            self.handle_control_command(queue, cmd);
+            self.execute_queued_control(queue, cmd);
         }
     }
 
@@ -956,18 +1269,29 @@ impl MmMs {
         let mut commands = Vec::new();
         if let Some(cep) = &self.control {
             while commands.len() < crate::net_control::channel::CONTROL_QUEUE_CAPACITY {
-                let Some(cmd) = cep.try_recv() else { break };
+                let Some(cmd) = cep.try_recv_owned() else { break };
                 commands.push(cmd);
             }
         }
         for cmd in commands {
-            if Self::is_offline_serviceable(&cmd) {
-                self.handle_control_command(queue, cmd);
+            if self
+                .control
+                .as_ref()
+                .and_then(|endpoint| endpoint.gate.as_ref())
+                .is_some_and(|gate| gate.current() != cmd.session)
+            {
+                continue;
+            }
+            if Self::is_offline_serviceable(&cmd.command) {
+                self.execute_queued_control(queue, cmd);
             } else if self.deferred_control.len() < MAX_DEFERRED_CONTROL {
                 self.deferred_control.push(cmd);
             } else {
                 tracing::warn!("MM: unsynchronized command queue full; rejecting request");
-                if let Some(response) = cmd.rejection("radio not synchronized; deferred command queue full") {
+                if let Some(endpoint) = &self.control {
+                    endpoint.select_session(cmd.session);
+                }
+                if let Some(response) = cmd.command.rejection("radio not synchronized; deferred command queue full") {
                     self.respond(response);
                 }
             }
@@ -1010,6 +1334,24 @@ impl MmMs {
         if let Some(cep) = &self.control {
             cep.respond(response);
         }
+    }
+
+    fn execute_queued_control(&mut self, queue: &mut MessageQueue, queued: crate::net_control::channel::QueuedCommand) {
+        let gate = self.control.as_ref().and_then(|endpoint| endpoint.gate.clone());
+        let active = gate.as_ref().map(|gate| gate.active.read().expect("session gate poisoned"));
+        if gate
+            .as_ref()
+            .is_some_and(|gate| gate.fault.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return;
+        }
+        if active.as_ref().is_some_and(|active| **active == 0 || **active != queued.session) {
+            return;
+        }
+        if let Some(endpoint) = &self.control {
+            endpoint.select_session(queued.session);
+        }
+        self.handle_control_command(queue, queued.command);
     }
 
     /// Handle one inbound control command. TNMM-SAP requests (Plane A, cl. 15.3)
@@ -1582,6 +1924,30 @@ impl MmMs {
     }
 }
 impl TetraEntityTrait for MmMs {
+    fn interface_state(&self) -> Option<crate::management::MsRuntimeState> {
+        Some(self.runtime_snapshot())
+    }
+
+    fn controller_lost(&mut self, _queue: &mut MessageQueue) {
+        self.deferred_control.clear();
+        if std::mem::take(&mut self.pending_scan_after_detach) {
+            let context = {
+                let mut state = self.config.state_write();
+                state.survey.phase = SurveyPhase::Cancelled;
+                state.survey.context
+            };
+            if let Some(context) = context {
+                self.record_operator_outcome(OperatorOutcome {
+                    context,
+                    action: OperatorAction::StartSurvey,
+                    status: OperatorStatus::Cancelled,
+                    detail: Some("controller left before the deferred survey started".to_string()),
+                    found: Some(0),
+                    scanned: Some(0),
+                });
+            }
+        }
+    }
     fn entity(&self) -> TetraEntity {
         TetraEntity::Mm
     }
@@ -1599,6 +1965,8 @@ impl TetraEntityTrait for MmMs {
             return;
         }
         self.config = config;
+        self.authentication = tetra_ms_core::mm::authentication::State::new();
+        self.authentication_reselection = None;
     }
 
     /// Service the offline-serviceable management subset (config read/staging +
@@ -1609,10 +1977,12 @@ impl TetraEntityTrait for MmMs {
     /// commands are buffered and replayed on the first real tick. See
     /// `MmMs::poll_control_offline`.
     fn drive_offline_control(&mut self, queue: &mut MessageQueue) {
+        self.poll_host_intent(queue);
         self.poll_control_offline(queue);
     }
 
     fn tick_start(&mut self, queue: &mut MessageQueue, ts: TdmaTime) {
+        self.poll_host_intent(queue);
         self.poll_control(queue);
         // A first/recovered clock contributes one slot, not the unsynchronized
         // interval. Duplicate or backwards clock corrections add no protocol time.
@@ -1630,6 +2000,19 @@ impl TetraEntityTrait for MmMs {
             })
             .unwrap_or(TransferState::Pending);
         self.advance_time(queue, elapsed, detach_transfer);
+        if let Some(pending) = &mut self.authentication_reselection {
+            pending.remaining = pending.remaining.saturating_sub(elapsed);
+            if pending.reporter.get_state() != TxState::Pending || pending.remaining == 0 {
+                let pending = self
+                    .authentication_reselection
+                    .take()
+                    .expect("checked pending authentication handoff");
+                if matches!(pending.reporter.get_state(), TxState::Pending | TxState::Discarded | TxState::Lost) {
+                    tracing::warn!("MM: negative authentication result was not confirmed transmitted; rejecting the cell");
+                }
+                self.reject_authenticated_cell(queue, pending.cell);
+            }
+        }
     }
 
     fn rx_prim(&mut self, queue: &mut MessageQueue, message: SapMsg) {
@@ -1658,6 +2041,10 @@ impl TetraEntityTrait for MmMs {
                 self.rx_mle_reopen();
             }
             SapMsgInner::LmmMleScanResultInd(ind) => {
+                {
+                    let mut state = self.config.state_write();
+                    state.survey.found = state.survey.found.saturating_add(1);
+                }
                 // Manual survey (Plane B): forward the found cell to the UI as a
                 // telemetry event. Parsed per spec at the MLE; MM only relays.
                 self.emit(crate::net_telemetry::TelemetryEvent::MsScanResult {
@@ -1672,10 +2059,58 @@ impl TetraEntityTrait for MmMs {
                 });
             }
             SapMsgInner::LmmMleScanCompleteInd(ind) => {
+                {
+                    let mut state = self.config.state_write();
+                    state.survey.found = ind.found;
+                    state.survey.scanned = ind.scanned;
+                }
                 self.emit(crate::net_telemetry::TelemetryEvent::MsScanComplete {
                     found: ind.found,
                     scanned: ind.scanned,
                 });
+            }
+            SapMsgInner::LmmMleOperatorResultInd(outcome) => {
+                let outcome = outcome.clone();
+                match outcome.action {
+                    OperatorAction::SelectionMode { manual } => {
+                        if outcome.status == OperatorStatus::Completed {
+                            self.selection_mode_manual = manual;
+                        } else if outcome.status == OperatorStatus::Failed {
+                            self.selection_mode_manual = self.config.state_read().selection_mode_manual;
+                        }
+                    }
+                    OperatorAction::StartSurvey => {
+                        let mut state = self.config.state_write();
+                        if state.survey.context == Some(outcome.context) {
+                            state.survey.phase = match outcome.status {
+                                OperatorStatus::Running => SurveyPhase::Running,
+                                OperatorStatus::Completed => SurveyPhase::Completed,
+                                OperatorStatus::Cancelled => SurveyPhase::Cancelled,
+                                OperatorStatus::Failed => SurveyPhase::Failed,
+                            };
+                            if let Some(found) = outcome.found {
+                                state.survey.found = found;
+                            }
+                            if let Some(scanned) = outcome.scanned {
+                                state.survey.scanned = scanned;
+                            }
+                            if outcome.status == OperatorStatus::Failed {
+                                self.pending_scan_after_detach = false;
+                            }
+                        }
+                    }
+                    OperatorAction::Camp { .. } if outcome.status != OperatorStatus::Running => {
+                        let mut state = self.config.state_write();
+                        if state.pending_camp.is_some_and(|pending| pending.context == outcome.context) {
+                            state.pending_camp = None;
+                        }
+                        if outcome.status == OperatorStatus::Failed {
+                            self.camp_force_register = false;
+                        }
+                    }
+                    _ => {}
+                }
+                self.record_operator_outcome(outcome);
             }
             _ => {
                 panic!();
@@ -1711,6 +2146,14 @@ mod tests {
     use tetra_saps::lmm::{LmmMleScanCompleteInd, LmmMleScanResultInd};
 
     const MS_ISSI: u32 = 1000001;
+
+    impl MmMs {
+        fn seed_group(&mut self, gssi: u32) {
+            let mut queue = MessageQueue::new();
+            self.begin_group_amendment(&mut queue, &[gssi], &[], 0).unwrap();
+            deliver_dl(self, &mut queue, build_group_ack(&[gssi], &[]));
+        }
+    }
 
     const MS_TOML: &str = r#"
 config_version = "0.6"
@@ -1755,6 +2198,97 @@ attach_groups = []
     fn ms_mm() -> MmMs {
         let cfg = from_toml_str(MS_TOML).expect("valid MS test config");
         MmMs::new(SharedConfig::from_parts(cfg, None), None, None)
+    }
+
+    #[test]
+    fn authentication_failure_sends_negative_result_before_reselecting() {
+        let config = from_toml_str(
+            r#"
+config_version = "0.7"
+stack_mode = "Ms"
+[phy_io]
+backend = "None"
+[net_info]
+mcc = 901
+mnc = 9999
+[ms]
+issi = 1000001
+"#,
+        )
+        .unwrap();
+        let mut bytes = [
+            0x77, 0xe7, 0x9f, 0xee, 0x7f, 0xc6, 0x54, 0xdc, 0x65, 0x44, 0x64, 0x4f, 0xdf, 0x47, 0x68, 0x15,
+        ];
+        let config = SharedConfig::from_parts(config, None).with_radio_authentication(
+            tetra_config::magentastation::config::RadioAuthentication::from_key_bytes(&mut bytes, true),
+        );
+        let credentials = config.radio_authentication().unwrap();
+        let mut mm = MmMs::new(config, None, None);
+        let cell = CellId {
+            mcc: 901,
+            mnc: 9999,
+            la: 1,
+        };
+        mm.core
+            .handle_with_authentication(
+                MmEvent::Activate {
+                    cell,
+                    registration_required: true,
+                    system_wide_services: true,
+                    force_register: false,
+                },
+                &Default::default(),
+                &mut mm.authentication,
+                Some(tetra_ms_core::mm::authentication::Context {
+                    key: &credentials.key,
+                    nonce: [0; 10],
+                    authenticate_network: true,
+                }),
+            )
+            .unwrap();
+        let mut queue = MessageQueue::new();
+        mm.core_event(
+            &mut queue,
+            MmEvent::Tick {
+                elapsed_slots: 0,
+                detach_transfer: TransferState::Pending,
+            },
+        )
+        .unwrap();
+        let SapMsgInner::LmmMleUnitdataReq(mut registration) = queue.pop_front().unwrap().msg else {
+            panic!("registration")
+        };
+        assert!(
+            ULocationUpdateDemand::from_bitbuf(&mut registration.sdu)
+                .unwrap()
+                .class_of_ms
+                .unwrap()
+                .authentication
+        );
+        queue = MessageQueue::new();
+        let mut bits = tetra_ms_core::types::PackedBits::new();
+        bits.push(6, 5).unwrap();
+        for _ in 0..10 {
+            bits.push(8, 0).unwrap();
+        }
+        bits.push(32, 0).unwrap();
+        bits.push(1, 0).unwrap();
+        bits.push(1, 0).unwrap();
+        mm.core_event(&mut queue, MmEvent::Downlink(bits.view())).unwrap();
+        assert!(!queue.iter().any(|message| matches!(message.msg, SapMsgInner::LmmMleUpdateReq(_))));
+        let SapMsgInner::LmmMleUnitdataReq(negative) = queue.pop_front().unwrap().msg else {
+            panic!("authentication result")
+        };
+        let reporter = negative.tx_reporter.unwrap();
+        mm.tick_start(&mut queue, TdmaTime::default());
+        assert!(!queue.iter().any(|message| matches!(message.msg, SapMsgInner::LmmMleUpdateReq(_))));
+        reporter.mark_transmitted();
+        mm.tick_start(&mut queue, TdmaTime::from_int(1));
+        let SapMsgInner::LmmMleUpdateReq(update) = queue.pop_front().unwrap().msg else {
+            panic!("reselection")
+        };
+        assert_eq!((update.mcc, update.mnc, update.ra), (cell.mcc, cell.mnc, cell.la));
+        assert_eq!(update.registration_result, tetra_saps::lmm::LmmRegistrationResult::LaRejection);
     }
 
     #[test]
@@ -3964,13 +4498,14 @@ order = 2\n"
         let cfg = from_toml_str(&scanlist_toml(true)).expect("valid scanlist config");
         let mm = MmMs::new(SharedConfig::from_parts(cfg, None), None, None);
 
-        assert_eq!(mm.attach_groups(), vec![100, 200], "Alpha's GSSIs seeded");
+        assert!(mm.attach_groups().is_empty(), "configured groups are not network-confirmed");
+        assert_eq!(mm.desired_affiliation_set(), BTreeSet::from([100, 200]));
         assert!(mm.active_scanlists.contains("Alpha"));
         assert!(!mm.active_scanlists.contains("Bravo"));
 
         let snap = mm.runtime_snapshot();
         assert_eq!(snap.active_scanlists, vec!["Alpha".to_string()]);
-        assert_eq!(snap.attached_groups, vec![100, 200]);
+        assert!(snap.attached_groups.is_empty());
     }
 
     /// Activating an unknown scan list is refused (`accepted = false`) with no
@@ -4006,7 +4541,8 @@ order = 2\n"
         assert_eq!(handle, 91);
         assert!(accepted);
         assert!(mm.active_scanlists.contains("Alpha"));
-        assert_eq!(mm.attach_groups(), vec![100, 200], "desired set updated locally");
+        assert_eq!(mm.desired_affiliation_set(), BTreeSet::from([100, 200]));
+        assert!(mm.attach_groups().is_empty(), "desired groups are not network-confirmed");
         assert!(mm.pending_group_op.is_none());
         assert!(q.pop_front().is_none(), "no PDU while unregistered");
     }
@@ -4069,6 +4605,67 @@ order = 2\n"
 
         deliver_dl(&mut mm, &mut q, build_group_ack(&[], &[100, 200]));
         assert!(!mm.attached_gssis.contains(&100) && !mm.attached_gssis.contains(&200));
+    }
+
+    #[test]
+    fn initial_group_timeout_does_not_confirm_groups_and_explicit_retry_sends() {
+        use crate::net_control::channel::HostOperatorIntent;
+        let (mut mm, source, _) = ms_mm_wired();
+        let mut queue = MessageQueue::new();
+        let intent = HostOperatorIntent {
+            enabled_scanlists: Vec::new(),
+            manual_groups: vec![101],
+            manual_selection: false,
+        };
+        mm.set_initial_operator_intent(&intent).unwrap();
+        assert!(mm.runtime_snapshot().attached_groups.is_empty());
+        mm.rx_activate_conf(&mut queue, &activate_conf(true));
+        queue.pop_front().unwrap();
+        deliver_dl(&mut mm, &mut queue, build_accept());
+        drain_mle_identities(&mut queue);
+        pop_group_pdu(&mut queue);
+        assert!(mm.runtime_snapshot().attached_groups.is_empty());
+        drain(&source);
+        mm.advance_time(&mut queue, T353_TIMEOUT_SLOTS + 1, TransferState::Pending);
+        assert!(find_group_confirm(&drain(&source)).unwrap().group_identities.is_empty());
+        assert!(mm.pending_group_op.is_none());
+        assert!(mm.runtime_snapshot().attached_groups.is_empty());
+        mm.apply_host_intent(&intent, &mut queue).unwrap();
+        let (_, retry) = pop_group_pdu(&mut queue);
+        assert_eq!(retry.group_identity_uplink.unwrap()[0].gssi, Some(101));
+        deliver_dl(&mut mm, &mut queue, build_group_ack(&[], &[]));
+        assert_eq!(mm.runtime_snapshot().attached_groups, vec![101]);
+    }
+
+    #[test]
+    fn disjoint_receive_sets_use_bounded_replacement_without_interrupting_a_call() {
+        use crate::net_control::channel::HostOperatorIntent;
+        let (mut mm, source, _) = ms_mm_wired();
+        let mut queue = MessageQueue::new();
+        register_wired(&mut mm, &mut queue, &source);
+        let old = (1..=32).collect::<Vec<_>>();
+        let mut intent = HostOperatorIntent {
+            enabled_scanlists: Vec::new(),
+            manual_groups: old.clone(),
+            manual_selection: false,
+        };
+        mm.apply_host_intent(&intent, &mut queue).unwrap();
+        pop_group_pdu(&mut queue);
+        deliver_dl(&mut mm, &mut queue, build_group_ack(&old, &[]));
+        drain_mle_identities(&mut queue);
+        intent.manual_groups = (101..=132).collect();
+        mm.config.state_write().call_active = true;
+        assert!(mm.apply_host_intent(&intent, &mut queue).unwrap_err().contains("call"));
+        assert!(queue.pop_front().is_none());
+        assert_eq!(mm.attach_groups(), old);
+        mm.config.state_write().call_active = false;
+        mm.apply_host_intent(&intent, &mut queue).unwrap();
+        let (_, replacement) = pop_group_pdu(&mut queue);
+        assert!(replacement.group_identity_attach_detach_mode);
+        assert_eq!(replacement.group_identity_uplink.unwrap().len(), 32);
+        assert_eq!(mm.attach_groups(), old);
+        deliver_dl(&mut mm, &mut queue, build_group_ack(&[], &[]));
+        assert_eq!(mm.attach_groups(), intent.manual_groups);
     }
 
     /// Re-activating an already-active scan list is an idempotent no-op: accepted,
@@ -4336,6 +4933,89 @@ order = 2\n"
             !q3.iter().any(|m| matches!(&m.msg, SapMsgInner::LmmMleScanReq(r) if r.start)),
             "no survey launched after a cancelled deferral"
         );
+    }
+
+    #[test]
+    fn manual_radio_changes_reject_active_calls_without_side_effects() {
+        use crate::management::ManagementCommand;
+        for command in [
+            ManagementCommand::SetCellSelectionMode { handle: 601, manual: true },
+            ManagementCommand::StartCellScan { handle: 602 },
+            ManagementCommand::CampOnCell {
+                handle: 603,
+                carrier_hz: 396_000_000,
+                register: true,
+            },
+        ] {
+            let (mut mm, _source, dispatcher) = ms_mm_wired();
+            mm.config.state_write().call_active = true;
+            let mut queue = MessageQueue::new();
+            dispatcher.send(ControlCommand::Management(command));
+            mm.tick_start(&mut queue, TdmaTime::default());
+            assert!(!last_mgmt_ack(&dispatcher).1);
+            assert!(queue.iter().next().is_none(), "rejected retune must not detach or reach MLE");
+            assert!(!mm.selection_mode_manual);
+            assert!(!mm.pending_scan_after_detach);
+            assert!(!mm.camp_force_register);
+        }
+    }
+
+    #[test]
+    fn camp_outside_host_limits_is_rejected_before_changing_radio_intent() {
+        use crate::management::ManagementCommand;
+        let (mut mm, _source, dispatcher) = ms_mm_wired();
+        mm.config = mm.config.clone().with_frequency_limits(430_000_000, 450_000_000).unwrap();
+        let mut queue = MessageQueue::new();
+        dispatcher.send(ControlCommand::Management(ManagementCommand::CampOnCell {
+            handle: 606,
+            carrier_hz: 396_000_000,
+            register: true,
+        }));
+        mm.tick_start(&mut queue, TdmaTime::default());
+        assert!(!last_mgmt_ack(&dispatcher).1);
+        assert!(queue.iter().next().is_none());
+        assert!(!mm.camp_force_register);
+        assert!(mm.config.state_read().pending_camp.is_none());
+    }
+
+    #[test]
+    fn invalid_camp_does_not_arm_registration_or_claim_admission() {
+        use crate::management::ManagementCommand;
+        use tetra_config::magentastation::CfgFrequencyList;
+        for carrier_hz in [0, 396_000_000] {
+            let (mut mm, _source, dispatcher) = ms_mm_wired();
+            let mut config = (*mm.config.config()).clone();
+            config.codeplug.frequency_lists.push(CfgFrequencyList {
+                name: "allowed".to_string(),
+                frequencies: vec![439_825_000],
+                ..Default::default()
+            });
+            mm.config.apply_config_live(config);
+            let mut queue = MessageQueue::new();
+            dispatcher.send(ControlCommand::Management(ManagementCommand::CampOnCell {
+                handle: 604,
+                carrier_hz,
+                register: true,
+            }));
+            mm.tick_start(&mut queue, TdmaTime::default());
+            assert!(!last_mgmt_ack(&dispatcher).1);
+            assert!(queue.iter().next().is_none());
+            assert!(!mm.camp_force_register);
+        }
+    }
+
+    #[test]
+    fn runtime_management_reply_preserves_pending_restart() {
+        use crate::management::ManagementCommand;
+        let (mut mm, _source, dispatcher) = ms_mm_wired();
+        mm.restart_required = true;
+        let mut queue = MessageQueue::new();
+        dispatcher.send(ControlCommand::Management(ManagementCommand::SetCellSelectionMode {
+            handle: 605,
+            manual: true,
+        }));
+        mm.tick_start(&mut queue, TdmaTime::default());
+        assert_eq!(last_mgmt_ack(&dispatcher), (605, true, true));
     }
 
     /// CampOnCell relays an LmmMleCampReq to the MLE with the chosen carrier +
@@ -4884,6 +5564,9 @@ host = "127.0.0.1"
 port = 9000
 username = "ui-operator"
 password = "supersecret"
+
+[interface]
+mode = "Legacy"
 "#;
 
     fn ms_mm_wired_with_secret() -> (MmMs, crate::net_telemetry::TelemetrySource, crate::net_control::CommandDispatcher) {
@@ -4894,6 +5577,44 @@ password = "supersecret"
         let (dispatcher, endpoint) = make_control_link();
         let mm = MmMs::new(SharedConfig::from_parts(cfg, None), Some(sink), Some(endpoint));
         (mm, source, dispatcher)
+    }
+
+    #[test]
+    fn revoked_controller_commands_cannot_execute_from_entity_or_deferred_queues() {
+        use crate::management::ManagementCommand;
+        let (mut mm, _source, dispatcher) = ms_mm_wired();
+        let gate = crate::ms_interface::SessionGate::default();
+        *gate.active.write().unwrap() = 1;
+        mm.control.as_mut().unwrap().set_session_gate(gate.clone());
+        dispatcher
+            .try_send_session(
+                ControlCommand::TnmmRegistration {
+                    handle: 1,
+                    request: Box::new(own_registration_request()),
+                },
+                1,
+            )
+            .unwrap();
+        let mut queue = MessageQueue::new();
+        mm.drive_offline_control(&mut queue);
+        assert_eq!(mm.deferred_control.len(), 1);
+        dispatcher
+            .try_send_session(ControlCommand::Management(ManagementCommand::StartCellScan { handle: 2 }), 1)
+            .unwrap();
+        *gate.active.write().unwrap() = 2;
+        mm.tick_start(&mut queue, TdmaTime::default());
+        assert_eq!(mm.reg_state, RegState::Idle);
+        assert!(mm.deferred_control.is_empty());
+        assert!(dispatcher.try_recv_session_response().is_none());
+        assert!(
+            queue.pop_front().is_none(),
+            "neither stale registration nor scan may reach the SAP queue"
+        );
+        dispatcher
+            .try_send_session(ControlCommand::Management(ManagementCommand::GetState { handle: 1 }), 2)
+            .unwrap();
+        mm.drive_offline_control(&mut queue);
+        assert_eq!(dispatcher.try_recv_session_response().unwrap().0, 2);
     }
 
     /// End-to-end secret handling (Plane B, non-standard):

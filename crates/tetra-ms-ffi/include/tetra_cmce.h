@@ -222,6 +222,18 @@ struct tetra_cmce_status {
  * Call kinds: Individual0,Group1,AcknowledgedGroup2,Broadcast3.
  * Grant states: None0,Self1,Queued2,Other3,Waiting4,Interrupted5.
  * Pending records are oldest-first. Inapplicable output fields are zero.
+ * One unidentified outgoing setup is admitted. U-SETUP and local disconnect
+ * actions carry a nonzero transfer token in route.handle.
+ * T303 is 60 seconds; T308 is at most 10 seconds. Report definitive lower
+ * transfer failures with that token, disconnect=0 for U-SETUP or 1 for
+ * U-DISCONNECT, and cause0..23. Late failures do not affect a newer setup.
+ * Tokens are not reused by reset. Callers still discard pending transport
+ * work on reset; cancellation is not proof that a frame was never emitted.
+ * Assigned-call disconnects also use T308 and matching failure tokens.
+ * setup_deadline in call status carries the T308 deadline while clearing.
+ * CALL REMOVED retires that call's pending transport work. Group leave
+ * retires locally without a disconnect PDU; network D-DISCONNECT sends
+ * U-RELEASE and removes the call immediately.
  * Opaque storage is live instance memory, never a persisted or wire format. */
 uint32_t tetra_cmce_abi_version(void);
 uint32_t tetra_cmce_core_size(void);
@@ -231,6 +243,7 @@ int32_t tetra_cmce_reset(void*,const struct tetra_cmce_config*);
 int32_t tetra_cmce_push_event(void*,const struct tetra_cmce_event*);
 int32_t tetra_cmce_poll_action(void*,struct tetra_cmce_action*);
 int32_t tetra_cmce_get_status(const void*,struct tetra_cmce_status*);
+int32_t tetra_cmce_report_origination_failure(void*,uint32_t token,uint32_t disconnect,uint32_t cause,uint32_t now);
 TETRA_CMCE_ASSERT(sizeof(struct tetra_cmce_storage)==TETRA_CMCE_STORAGE_SIZE);
 TETRA_CMCE_ASSERT(TETRA_CMCE_ALIGNOF(struct tetra_cmce_storage)==TETRA_CMCE_STORAGE_ALIGN);
 TETRA_CMCE_ASSERT(sizeof(struct tetra_cmce_config)==16);

@@ -170,3 +170,9 @@ pub struct TlmcSelectConf;
 // transported to the TLC-SAP as indication and confirm primitives. The service descriptions for the TLC-SAP are
 // therefore valid for the TMC-SAP and are not repeated. The LLC also may use the TMC-CONFIGURE request
 // primitive.
+/// Hosted receive/selection evidence; not an ETSI-defined over-air primitive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RadioNetworkContext {
+    pub network: Option<(u16, u16)>,
+    pub selected: bool,
+}

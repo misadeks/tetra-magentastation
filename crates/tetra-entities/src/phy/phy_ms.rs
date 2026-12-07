@@ -558,6 +558,12 @@ impl<D: RxTxDev + Send + 'static> TetraEntityTrait for PhyMs<D> {
                     // re-applies its PPM/IF correction).
                     SapMsgInner::TpcTuneReq(prim) => {
                         tracing::info!("PhyMs: retuning downlink to {} Hz (TPC-TUNE)", prim.carrier_hz);
+                        self.tx_frequency_set = false;
+                        self.abandon_pending(queue);
+                        if self.tx_path_active {
+                            self.rxtxdev.set_rf_path(RfPath::Rx);
+                            self.tx_path_active = false;
+                        }
                         self.rxtxdev.set_rx_frequency(prim.carrier_hz as f64);
                         // A retune abandons the old carrier's downlink: drop sync
                         // and reset the acquisition/failure counters so the MS
@@ -587,6 +593,14 @@ impl<D: RxTxDev + Send + 'static> TetraEntityTrait for PhyMs<D> {
                         match self.rxtxdev.set_tx_frequency(prim.carrier_hz as f64) {
                             Ok(()) => self.tx_frequency_set = true,
                             Err(error) => tracing::error!(?error, "PhyMs: uplink retune rejected; TX disabled"),
+                        }
+                    }
+                    SapMsgInner::TpcTxInhibitReq => {
+                        self.tx_frequency_set = false;
+                        self.abandon_pending(queue);
+                        if self.tx_path_active {
+                            self.rxtxdev.set_rf_path(RfPath::Rx);
+                            self.tx_path_active = false;
                         }
                     }
                     other => {
@@ -959,6 +973,48 @@ attach_groups = []
             "PhyMs must retune the transmitter to the derived uplink carrier"
         );
         assert!(phy.tx_frequency_set, "TX carrier marked established after retune");
+    }
+
+    #[test]
+    fn receive_network_changes_inhibit_old_tx_until_a_fresh_uplink_tune() {
+        for downlink_retune in [false, true] {
+            let mut phy = phy_ms(MockRxTx::default());
+            let mut queue = MessageQueue::new();
+            phy.tx_frequency_set = true;
+            phy.tx_path_active = true;
+            let time = TdmaTime::default().add_timeslots(2);
+            phy.rx_prim(&mut queue, cub_uplink_req(time, false));
+            assert!(phy.pending_tx.is_some());
+            phy.rx_prim(
+                &mut queue,
+                SapMsg {
+                    sap: Sap::TpcSap,
+                    src: TetraEntity::Lmac,
+                    dest: TetraEntity::Phy,
+                    msg: if downlink_retune {
+                        SapMsgInner::TpcTuneReq(tetra_saps::tpc::TpcTuneReq { carrier_hz: 439_850_000 })
+                    } else {
+                        SapMsgInner::TpcTxInhibitReq
+                    },
+                },
+            );
+            assert!(!phy.tx_frequency_set);
+            assert!(phy.pending_tx.is_none());
+            assert!(!phy.tx_path_active);
+            assert_eq!(phy.rxtxdev.rf_path, vec![RfPath::Rx]);
+            phy.rx_prim(&mut queue, cub_uplink_req(time, false));
+            assert!(phy.pending_tx.is_none(), "an old network grant cannot key the old uplink");
+            phy.rx_prim(
+                &mut queue,
+                SapMsg {
+                    sap: Sap::TpcSap,
+                    src: TetraEntity::Lmac,
+                    dest: TetraEntity::Phy,
+                    msg: SapMsgInner::TpcTxTuneReq(tetra_saps::tpc::TpcTxTuneReq { carrier_hz: 427_350_000 }),
+                },
+            );
+            assert!(phy.tx_frequency_set);
+        }
     }
 
     #[test]
