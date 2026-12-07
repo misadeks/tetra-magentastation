@@ -164,7 +164,7 @@ impl CmceMs {
                     if accepted {
                         None
                     } else {
-                        Some("unknown call identifier".to_string())
+                        Some("TNCC answer rejected: unsupported options, invalid service or call state".to_string())
                     },
                 );
             }
@@ -180,7 +180,7 @@ impl CmceMs {
                     if accepted {
                         None
                     } else {
-                        Some("unknown call identifier".to_string())
+                        Some("TNCC completion rejected: unsupported options, invalid service or call state".to_string())
                     },
                 );
             }
@@ -196,7 +196,7 @@ impl CmceMs {
                     if accepted {
                         None
                     } else {
-                        Some("TX request rejected by CC state".to_string())
+                        Some("TNCC TX rejected: unsupported options, encryption or call state".to_string())
                     },
                 );
             }

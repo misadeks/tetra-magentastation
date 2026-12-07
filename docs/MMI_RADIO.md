@@ -120,6 +120,17 @@ Disconnection waits at most 10 seconds (T308), then retires locally and emits
 TNCC-RELEASE confirm. Late replies cannot create a call when no setup is pending
 or when that setup is already clearing.
 
+After a real call identifier is assigned, local disconnection also starts
+T308. A network release, correlated disconnect-transfer failure or T308 expiry
+clears that call and emits TNCC-RELEASE confirm. Other calls remain intact.
+Setup/call timer expiry emits TNCC-RELEASE indication before the later
+disconnection confirmation. Late setup/floor messages cannot revive a
+disconnecting call. Network D-DISCONNECT is answered with U-RELEASE and retires
+the call immediately. Leaving a group without disconnecting it retires locally
+without sending disconnection signaling; temporary leave/rejoin is rejected.
+These confirmations describe local cleanup, not proof that the peer received
+the disconnect.
+
 An explicit TNCC release can use identifier 0 while the setup is pending.
 Lost radio access and controller cleanup also retire unidentified setup state.
 Cancellation stops queued work/retries; it is not proof that an already
@@ -515,26 +526,26 @@ catalog. Use clear TETRA speech unless support has been established separately.
 
 | Field | Type | Current behavior |
 | --- | --- | --- |
-| `access_priority` | `AccessPriority?` | Ignored by setup handler. Leave `null`. |
-| `area_selection` | `AreaSelection?` | Ignored, not rejected. Leave `null`. |
-| `basic_service_information` | `TnccBasicServiceInformation` | Converted and passed into setup; required conditional service fields are checked. |
-| `call_priority` | `CallPriority` | Ignored by setup handler. Required in JSON: use `"PriorityNotDefined"`, not `null`. |
+| `access_priority` | `AccessPriority?` | `null` or `"LowPriority"` only. Non-default access priority is rejected. |
+| `area_selection` | `AreaSelection?` | `null` or `"AreaNotDefined"` only. Other areas are rejected. |
+| `basic_service_information` | `TnccBasicServiceInformation` | Valid clear speech only. Circuit data, end-to-end encryption and inconsistent speech/data fields are rejected. |
+| `call_priority` | `CallPriority` | Required: `"PriorityNotDefined"`. Other priorities, including emergency/pre-emption, are rejected. |
 | `called_party_type_identifier` | `CalledPartyTypeIdentifier` | Only `"Ssi"` supported; `"Sna"` and `"Tsi"` return a negative acknowledgement. |
-| `called_party_sna` | `u32?` | Not used; leave `null`. |
+| `called_party_sna` | `u32?` | Must be `null`; short-number addressing is rejected. |
 | `called_party_ssi` | `u32?` | Must be present and 1..16777215. ISSI for individual, GSSI for group. |
-| `called_party_extension` | `u32?` | Not used for outgoing SSI setup; leave `null`. |
-| `external_subscriber_number_called` | `string?` | Optional external gateway digits. With SSI addressing, selects an individual call to the gateway ISSI. |
-| `clir_control` | `ClirControl?` | Ignored, not rejected. Leave `null`; do not rely on presentation restriction. |
-| `hook_method_selection` | `HookMethodSelection` | Required shape, but outgoing adapter chooses hook signalling for individual/external calls and direct setup for groups. |
+| `called_party_extension` | `u32?` | Must be `null`; extended addressing is rejected. |
+| `external_subscriber_number_called` | `string?` | Optional gateway digits for `"PointToPoint"` SSI calls only. |
+| `clir_control` | `ClirControl?` | `null` or `"NotImplementedOrUseDefaultMode"` only. Presentation overrides are rejected. |
+| `hook_method_selection` | `HookMethodSelection` | Honored for individual/external calls. Groups require `"NoHookSignallingDirectThroughConnect"`. |
 | `request_to_transmit_send_data` | `RequestToTransmitSendData` | Initial transmit request choice; not an immediate grant. |
-| `simplex_duplex_selection` | `SimplexDuplexSelection` | Used for individual/external calls. Group origination forces simplex. |
-| `traffic_stealing` | `TrafficStealing?` | Not consumed by this adapter; leave `null`. |
+| `simplex_duplex_selection` | `SimplexDuplexSelection` | Used for individual/external calls. Groups require simplex; duplex group requests are rejected. |
+| `traffic_stealing` | `TrafficStealing?` | Must be `null`; explicit policies are rejected. The MS chooses its supported control-channel/stealing route. |
 
 Without external digits, `"PointToPoint"` takes the individual-call route;
 the other communication types take the group-call route. This routing does
 not prove complete supplementary or acknowledged/broadcast procedures.
-Do not silently treat an ignored priority/area/CLIR field as a validated
-request for that service.
+Unsupported non-default options return a negative local acknowledgement
+without queuing a radio setup.
 
 External digits allow 1..24 significant characters: `0`..`9`, `*`, `#`, `+`.
 The current converter ignores whitespace and rejects other characters.
@@ -563,12 +574,12 @@ Resolve gateway/access prefixes before calling; the field is not a contact ID.
 
 | Field | Type | Current behavior |
 | --- | --- | --- |
-| `access_priority` | `AccessPriority?` | Not consumed; leave `null`. |
-| `basic_service_information` | `TnccBasicServiceInformation?` | Optional offered service. Invalid conversion currently falls back to no override, not a guaranteed rejection. Prefer `null` to retain the call's service. |
-| `clir_control` | `ClirControl?` | Not consumed; leave `null`. |
-| `hook_method_selection` | `HookMethodSelection` | Required shape; incoming stored hook mode drives alert-versus-connect. Echo incoming mode. |
+| `access_priority` | `AccessPriority?` | `null` or `"LowPriority"` only. |
+| `basic_service_information` | `TnccBasicServiceInformation?` | Optional valid clear-speech override; invalid/unsupported values are rejected, not treated as absent. |
+| `clir_control` | `ClirControl?` | `null` or `"NotImplementedOrUseDefaultMode"` only. |
+| `hook_method_selection` | `HookMethodSelection` | Must match the pending incoming call's hook method. |
 | `simplex_duplex_selection` | `SimplexDuplexSelection` | Answer mode passed to CC. |
-| `traffic_stealing` | `TrafficStealing?` | Not consumed; leave `null`. |
+| `traffic_stealing` | `TrafficStealing?` | Must be `null`; explicit policies are rejected. |
 
 For incoming on/off-hook signalling, a setup response sends alert first;
 `TnccComplete` then requests connection when the user answers. For incoming
@@ -609,11 +620,11 @@ Do not mark audio active merely because either request was accepted locally.
 
 | Object | Field | Type | Meaning |
 | --- | --- | --- | --- |
-| `TnccCompleteRequest` | `access_priority` | `AccessPriority?` | Not consumed; leave `null`. |
-| `TnccCompleteRequest` | `basic_service_information_offered` | `TnccBasicServiceInformation?` | Optional override; invalid conversion currently falls back to no override. |
-| `TnccCompleteRequest` | `hook_method` | `HookMethodSelection` | Required shape; stored incoming call mode controls answering. |
+| `TnccCompleteRequest` | `access_priority` | `AccessPriority?` | `null` or `"LowPriority"` only. |
+| `TnccCompleteRequest` | `basic_service_information_offered` | `TnccBasicServiceInformation?` | Optional valid clear-speech override; invalid/unsupported values are rejected. |
+| `TnccCompleteRequest` | `hook_method` | `HookMethodSelection` | Must match the pending incoming call's hook method. |
 | `TnccCompleteRequest` | `simplex_duplex` | `SimplexDuplexSelection` | Answer mode. |
-| `TnccCompleteRequest` | `traffic_stealing` | `TrafficStealing?` | Not consumed; leave `null`. |
+| `TnccCompleteRequest` | `traffic_stealing` | `TrafficStealing?` | Must be `null`. |
 
 `TnccCompleteIndication` and `TnccCompleteConfirm` have the same complete
 field set, directly in each object:
@@ -644,10 +655,10 @@ field set, directly in each object:
 
 | Object | Field | Type | Meaning |
 | --- | --- | --- | --- |
-| `TnccReleaseRequest` | `access_priority` | `AccessPriority?` | Not consumed; leave `null`. |
+| `TnccReleaseRequest` | `access_priority` | `AccessPriority?` | `null` or `"LowPriority"` only. |
 | `TnccReleaseRequest` | `disconnect_cause` | `DisconnectCause` | Requested reason. |
-| `TnccReleaseRequest` | `disconnect_type` | `DisconnectType` | Disconnect whole call or leave locally. Both leave variants currently take the same release path; no automatic temporary rejoin is promised. |
-| `TnccReleaseRequest` | `traffic_stealing` | `TrafficStealing?` | Not consumed; leave `null`. |
+| `TnccReleaseRequest` | `disconnect_type` | `DisconnectType` | Disconnect the call, or leave an existing group locally without disconnecting it. Temporary leave/rejoin is rejected. |
+| `TnccReleaseRequest` | `traffic_stealing` | `TrafficStealing?` | Must be `null`. |
 | `TnccReleaseIndication` | `disconnect_cause` | `DisconnectCause` | Received/reported reason. |
 | `TnccReleaseIndication` | `notification_indicator` | `u8?` | Notification code. |
 | `TnccReleaseConfirm` | `disconnect_cause` | `DisconnectCause` | Confirmed/reported reason. |
@@ -658,9 +669,9 @@ field set, directly in each object:
 
 | Object | Field | Type | Meaning |
 | --- | --- | --- | --- |
-| `TnccTxRequest` | `access_priority` | `AccessPriority?` | Not consumed; leave `null`. |
-| `TnccTxRequest` | `encryption_flag` | `EncryptionFlag` | Required shape; TX adapter does not change call encryption from this field. |
-| `TnccTxRequest` | `traffic_stealing` | `TrafficStealing?` | Not consumed; leave `null`. |
+| `TnccTxRequest` | `access_priority` | `AccessPriority?` | `null` or `"LowPriority"` only. |
+| `TnccTxRequest` | `encryption_flag` | `EncryptionFlag` | Must be `"ClearEndToEndTransmission"`. Encrypted transmission is rejected. |
+| `TnccTxRequest` | `traffic_stealing` | `TrafficStealing?` | Must be `null`. |
 | `TnccTxRequest` | `transmission_condition` | `TransmissionCondition` | Request floor or cease transmission. |
 | `TnccTxRequest` | `tx_demand_priority` | `TxDemandPriority` | Passed into demand; not used for cease. |
 | `TnccTxIndication` | `encryption_flag` | `EncryptionFlag` | Reported flag; current non-grant notices can use clear as a placeholder, not a change of keys. |
@@ -682,11 +693,11 @@ microphone audio while another user holds the floor.
 
 | Object | Field | Type | Meaning |
 | --- | --- | --- | --- |
-| `TnccDtmfRequest` | `access_priority` | `AccessPriority?` | Not consumed; leave `null`. |
+| `TnccDtmfRequest` | `access_priority` | `AccessPriority?` | `null` or `"LowPriority"` only. |
 | `TnccDtmfRequest` | `dtmf_tone_delimiter` | `DtmfToneDelimiter` | Digits or tone end. |
 | `TnccDtmfRequest` | `number_of_dtmf_digits` | `u8?` | For `"Dtmf"`: when supplied, must equal array length. |
 | `TnccDtmfRequest` | `dtmf_digits` | `DtmfDigit[]?` | For `"Dtmf"`: 1..254 digits required operationally. For `"ToneEnd"` leave `null`. |
-| `TnccDtmfRequest` | `traffic_stealing` | `TrafficStealing?` | Not consumed; leave `null`. |
+| `TnccDtmfRequest` | `traffic_stealing` | `TrafficStealing?` | Must be `null`. |
 | `TnccDtmfIndication` | `dtmf_tone_delimiter` | `DtmfToneDelimiter?` | Present for digit/tone-end indication; absent for negative result. |
 | `TnccDtmfIndication` | `dtmf_result` | `DtmfResult?` | Negative result when delimiter absent. |
 | `TnccDtmfIndication` | `number_of_dtmf_digits` | `u8?` | Count for received `"Dtmf"`. |
@@ -1177,9 +1188,8 @@ transmission-success indication and does not contain a host message ID.
   these shapes.
 
 Known implementation differences clients must not depend on are explicit in
-the field tables: ignored setup options; ignored registration preferences;
-deregistration MCC/MNC not compared; invalid answer-service overrides treated
-as absent; legacy tracking cancellation omitted from the host raw-request
+the field tables: ignored registration preferences; deregistration MCC/MNC
+not compared; legacy tracking cancellation omitted from the host raw-request
 deny-list; configured rather than measured colour code in the legacy runtime
 snapshot; and survey colour code always unavailable.
 

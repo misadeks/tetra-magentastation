@@ -72,7 +72,7 @@ int32_t tetra_ms_mm_c_smoke(void) {
     event.groups[1].gssi = 220u;
     CHECK(tetra_ms_mm_push_event(&storage, &event) == TETRA_MS_MM_OK);
     CHECK(tetra_ms_mm_get_status(&storage, &status) == TETRA_MS_MM_OK);
-    CHECK(status.attached_count == 2u && status.attached[0] == 91u && status.attached[1] == 220u);
+    CHECK(status.attached_count == 0u); /* Desired groups are not network confirmation. */
     event.kind = TETRA_MS_MM_GROUPS;
     event.flags = TETRA_MS_MM_DETACH_ALL | TETRA_MS_MM_REPORT_REQUESTED;
     event.handle = 42u;
@@ -91,7 +91,7 @@ int32_t tetra_ms_mm_c_smoke(void) {
     event.pdu[0] = 0xb0u; /* Valid empty group acknowledgement. */
     CHECK(tetra_ms_mm_push_event(&storage, &event) == TETRA_MS_MM_OK);
     CHECK(tetra_ms_mm_poll_action(&storage, &action) == TETRA_MS_MM_OK);
-    CHECK(action.kind == TETRA_MS_MM_IDENTITIES && action.attached_count == 0u);
+    CHECK(action.kind == TETRA_MS_MM_IDENTITIES && action.attached_count == 1u && action.attached[0] == 300u);
     CHECK(tetra_ms_mm_poll_action(&storage, &action) == TETRA_MS_MM_OK);
     CHECK(action.kind == TETRA_MS_MM_GROUP_CONFIRM && action.handle == 42u);
     CHECK(action.flags == (TETRA_MS_MM_ACTION_DETACH_ALL | TETRA_MS_MM_ACTION_REPORT_REQUESTED));

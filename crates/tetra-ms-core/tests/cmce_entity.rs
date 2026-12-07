@@ -467,7 +467,135 @@ fn expired_timer_disconnect_is_one_shot_until_release() {
     let call = core.calls.get(&7).unwrap();
     assert_eq!(call.state, MsCcState::Disconnect);
     assert!(call.timers.call_deadline.is_none());
-    assert!(call.timers.setup_phase_deadline.is_none());
+    let clearing_deadline = call.timers.setup_phase_deadline.unwrap();
+    core.push_event(clearing_deadline, CmceEvent::Tick).unwrap();
+    assert!(core.calls.get(&7).is_none());
+    assert!(
+        drain(&mut core)
+            .iter()
+            .any(|action| matches!(action, CmceAction::Notify(n) if n.kind == NoticeKind::ReleaseConfirm))
+    );
+}
+
+#[test]
+fn assigned_disconnect_times_out_and_preserves_another_active_call() {
+    let mut core = CmceCore::new();
+    for (id, group) in [(7, 91), (8, 92)] {
+        receive(&mut core, &setup(id, 1, false, 1, Some(456)), group).unwrap();
+        drain(&mut core);
+    }
+    let now = TdmaTime::default();
+    core.push_event(now, CmceEvent::Disconnect { id: 7, cause: 1 }).unwrap();
+    let actions = drain(&mut core);
+    let transfer = actions
+        .iter()
+        .find_map(|action| {
+            if let CmceAction::TrackOriginationTransfer(transfer) = action {
+                Some(*transfer)
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    assert!(core.transfer_is_current(transfer));
+    assert_eq!(
+        core.push_event(now, CmceEvent::Disconnect { id: 7, cause: 1 }),
+        Err(CmceError::NotAllowed)
+    );
+    core.push_event(now.add_timeslots(704), CmceEvent::Tick).unwrap();
+    assert!(drain(&mut core).is_empty());
+    core.push_event(now.add_timeslots(705), CmceEvent::Tick).unwrap();
+    let actions = drain(&mut core);
+    assert!(
+        actions
+            .iter()
+            .any(|action| matches!(action, CmceAction::Notify(n) if n.id == 7 && n.kind == NoticeKind::ReleaseConfirm))
+    );
+    assert!(actions.iter().any(|action| matches!(
+        action,
+        CmceAction::Call {
+            id: 7,
+            change: CallChange::Removed,
+            ..
+        }
+    )));
+    assert!(!actions.iter().any(|action| matches!(action, CmceAction::Uplink { .. })));
+    assert!(!core.transfer_is_current(transfer));
+    assert_eq!(core.calls.get(&8).unwrap().state, MsCcState::CallActive);
+    core.push_event(now.add_timeslots(706), CmceEvent::Tick).unwrap();
+    assert!(drain(&mut core).is_empty());
+}
+
+#[test]
+fn assigned_failure_tokens_cannot_clear_a_new_call_reusing_the_identifier() {
+    let mut core = CmceCore::new();
+    let now = TdmaTime::default();
+    let mut prior = None;
+    for _ in 0..2 {
+        receive(&mut core, &setup(7, 1, false, 1, Some(456)), 91).unwrap();
+        drain(&mut core);
+        core.push_event(now, CmceEvent::Disconnect { id: 7, cause: 1 }).unwrap();
+        let transfer = drain(&mut core)
+            .iter()
+            .find_map(|action| {
+                if let CmceAction::TrackOriginationTransfer(transfer) = action {
+                    Some(*transfer)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        if let Some(old) = prior {
+            core.push_event(now, CmceEvent::OriginationFailed { transfer: old, cause: 15 })
+                .unwrap();
+            assert!(core.transfer_is_current(transfer));
+            assert!(drain(&mut core).is_empty());
+        }
+        core.push_event(now, CmceEvent::OriginationFailed { transfer, cause: 15 }).unwrap();
+        assert!(core.calls.is_empty());
+        assert!(
+            drain(&mut core)
+                .iter()
+                .any(|action| matches!(action, CmceAction::Notify(n) if n.kind == NoticeKind::ReleaseConfirm && n.fields.cause == 15))
+        );
+        prior = Some(transfer);
+    }
+}
+
+#[test]
+fn network_disconnect_finishes_immediately_and_group_leave_sends_no_disconnect() {
+    let mut core = CmceCore::new();
+    receive(&mut core, &setup(7, 0, true, 1, Some(456)), 123).unwrap();
+    drain(&mut core);
+    let mut disconnect = PackedBits::new();
+    for (width, value) in [(5, 4), (14, 7), (5, 20), (1, 0)] {
+        push(&mut disconnect, width, value);
+    }
+    receive(&mut core, &disconnect, 123).unwrap();
+    let actions = drain(&mut core);
+    assert!(core.calls.is_empty());
+    assert!(
+        actions
+            .iter()
+            .any(|action| matches!(action, CmceAction::Uplink { sdu, .. } if sdu.view().read(0, 5) == Ok(6)))
+    );
+    assert!(
+        actions
+            .iter()
+            .any(|action| matches!(action, CmceAction::Notify(n) if n.kind == NoticeKind::ReleaseIndication && n.fields.cause == 20))
+    );
+    receive(&mut core, &setup(8, 1, false, 1, Some(456)), 91).unwrap();
+    drain(&mut core);
+    core.push_event(TdmaTime::default(), CmceEvent::Release { id: 8, cause: 1 })
+        .unwrap();
+    let actions = drain(&mut core);
+    assert!(core.calls.is_empty());
+    assert!(!actions.iter().any(|action| matches!(action, CmceAction::Uplink { .. })));
+    assert!(
+        actions
+            .iter()
+            .any(|action| matches!(action, CmceAction::Notify(n) if n.id == 8 && n.kind == NoticeKind::ReleaseConfirm))
+    );
 }
 
 #[test]
@@ -563,9 +691,13 @@ fn malformed_input_full_tables_and_backpressure_leave_state_intact() {
     }
     assert_eq!(receive(&mut core, &setup(99, 1, false, 1, None), 91), Err(CmceError::Capacity));
     assert_eq!(core.calls.len(), MAX_CALLS);
-    for _ in 0..MAX_ACTIONS / 2 {
-        core.push_event(TdmaTime::default(), CmceEvent::Release { id: 0, cause: 1 })
-            .unwrap();
+    let state = MsUPlaneState {
+        switch_u_plane: false,
+        tx_grant: false,
+        simplex_duplex: false,
+    };
+    for _ in 0..MAX_ACTIONS {
+        core.configure(0, state).unwrap();
     }
     let before = core.calls.get(&1).unwrap().status();
     assert_eq!(
@@ -587,7 +719,17 @@ fn timer_disconnect_and_restoration_lifecycle_emit_original_wire_and_actions() {
     assert!(matches!(drain(&mut core).first(),Some(CmceAction::Uplink{sdu,..}) if sdu.view().read(0,5)==Ok(14)));
     let deadline = core.calls.get(&7).unwrap().timers.call_deadline.unwrap();
     core.push_event(deadline, CmceEvent::Tick).unwrap();
-    assert!(matches!(drain(&mut core).first(),Some(CmceAction::Uplink{sdu,..}) if sdu.view().read(19,5)==Ok(13)));
+    let actions = drain(&mut core);
+    assert!(
+        actions
+            .iter()
+            .any(|action| matches!(action,CmceAction::Uplink{sdu,..} if sdu.view().read(19,5)==Ok(13)))
+    );
+    assert!(
+        actions
+            .iter()
+            .any(|action| matches!(action,CmceAction::Notify(n) if n.kind == NoticeKind::ReleaseIndication && n.fields.cause == 13))
+    );
     core.push_event(deadline, CmceEvent::Reopen).unwrap();
     assert!(core.calls.is_empty());
 }
@@ -903,14 +1045,10 @@ mod profile {
         let actions = drain(&mut core);
         assert_eq!(actions.len(), 4);
         uplink(&actions, &[0x20, 0x00, 0x2d, 0x00], 25);
+        core.push_event(deadline, CmceEvent::Tick).unwrap();
+        let actions = drain(&mut core);
+        assert_eq!(actions.len(), 4);
         uplink(&actions, &[0x20, 0x00, 0x4d, 0x00], 25);
-        assert_eq!(
-            actions
-                .iter()
-                .filter(|a| matches!(a, CmceAction::Configure { state, .. } if !state.switch_u_plane))
-                .count(),
-            1
-        );
         core.push_event(deadline, CmceEvent::Tick).unwrap();
         assert!(drain(&mut core).is_empty());
 
@@ -952,9 +1090,11 @@ mod profile {
             drain(&mut core);
         }
         let deadline = core.calls.get(&0).unwrap().timers.call_deadline.unwrap();
-        core.push_event(deadline, CmceEvent::Tick).unwrap();
-        let actions = drain(&mut core);
-        assert_eq!(actions.len(), 34);
+        for _ in 0..17 {
+            core.push_event(deadline, CmceEvent::Tick).unwrap();
+            let actions = drain(&mut core);
+            assert_eq!(actions.len(), 4);
+        }
         assert!(core.calls.values().all(|call| call.state == MsCcState::Disconnect));
         core.push_event(deadline, CmceEvent::Reopen).unwrap();
         let actions = drain(&mut core);

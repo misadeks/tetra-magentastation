@@ -10,7 +10,7 @@ impl CcMsSubentity {
             tx_intent: std::collections::HashSet::new(),
             called_parties: std::collections::HashMap::new(),
             outgoing_calls: std::collections::HashSet::new(),
-            origination_reporters: [None, None],
+            origination_reporters: Default::default(),
         }
     }
     pub fn new_with_config(config: SharedConfig, telemetry: Option<TelemetrySink>) -> Self {

@@ -207,9 +207,10 @@ backend `None` for offline work. Neither `host.status.hardware` nor
 choices with an explicit programmed fallback. A HOME folder selects its
 first talkgroup by `(order,id)`, not every group in the folder.
 
-The preferred TX group is separate from the groups being monitored. Manual
-monitoring and enabled scanlists form the desired receive group set. These
-are requests, not proof that the network accepted an affiliation.
+The preferred TX group is included in desired receive intent. Explicit manual
+groups, enabled scanlists and programmed base groups add other receive groups.
+Switching the selected group does not remove those explicit additions.
+These are requests, not proof that the network accepted an affiliation.
 
 `operator.read` returns `{version,state}`. `operator.update` takes
 `{expected_version,state}` and reports whether the running radio accepted the

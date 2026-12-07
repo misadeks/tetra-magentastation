@@ -423,6 +423,21 @@ fn floor_loss_flushes_host_and_mac_audio_before_regrant() {
             mac.queue_audio(BitView::new(&[0xff; 35], 274).unwrap()).unwrap(),
             "late speech dropped"
         );
+        if loss == 2 {
+            let deadline = cc.core.calls.get(&0x1234).unwrap().timers.setup_phase_deadline.unwrap();
+            cc.tick_start(&mut queue, deadline);
+            bridge(&mut queue, &mut mac);
+        }
+        if cc.call(0x1234).is_none() {
+            assert!(cc.dispatch(
+                &mut queue,
+                CmceEvent::Downlink {
+                    sdu: minimum(7).view(),
+                    route
+                }
+            ));
+            bridge(&mut queue, &mut mac);
+        }
         cc.apply_transmission_grant(&mut queue, 0x1234, TransmissionGrant::Granted, None);
         bridge(&mut queue, &mut mac);
         cc.drive_uplink_source(&mut queue);

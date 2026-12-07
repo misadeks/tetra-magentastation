@@ -299,8 +299,9 @@ without claiming voice. Retries remain minimal.
 | CMCE calls / originations / actions | 16 / 1 / 40 |
 | SDS actions / tracked references | 4 / 256 |
 
-LLC PDU capacity includes the header. Maximum SDUs are 2683 bits for BL-DATA,
-2682 for piggybacked BL-ADATA and 2684 for BL-UDATA. Capacity and queue errors
+LLC PDU capacity includes the header and any requested 32-bit FCS. Without FCS,
+maximum SDUs are 2683 bits for BL-DATA, 2682 for piggybacked BL-ADATA and 2684
+for BL-UDATA; requesting FCS reduces each limit by 32 bits. Capacity and queue errors
 are explicit; drain actions before retrying. MAC's drop-oldest queue policy
 returns the displaced handle so the adapter can notify its owner.
 
@@ -313,10 +314,10 @@ PDUs, capacity, queue exhaustion and stale receipts have distinct errors.
 Check them at every boundary. Unmatched network ACKs are counted in status;
 stale local transport receipts are errors.
 
-LLC still delivers duplicate downlink data, and an outbound FCS flag does not
-append an FCS. Empty FCS calculation returns the all-ones initial value;
-truncated received FCS is an error. These are behavior details callers should
-not replace with assumptions.
+LLC still delivers duplicate downlink data. An outbound FCS request appends the
+checksum; receive verifies and removes it before delivering the SDU. Empty FCS
+calculation returns the all-ones initial value; truncated received FCS is an
+error. These are behavior details callers should not replace with assumptions.
 
 ### Host and embedded Rust callers
 
@@ -383,9 +384,12 @@ use the same engines. Calls beyond the two live slots return capacity errors;
 pending originations do not evict calls. One unidentified MO setup is admitted
 at a time. T303 is 60 seconds; T308 is bounded to 10 seconds. Correlated
 transfer failures, radio access loss and explicit cancellation retire the
-initial setup rather than leaking capacity. In the small action queue, an
-initial-setup timeout is processed before simultaneous known-call timer
-expiries; those remain due for the next tick. LLC's two peer sequence records persist
+initial setup rather than leaking capacity. Assigned-call disconnects also
+retire on T308, a network release or a matching transfer-failure token.
+Network D-DISCONNECT sends U-RELEASE and retires immediately; leaving a group
+locally sends no disconnect PDU. Initial-setup expiry is handled first, then
+one assigned-call timer expiry per tick so a complete result fits the small
+action queue; other expired calls stay due. LLC's two peer sequence records persist
 until reset, so changing among more than two peers requires draining/cancelling
 and resetting LLC, or choosing a larger `LINKS` bound. Carrier lists are owned
 snapshots; replacing them with more than 16 entries is rejected atomically.

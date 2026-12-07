@@ -72,7 +72,7 @@ pub struct CcMsSubentity {
     tx_intent: std::collections::HashSet<u16>,
     called_parties: std::collections::HashMap<u16, (u32, Option<u32>)>,
     outgoing_calls: std::collections::HashSet<u16>,
-    origination_reporters: [Option<(tetra_ms_core::cmce::OriginationTransfer, tetra_core::TxReporter)>; 2],
+    origination_reporters: std::collections::BTreeMap<u32, (tetra_ms_core::cmce::OriginationTransfer, tetra_core::TxReporter)>,
 }
 
 #[cfg(test)]
@@ -1024,12 +1024,12 @@ mod tests {
         }
     }
 
-    fn setup_response() -> tncc::TnccSetupResponse {
+    fn setup_response(hook: bool) -> tncc::TnccSetupResponse {
         tncc::TnccSetupResponse {
             access_priority: None,
             basic_service_information: None,
             clir_control: None,
-            hook_method_selection: tncc::HookMethodSelection::NoHookSignallingDirectThroughConnect,
+            hook_method_selection: tncc::HookMethodSelection::from_bool(hook),
             simplex_duplex_selection: tncc::SimplexDuplexSelection::SimplexOperation,
             traffic_stealing: None,
         }
@@ -1070,7 +1070,7 @@ mod tests {
         cc.rx_d_setup(&mut q, d_setup(7, true), route());
         assert!(cc.call(7).unwrap().hook_on_off, "D-SETUP hook method must be recorded");
 
-        let ok = cc.handle_tncc_setup_response(&mut q, 7, &setup_response());
+        let ok = cc.handle_tncc_setup_response(&mut q, 7, &setup_response(true));
         assert!(ok);
         assert_eq!(drain_ul_pdu_types(&mut q), vec![CmcePduTypeUl::UAlert]);
         assert_eq!(cc.call(7).unwrap().state, MsCcState::MtCallSetup);
@@ -1085,7 +1085,7 @@ mod tests {
         // Simulate a provisioned/D-INFO Call time-out set-up phase value (cl. 14.8.17)
         // so T301 arms a real deadline; without one, predefined is not invented.
         cc.calls.get_mut(&7).unwrap().timers.setup_timeout = Some(CallTimeoutSetupPhase::T5s as u8);
-        let _ = cc.handle_tncc_setup_response(&mut q, 7, &setup_response());
+        let _ = cc.handle_tncc_setup_response(&mut q, 7, &setup_response(true));
         assert_eq!(drain_ul_pdu_types(&mut q), vec![CmcePduTypeUl::UAlert]);
 
         let ok = cc.handle_tncc_complete(&mut q, 7, &complete_request());
@@ -1105,7 +1105,7 @@ mod tests {
         cc.rx_d_setup(&mut q, d_setup(7, false), route());
         assert!(!cc.call(7).unwrap().hook_on_off);
 
-        let ok = cc.handle_tncc_setup_response(&mut q, 7, &setup_response());
+        let ok = cc.handle_tncc_setup_response(&mut q, 7, &setup_response(false));
         assert!(ok);
         assert_eq!(drain_ul_pdu_types(&mut q), vec![CmcePduTypeUl::UConnect]);
         let call = cc.call(7).unwrap();
@@ -1122,7 +1122,7 @@ mod tests {
         let mut q = MessageQueue::new();
         cc.rx_d_setup(&mut q, d_setup(7, true), route());
         cc.calls.get_mut(&7).unwrap().timers.setup_timeout = Some(CallTimeoutSetupPhase::T5s as u8);
-        let _ = cc.handle_tncc_setup_response(&mut q, 7, &setup_response());
+        let _ = cc.handle_tncc_setup_response(&mut q, 7, &setup_response(true));
         let _ = cc.handle_tncc_complete(&mut q, 7, &complete_request());
         let _ = drain_ul_pdu_types(&mut q);
         assert!(cc.call(7).unwrap().timers.setup_phase_deadline.is_some(), "T301 running");

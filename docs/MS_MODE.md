@@ -90,7 +90,7 @@ tests do not qualify RF timing or interoperability.
 | --- | --- | --- |
 | PHY/LMAC | Downlink sync/demodulation, NUB/CUB uplink, control/TCH/S coding and STCH stealing | Other modulation modes; device timing needs qualification |
 | MAC | AACH/SYSINFO/RESOURCE/FRAG/END receive, identity filtering, access and fragmentation | No encrypted fragments or full extended allocations; bounded queues |
-| LLC | Basic-link sequencing, acknowledgements, FCS and retries | Duplicate downlink delivery remains possible; an outbound FCS flag does not append an FCS |
+| LLC | Basic-link sequencing, acknowledgements, checked/generated FCS and retries | Duplicate downlink delivery remains possible |
 | MLE | Ordered initial selection, manual survey/camp, suitability, BREAK/REOPEN and routing | No full neighbour handover or strongest-cell ranking |
 | MM | ITSI attach, retry/reject, group affiliation, detach, supported location updates and optional class-1 TAA1 authentication | No alias adoption, TAA2/OTAR, energy economy or enable/disable |
 | CMCE | Group/individual/duplex calls, floor control, restoration, DTMF and call arbitration | No full supplementary-service implementation |
@@ -125,10 +125,17 @@ state are shared. Frontend caches are not the authority.
 it does not contain audio.
 
 The outbox separates a saved job, stack acceptance, transmission and a remote
-report. This backend cannot match a lower-layer local result to a send or
-reliably match reused remote report references across restarts. It therefore
-does not turn acceptance into "sent" or "delivered." Restored uncertain sends
-are not automatically repeated.
+report. Retained destination/protocol/reference bindings match unambiguous
+delivery/read reports across ordinary restarts; ambiguous reports remain
+unmatched. The backend still cannot match a local physical-transfer result to
+every send. Acceptance is not "sent" or "delivered", and restored uncertain
+sends are not automatically repeated.
+
+On a scan retune, receive synchronization starts at the next actual input
+sample's counter, not at sample zero. This alignment is not evidence of sample
+loss. Real subsequent discontinuities are reported separately. An engine that
+is running but has no usable received cell is still OutOfService; process
+readiness does not prove RF service.
 
 See the [API guide](../examples/ms-interface/README.md) and
 [exact host contract](../bins/magentastation/HOST_API.md). The native MMI is

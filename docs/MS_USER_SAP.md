@@ -250,6 +250,12 @@ travel service-to-application. A response is not a synonym for a confirm.
 Likewise, `TnccAck`, `TnmmAck` and `TnsdsAck` only say whether the local request
 was accepted. They do not prove successful transmission.
 
+The TNCC adapter rejects unsupported non-default call/access priority, area,
+presentation and addressing options instead of silently turning them into an
+ordinary call. Explicit traffic-stealing policy, end-to-end encrypted calls,
+circuit-data calls and temporary leave/rejoin are also rejected. The full
+supported field rules are in [the radio contract](MMI_RADIO.md#7-tncc-field-definitions).
+
 ## Repository coverage
 
 ### Call control

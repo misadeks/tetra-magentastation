@@ -116,12 +116,12 @@ impl CcMsSubentity {
                     repeats,
                 } => {
                     let tx_reporter = next_origination.take().map(|transfer| {
-                        let slot = &mut self.origination_reporters[usize::from(transfer.disconnect)];
-                        if let Some((_, old)) = slot.take() {
+                        self.retire_origination_reporters();
+                        if let Some((_, old)) = self.origination_reporters.remove(&transfer.token) {
                             old.request_cancel();
                         }
                         let reporter = tetra_core::TxReporter::new();
-                        *slot = Some((transfer, reporter.clone()));
+                        self.origination_reporters.insert(transfer.token, (transfer, reporter.clone()));
                         reporter
                     });
                     queue.push_back(SapMsg {
@@ -260,27 +260,24 @@ impl CcMsSubentity {
     }
 
     fn retire_origination_reporters(&mut self) {
-        let current = self.core.origination_transfer();
-        for slot in &mut self.origination_reporters {
-            if slot.as_ref().is_some_and(|(transfer, _)| Some(*transfer) != current)
-                && let Some((_, reporter)) = slot.take()
-            {
+        self.origination_reporters.retain(|_, (transfer, reporter)| {
+            let current = self.core.transfer_is_current(*transfer);
+            if !current {
                 reporter.request_cancel();
             }
-        }
+            current
+        });
     }
 
     pub(super) fn poll_origination_reports(&mut self, queue: &mut MessageQueue, time: tetra_ms_types::TdmaTime) {
         self.retire_origination_reporters();
-        for index in 0..self.origination_reporters.len() {
-            let Some((transfer, reporter)) = self.origination_reporters[index].clone() else {
-                continue;
-            };
+        let reports: Vec<_> = self.origination_reporters.values().cloned().collect();
+        for (transfer, reporter) in reports {
             let cause = match reporter.get_state() {
                 tetra_core::TxState::Discarded => 8,
                 tetra_core::TxState::Lost => 15,
                 tetra_core::TxState::Acknowledged => {
-                    self.origination_reporters[index] = None;
+                    self.origination_reporters.remove(&transfer.token);
                     continue;
                 }
                 _ => continue,
@@ -293,7 +290,7 @@ impl CcMsSubentity {
                         cause,
                         "CMCE originating transfer failed"
                     );
-                    self.origination_reporters[index] = None;
+                    self.origination_reporters.remove(&transfer.token);
                 }
                 Err(error) => tracing::warn!(?error, "CMCE originating failure could not be processed"),
             }

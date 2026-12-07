@@ -14,6 +14,7 @@ impl CcMsSubentity {
         self.dispatch(queue, CmceEvent::Cease { id })
     }
     pub fn handle_tncc_dtmf(&mut self, queue: &mut MessageQueue, id: u16, request: &tncc::TnccDtmfRequest) -> Result<(), String> {
+        Self::validate_tncc_options(request.access_priority, request.traffic_stealing)?;
         let digits = request.dtmf_digits.as_deref().unwrap_or(&[]);
         if request.dtmf_tone_delimiter == tncc::DtmfToneDelimiter::Dtmf
             && request

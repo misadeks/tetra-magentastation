@@ -48,6 +48,7 @@ pub struct CmceCall {
     pub protocol: CallState,
     pub basic_service: BasicService,
     pub route: CallRoute,
+    transfer_token: u32,
 }
 impl core::ops::Deref for CmceCall {
     type Target = CallState;
@@ -74,6 +75,7 @@ impl CmceCall {
             protocol: CallState::new(id, state, kind_from_communication(basic.communication)?, duplex, allowed, 0)?,
             basic_service: basic,
             route,
+            transfer_token: 0,
         })
     }
 }
@@ -233,7 +235,8 @@ pub struct CmceStatus {
 /// Inline CMCE storage. Drain actions before retrying an `OutputFull` event.
 ///
 /// Capacities must be nonzero and fit `u16`; the action queue must hold a
-/// complete downlink burst (four actions) and a two-action burst for every call.
+/// complete downlink burst (four actions) and a two-action reopen burst for every call.
+/// Timer expiries are processed one call per event to retain those small bounds.
 ///
 /// Invalid capacities are rejected when constructing or initializing storage:
 /// ```compile_fail
@@ -263,7 +266,7 @@ pub struct CmceEngine<const CALLS: usize, const ORIGINATIONS: usize, const ACTIO
     next_origination: u32,
     actions: Queue<CmceAction, ACTIONS>,
 }
-/// Hosted/default CMCE storage, retaining the original capacities.
+/// Hosted CMCE storage with one unidentified setup and the original call/action bounds.
 pub type CmceCore = CmceEngine<MAX_CALLS, 1, MAX_ACTIONS>;
 
 const _: () = {
@@ -399,6 +402,15 @@ impl<const CALLS: usize, const ORIGINATIONS: usize, const ACTIONS: usize> CmceEn
         })
     }
 
+    pub fn transfer_is_current(&self, transfer: OriginationTransfer) -> bool {
+        self.origination_transfer() == Some(transfer)
+            || transfer.disconnect
+                && self
+                    .calls
+                    .values()
+                    .any(|call| call.transfer_token == transfer.token && call.locally_clearing())
+    }
+
     pub fn abandon_origination(&mut self) -> Result<(), CmceError> {
         self.reserve(1)?;
         if self.pending_setup.is_some() {
@@ -510,6 +522,9 @@ impl<const CALLS: usize, const ORIGINATIONS: usize, const ACTIONS: usize> CmceEn
     pub fn apply_grant(&mut self, id: u16, grant: u8, speaker: Option<u32>) -> Result<(), CmceError> {
         self.reserve(1)?;
         let call = self.calls.get_mut(&id).ok_or(CmceError::UnknownCall)?;
+        if call.locally_clearing() {
+            return Err(CmceError::NotAllowed);
+        }
         if let Some(state) = call.protocol.apply_grant(self.own_issi, grant, speaker)? {
             self.configure(id, state)?;
         } else {
@@ -588,12 +603,18 @@ impl<const CALLS: usize, const ORIGINATIONS: usize, const ACTIONS: usize> CmceEn
                         3
                     }
                 } else {
-                    2 * self.calls.values().filter(|call| call.timer_expiry_cause(now).is_some()).count()
+                    self.calls
+                        .values()
+                        .find(|call| call.timer_expiry_cause(now).is_some())
+                        .map_or(0, |call| if call.locally_clearing() { 3 } else { 4 })
                 }
             }
             CmceEvent::Break => self.calls.len() + usize::from(self.pending_setup.is_some()),
             CmceEvent::Reopen => 2 * self.calls.len() + usize::from(self.pending_setup.is_some()),
             CmceEvent::Downlink { .. } => 4,
+            CmceEvent::Disconnect { id: 0, .. } | CmceEvent::Release { id: 0, .. } => 2,
+            CmceEvent::Disconnect { .. } | CmceEvent::Release { .. } => 3,
+            CmceEvent::OriginationFailed { .. } => 3,
             _ => 2,
         };
         self.reserve(count)?;
@@ -740,12 +761,18 @@ impl<const CALLS: usize, const ORIGINATIONS: usize, const ACTIONS: usize> CmceEn
                     }
                     return Ok(());
                 }
-                let mut ids = [None; CALLS];
-                for (slot, (id, call)) in ids.iter_mut().zip(self.calls.iter()) {
-                    *slot = call.timer_expiry_cause(self.dltime).map(|cause| (*id, cause));
-                }
-                for (id, cause) in ids.into_iter().flatten() {
-                    self.clear(id, cause, false)?;
+                let expired = self.calls.iter().find_map(|(id, call)| {
+                    call.timer_expiry_cause(self.dltime)
+                        .map(|cause| (*id, cause, call.locally_clearing()))
+                });
+                if let Some((id, cause, clearing)) = expired {
+                    if clearing {
+                        let cause = self.calls.get(&id).and_then(|call| call.disconnect_cause).unwrap_or(cause);
+                        self.finish_call(id, NoticeKind::ReleaseConfirm, cause)?;
+                    } else {
+                        self.clear(id, cause, false)?;
+                        self.local_notice(id, NoticeKind::ReleaseIndication, cause)?;
+                    }
                 }
             }
             CmceEvent::Break | CmceEvent::Reopen => {
@@ -791,6 +818,14 @@ impl<const CALLS: usize, const ORIGINATIONS: usize, const ACTIONS: usize> CmceEn
                         },
                         cause,
                     );
+                } else if transfer.disconnect {
+                    let id = self
+                        .calls
+                        .iter()
+                        .find_map(|(id, call)| (call.transfer_token == transfer.token && call.locally_clearing()).then_some(*id));
+                    if let Some(id) = id {
+                        self.finish_call(id, NoticeKind::ReleaseConfirm, cause)?;
+                    }
                 }
             }
         }
@@ -821,9 +856,20 @@ impl<const CALLS: usize, const ORIGINATIONS: usize, const ACTIONS: usize> CmceEn
         Ok(())
     }
     fn clear(&mut self, id: u16, cause: u8, release: bool) -> Result<(), CmceError> {
+        if cause > 23 {
+            return Err(CmceError::InvalidValue);
+        }
         if id == 0 && self.pending_setup.is_some() {
             return self.disconnect_pending(cause, false);
         }
+        let call = self.calls.get(&id).ok_or(CmceError::UnknownCall)?;
+        if call.locally_clearing() {
+            return Err(CmceError::NotAllowed);
+        }
+        if release && call.kind != MsCallKind::Individual {
+            return self.finish_call(id, NoticeKind::ReleaseConfirm, cause);
+        }
+        let token = self.next_origination.checked_add(1).ok_or(CmceError::Capacity)?;
         let sdu = encode_uplink(if release {
             Uplink::Release { id, cause }
         } else {
@@ -833,18 +879,55 @@ impl<const CALLS: usize, const ORIGINATIONS: usize, const ACTIONS: usize> CmceEn
         let state = call.clear(release, cause);
         call.tx_grant_state = MsTxGrantState::None;
         call.pending_tx_request = false;
-        // Clearing consumes the expired setup/call timer. There is no locally
-        // invented retransmission timer: subsequent ticks must not resend.
-        call.timers.setup_phase_deadline = None;
+        call.timers.setup_phase_deadline = Some(self.dltime.add_timeslots(T308_SLOTS));
         call.timers.call_deadline = None;
+        call.transfer_token = token;
+        self.next_origination = token;
         let route = call.route;
-        self.uplink(sdu, route, false);
+        self.uplink_with_origination(sdu, route, false, Some(OriginationTransfer { token, disconnect: true }));
         self.configure(id, state)?;
+        Ok(())
+    }
+
+    fn local_notice(&mut self, id: u16, kind: NoticeKind, cause: u8) -> Result<(), CmceError> {
+        let call = self.calls.get(&id).ok_or(CmceError::UnknownCall)?;
+        self.notify(
+            kind,
+            id,
+            Downlink {
+                kind: 6,
+                cause,
+                ..Default::default()
+            },
+            &PackedBits::new(),
+            0,
+            None,
+            call.route,
+        );
+        Ok(())
+    }
+
+    fn finish_call(&mut self, id: u16, kind: NoticeKind, cause: u8) -> Result<(), CmceError> {
+        self.local_notice(id, kind, cause)?;
+        let call = self.calls.get_mut(&id).ok_or(CmceError::UnknownCall)?;
+        let state = call.clear(true, cause);
+        call.tx_grant_state = MsTxGrantState::None;
+        call.pending_tx_request = false;
+        self.configure(id, state)?;
+        self.calls.remove(&id);
+        self.actions.push(CmceAction::Call {
+            change: CallChange::Removed,
+            id,
+            new_id: 0,
+        });
         Ok(())
     }
     fn downlink(&mut self, p: Downlink, sdu: &PackedBits, route: CallRoute) -> Result<(), CmceError> {
         let id = p.id;
-        if matches!(p.kind, 0..=2) && self.calls.get(&id).is_some_and(|call| call.locally_clearing()) {
+        if matches!(p.kind, 4 | 6) && p.cause > 23 {
+            return Err(CmceError::InvalidValue);
+        }
+        if !matches!(p.kind, 4 | 6) && self.calls.get(&id).is_some_and(|call| call.locally_clearing()) {
             return Err(CmceError::NotAllowed);
         }
         if id == 0 && matches!(p.kind, 4 | 6) && self.pending_setup.is_some() {
@@ -1035,8 +1118,15 @@ impl<const CALLS: usize, const ORIGINATIONS: usize, const ACTIONS: usize> CmceEn
                 self.notify(NoticeKind::ReleaseIndication, id, p, sdu, p.grant, None, route);
                 if let Some(call) = self.calls.get_mut(&id) {
                     call.route = route;
-                    call.clear(false, p.cause);
-                    self.clear(id, p.cause, true)?;
+                    let state = call.clear(true, p.cause);
+                    self.uplink(encode_uplink(Uplink::Release { id, cause: p.cause })?, route, false);
+                    self.configure(id, state)?;
+                    self.calls.remove(&id);
+                    self.actions.push(CmceAction::Call {
+                        change: CallChange::Removed,
+                        id,
+                        new_id: 0,
+                    });
                 }
             }
             6 => {
